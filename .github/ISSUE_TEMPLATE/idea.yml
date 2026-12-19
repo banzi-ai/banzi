@@ -1,0 +1,17 @@
+name: 功能建议 / Feature request
+description: 想让班子帮你做什么？ / How could Banzi help you?
+title: "[Idea] "
+body:
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景 / What are you trying to do?
+      description: 请使用虚构例子，勿粘贴私人资料。 / Use fictional examples and omit private data.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 希望怎样改进？ / What would help?
+    validations:
+      required: true

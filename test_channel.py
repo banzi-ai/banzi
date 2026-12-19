@@ -1,0 +1,283 @@
+"""Feishu receiver tests using only synthetic bindings and a temporary database."""
+
+import os
+import tempfile
+import threading
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+
+from bridge import Bridge, app_preset, principal, _BindWait
+from demo import make_demo
+from messages import Dispatcher
+from native import Rejected, Unknown
+from settings import is_guest_enabled
+
+
+class AvatarTest(TestCase):
+    def test_published_presets_cover_every_portrait(self):
+        import json
+        from pathlib import Path
+        base = Path(__file__).resolve().parent
+        portraits = json.loads((base / "avatars.json").read_text("utf8"))
+        self.assertEqual(len(portraits), 64)
+        self.assertEqual(sum(a["kind"] == "牛" for a in portraits), 32)
+        self.assertEqual(sum(a["kind"] == "马" for a in portraits), 32)
+        self.assertEqual(portraits[0]["name"], "工帽牛")
+        with patch.dict(os.environ, BANZI_FEISHU_AVATAR_BASE_URL=""):
+            member = dict(name="Example", role="Helper")
+            urls = [app_preset(member, a)["avatar"] for a in portraits]
+            self.assertEqual(len(set(urls)), len(portraits))
+            self.assertTrue(urls[0].endswith("/yUZaSyM.png"))
+            with self.assertRaises(Rejected):
+                app_preset(member, dict(no="01",file="avatars/02.png"))
+            with self.assertRaises(Rejected):
+                app_preset(member, dict(no="99",file="avatars/99.png"))
+
+    def test_wait_tracks_qr_ttl_and_owner_confirmation(self):
+        with patch("bridge.time.monotonic",return_value=100) as clock:
+            w = _BindWait(lambda: True)
+            now = w.event(dict(type="qr",seconds=3600,image="test",avatarPreset=True))
+            self.assertTrue(now["avatarPreset"])
+            self.assertGreaterEqual(w.end, 3700)
+            clock.return_value = 3699
+            self.assertTrue(w.event(dict(type="verifying"))["verifying"])
+            self.assertEqual(w.end,3819)
+            self.assertIn("已创建",w.failure(Exception()))
+            self.assertIsNone(w.event(dict(type="qr",seconds=3600,image="other")))
+
+    def test_avatar_override_does_not_use_private_paths(self):
+        def build(base):
+            with patch.dict(os.environ, BANZI_FEISHU_AVATAR_BASE_URL=base):
+                return app_preset(
+                    dict(name="Example", role="Helper"),
+                    dict(file="avatars/01.png"),
+                )
+
+        self.assertEqual(build(""), dict(name="Example", desc="Helper"))
+        self.assertEqual(
+            build("https://cdn.example.org/avatars/")["avatar"],
+            "https://cdn.example.org/avatars/01.png",
+        )
+        for base in (
+            "http://cdn.example.org",
+            "https://cdn.example.org?secret",
+            "https://127.0.0.1",
+            "https://[::1]",
+            "https://localhost",
+            "https://machine.local",
+            "https://192.168.2.1",
+            "file:///media",
+            "https://user:pass@public.example.org",
+            "https://cdn.example.org:99999",
+        ):
+            with self.subTest(base=base), self.assertRaises(Rejected):
+                build(base)
+
+
+class ChannelTest(TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, BANZI_LANG="zh"))
+        os.environ.pop("BANZI_ALLOW_GUESTS", None)
+        os.environ.pop("BANZI_FEISHU_AVATAR_BASE_URL", None)
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.team = make_demo(Path(temp).resolve() / "BanziCommunity")
+        self.addCleanup(self.team.s.db.close)
+        self.d = Dispatcher(self.team)
+        self.b = Bridge(self.team, self.d)
+        self.pipe = SimpleNamespace(call=Mock(side_effect=self.call))
+        self.b.pipes["deputy"] = self.pipe
+        self.binding = dict(
+            version="binding1",
+            principal="on_owner",
+            app=dict(client_id="cli_example", user_info=dict(open_id="ou_owner")),
+        )
+        self.event = {
+            "type": "in",
+            "from": "ou_sample",
+            "union": "on_sample",
+            "message": "om_msg",
+            "chat": "oc_sample",
+            "at": 1000,
+            "files": [],
+            "text": "Hello",
+        }
+        t = self.team.get()
+        t["owners"] = [principal("on_owner")]
+        t["apps"]["deputy"] = self.binding
+        self.team.save(t)
+
+    def call(self, op, **kw):
+        if op == "access":
+            return {"ok": True, "direct": True, "from": kw["from"], "name": "Example"}
+        if op == "send":
+            return {"state": "飞书已接受", "receipt": "om_receipt"}
+        if op == "displayName":
+            return {"from": kw["from"], "name": "Updated"}
+        if op == "recover":
+            return {"scheduled": True}
+        self.fail(op)
+
+    def receive(self, **changes):
+        self.b.receive("deputy", self.binding, {**self.event, **changes})
+
+    def test_personal_dm_has_isolated_history_and_bound_ack_and_reply(self):
+        self.assertTrue(is_guest_enabled())
+        self.receive()
+        self.receive()
+        uid = principal("on_sample")
+        cid = uid + ":deputy"
+        t = self.team.get()
+        self.assertEqual(t["people"][uid]["name"], "Example")
+        self.assertNotEqual(
+            t["chats"][cid]["thread"], t["chats"]["owner:deputy"]["thread"]
+        )
+        self.assertNotEqual(t["chats"][cid]["cwd"], t["chats"]["owner:deputy"]["cwd"])
+        self.assertEqual(len(self.d.batch(cid)), 1)
+        self.assertFalse(self.d.batch("owner:deputy"))
+        for _ in range(3):
+            self.d.pump(cid)
+        sent = [
+            call.kwargs
+            for call in self.pipe.call.call_args_list
+            if call.args == ("send",)
+        ]
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]["text"], "收到")
+        self.assertNotEqual(sent[0]["token"], sent[1]["token"])
+        for msg in sent:
+            self.assertEqual(
+                (msg["to"], msg["chat"], msg["message"], msg["at"]),
+                ("ou_sample", "oc_sample", "om_msg", 1000),
+            )
+
+    def test_disabled_guest_and_forged_owner_do_not_reach_owner_session(self):
+        with patch.dict(os.environ, BANZI_ALLOW_GUESTS="0"):
+            self.receive()
+        with self.assertRaises(Rejected):
+            self.receive(union="on_owner")
+        with self.assertRaises(Rejected):
+            self.receive(**{"from": "ou_owner"})
+        self.receive(**{"from": "on_wrong"})
+        self.assertFalse(self.d.batch())
+        self.pipe.call.assert_not_called()
+
+    def test_reconnect_and_name_lookups_use_latest_durable_dm(self):
+        self.receive()
+        self.receive(message="om_next", at=1100)
+        self.b.reconnected("deputy", self.binding, self.pipe)
+        self.assertEqual(self.pipe.call.call_args.args, ("recover",))
+        [dialog] = self.pipe.call.call_args.kwargs["dialogues"]
+        self.assertEqual(dialog["message"], "om_next")
+        self.assertCountEqual(dialog["seen"], ["om_msg", "om_next"])
+        self.b.sync_name("deputy", self.binding["version"], dialog)
+        for field in ("chat", "message", "from", "at"):
+            self.assertEqual(self.pipe.call.call_args.kwargs[field], dialog[field])
+        self.assertEqual(
+            self.team.get()["people"][principal("on_sample")]["name"], "Updated"
+        )
+        self.pipe.call.reset_mock()
+        self.b.reconnected("deputy", dict(self.binding, version="stale"), self.pipe)
+        self.pipe.call.assert_not_called()
+
+    def test_replay_discards_only_the_staged_copy(self):
+        stage = self.team.s.root / "接收" / self.binding["version"]
+        stage.mkdir(parents=True)
+        keep = stage / "keep.txt"
+        keep.write_bytes(b"keep")
+        for _ in range(2):
+            tmp = stage / (str(uuid.uuid4()) + ".txt")
+            tmp.write_bytes(b"test")
+            self.receive(files=[tmp.name], fileNames={tmp.name: "Note.txt"})
+            self.assertFalse(tmp.exists())
+        [b] = self.d.batch()
+        [f] = b["files"]
+        cwd = Path(self.team.get()["chats"][b["cid"]]["cwd"])
+        self.assertEqual((cwd / "附件" / f).read_bytes(), b"test")
+        self.assertEqual(keep.read_bytes(), b"keep")
+
+    def test_only_retry_read_checks_and_drop_revoked_during_lookup(self):
+        self.pipe.call.side_effect = [Unknown(), {"ok": True, "direct": True}]
+        self.receive()
+        self.assertEqual(
+            [x.args for x in self.pipe.call.call_args_list], [("access",)] * 2
+        )
+        [b] = self.d.batch()
+        self.assertEqual(b["origin"]["at"], self.event["at"])
+
+        def revoke(*args, **kw):
+            t = self.team.get()
+            t["revoked"].append(b["cid"])
+            self.team.save(t)
+            return {"ok": True}
+
+        self.pipe.call.side_effect = revoke
+        self.receive(message="om_after")
+        self.assertEqual(self.d.batch(), [b])
+        self.assertEqual(self.b.ack(b), {"state": "已停止"})
+
+    def test_stale_access_result_cannot_revoke_or_send_via_replacement(self):
+        self.receive()
+        [b] = self.d.batch()
+        wrong = dict(b, origin={**b["origin"], "from": "ou_owner"})
+        self.assertIsNone(self.b.destination(wrong))
+        other = SimpleNamespace(call=Mock())
+
+        def replace(*args, **kw):
+            t = self.team.get()
+            t["apps"]["deputy"]["version"] = "replacement"
+            self.team.save(t)
+            self.b.pipes["deputy"] = other
+            return {"ok": False}
+
+        self.pipe.call.side_effect = replace
+        self.assertFalse(self.b.access(b))
+        self.assertNotIn(b["cid"], self.team.get()["revoked"])
+        self.assertEqual(self.b.send(b, "Hello", []), ("已停止", []))
+        self.assertEqual(self.b.ack(b), {"state": "已停止"})
+        other.call.assert_not_called()
+
+    def test_reopening_qr_before_and_after_expiration(self):
+        t = self.team.get()
+        t["apps"].clear()
+        self.team.save(t)
+        ready, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+        def pipe(emit):
+            def call(cmd, **kw):
+                emit(
+                    dict(
+                        type="qr",
+                        image="data:image/png;base64,AA==",
+                        seconds=5,
+                        expiresAt=15000,
+                        avatarPreset=False,
+                    )
+                )
+                ready.set()
+                release.wait(5)
+                raise Rejected("QR_EXPIRED")
+
+            return SimpleNamespace(call=call, close=closed.set)
+
+        self.b.pipe = pipe
+        with patch("bridge.time.time", return_value=10) as clock:
+            self.b.start_pair("deputy")
+            try:
+                self.assertTrue(ready.wait(5))
+                first = self.b.info("deputy")
+                self.assertEqual(first["qrExpiresAt"], 15000)
+                self.assertTrue(first["qr"])
+                clock.return_value = 14.9
+                self.assertEqual(first["qr"], self.b.info("deputy")["qr"])
+                clock.return_value = 15
+                expired = self.b.info("deputy")
+                self.assertNotIn("qr", expired)
+                self.assertTrue(expired["qrExpired"] and expired["waiting"])
+            finally:
+                release.set()
+                self.assertTrue(closed.wait(5))
+        self.assertFalse(self.b.info("deputy")["waiting"])
+        self.assertEqual(self.b.info("deputy")["state"], "二维码已过期，请重新绑定")

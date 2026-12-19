@@ -1,0 +1,1220 @@
+"""Codex app-server. Shared reads, one short-lived writer per active thread."""
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import threading
+import tomllib
+import uuid
+from contextlib import closing
+from pathlib import Path
+from queue import Empty, Queue
+
+import codex_runtime
+import settings
+from settings import VERSION, tr
+
+
+class Rejected(Exception):
+    pass
+
+
+class Unknown(Exception):
+    pass
+
+
+class Busy(Rejected):
+    pass
+
+
+class OtherWriter(Busy):
+    pass
+
+
+class GuidePending(Rejected):
+    # The helper's stdout may contain an unexpected error or input data.
+    # Persist only known, non-sensitive diagnostic codes.
+    reasons = frozenset(
+        "invalid no-document no-button control-mismatch preview-mismatch sibling-mismatch order-mismatch disabled ambiguous row-changed automation-error".split()
+    )
+
+    def __init__(self, code):
+        super().__init__(code if code in self.reasons else "desktop-error")
+
+
+def preview_conflict(text, other):
+    # The accessibility label may contain just 79 text elements plus an
+    # ellipsis. A code-point prefix is conservative for emoji clusters.
+    def folded(v):
+        return " ".join(v.split())
+
+    a, b = folded(text), folded(other)
+    return (
+        a == b
+        or (len(text) > 80 and b.startswith(folded(text[:79])))
+        or (len(other) > 80 and a.startswith(folded(other[:79])))
+    )
+
+
+def guest_diagnostic(message):
+    """Translate known setup failures without forwarding raw logs or paths."""
+    text = str(message).lower()
+    if any(s in text for s in ("mxc launcher", "createprocesssecurityenvironment")):
+        return tr(
+            "Windows 无法启动 Codex 隔离环境。请在支持 Codex 沙箱的系统中重新验证班友会话。",
+            "Windows could not start the Codex sandbox. Retry teammate verification on a supported host.",
+        )
+    if "default_permissions" in text or "saved permission profile" in text:
+        return tr(
+            "班友权限配置未加载。请重启社区版重新核验，保留原会话。",
+            "The teammate permission profile did not load. Restart Banzi Community to recheck the same chat.",
+        )
+
+
+def codex_executable():
+    """Choose a complete runtime each time a process starts."""
+    try:
+        return codex_runtime.resolve_codex()
+    except codex_runtime.RuntimeUnavailable as exc:
+        raise Rejected(
+            tr(
+                "Codex 或其工具组件不可用。请等待更新完成或检查本机安装。",
+                "Codex or its tools are missing. Wait for the update to finish or check the installation.",
+            )
+        ) from exc
+
+
+def thread_permissions(c, guest):
+    # Automatic review is not an instruction to approve. Shared workspaces
+    # must not be able to elevate out of the verified per-user sandbox.
+    policy = "on-request"
+    if guest:
+        policy = {
+            "granular": dict(
+                sandbox_approval=False,
+                rules=True,
+                skill_approval=False,
+                request_permissions=False,
+                mcp_elicitations=False,
+            )
+        }
+    return dict(
+        approvalPolicy=policy,
+        approvalsReviewer="auto_review",
+        permissions=c["verifiedProfile"] if guest else ":workspace",
+        runtimeWorkspaceRoots=[c["cwd"]],
+    )
+
+
+def key(*v):
+    return hashlib.sha256(json.dumps(v, ensure_ascii=False).encode()).hexdigest()
+
+
+def stable_permission(profile):
+    # Each Windows Codex process injects its own read-only executable shim.
+    # Compare its exact parent and access, ignoring just the random suffix.
+    entries = profile.get("file_system", {}).get("entries", [])
+    for entry in entries:
+        p = entry.get("path", {})
+        if entry.get("access") != "read" or p.get("type") != "path":
+            continue
+        path = Path(p["path"].removeprefix("\\\\?\\"))
+        if path.parent == Path.home() / ".codex/tmp/arg0-windows" and re.fullmatch(
+            r"codex-arg0[a-zA-Z0-9_-]{6}", path.name
+        ):
+            p["path"] = str(path.with_name("codex-arg0-<per-process>"))
+    return profile
+
+
+def matches_guest_policy(c, meta, expected):
+    """Check an older thread against its managed isolation profile, not its title."""
+    try:
+        cwd = Path(c["cwd"])
+        profile = c["verifiedProfile"]
+        permission = meta["permission_profile"]
+        fs = permission["file_system"]
+        if (
+            expected["name"] != profile
+            or expected["cwd"] != str(cwd)
+            or profile != "banzi_" + key(str(cwd))[:16]
+            or permission["network"] != "restricted"
+            or fs["type"] != "restricted"
+        ):
+            return False
+        roots = [Path(p.removeprefix("\\\\?\\")) for p in meta["runtime_workspace_roots"]]
+        if len(roots) not in (1, 2) or roots.count(cwd) != 1:
+            return False
+        for path in roots:
+            if not path.is_absolute() or path.resolve() != path:
+                return False
+            if path == cwd:
+                continue
+            rel = path.relative_to(Path.home() / ".codex/visualizations")
+            if (len(rel.parts) != 4 or rel.name != c["thread"]
+                    or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", rel.parent.as_posix())):
+                return False
+        compiled = tomllib.loads(expected["args"][3])["permissions"][profile]["filesystem"]
+        wanted = {k: "deny" if v == "none" else v for k, v in compiled.items()}
+        if (wanted.get(str(cwd)) != "write" or wanted.get(str(cwd/".codex")) != "deny"
+                or wanted.get(str(cwd/".agents")) != "read"
+                or wanted.get(str(cwd/"AGENTS.md")) != "read" or wanted.get(":minimal") != "read"
+                or [k for k,v in wanted.items() if v == "write"] != [str(cwd)]):
+            return False
+        actual = {}
+        shim = False
+        for row in fs["entries"]:
+            ref, access = row["path"], row["access"]
+            if ref == {"type":"special", "value":{"kind":"minimal"}}:
+                name = ":minimal"
+            elif ref.get("type") == "path":
+                path = Path(ref["path"].removeprefix("\\\\?\\"))
+                if not path.is_absolute() or path.resolve() != path:
+                    return False
+                if (access == "read" and path.parent == Path.home()/".codex/tmp/arg0-windows"
+                        and re.fullmatch(r"codex-arg0[a-zA-Z0-9_-]{6}", path.name)):
+                    if shim:
+                        return False
+                    shim = True
+                    continue
+                name = str(path)
+            else:
+                return False
+            if name in actual:
+                return False
+            actual[name] = access
+        return actual == wanted
+    except (KeyError, TypeError, ValueError, IndexError, OSError, AttributeError, RuntimeError):
+        return False
+
+
+def latest_desktop_settings(path):
+    """Find the last policy event, skipping large inline images in the rollout."""
+    marker = b'"thread_settings_applied"'
+    with path.open("rb") as f:
+        end = f.seek(0, 2)
+        while end:
+            start = max(0, end - 512 * 1024)
+            f.seek(start)
+            # Look ahead far enough for a marker split across two blocks.
+            block = f.read(end - start + len(marker) - 1)
+            pos = block.rfind(marker)
+            while pos >= 0:
+                offset = start + pos
+                # Only a record header can identify a settings event. Never
+                # parse a window starting in the middle of a JSONL record.
+                left = max(0, offset - 210)
+                f.seek(left)
+                sep = f.read(offset - left).rfind(b"\n")
+                if sep >= 0 or left == 0:
+                    f.seek(left + sep + 1)
+                    item = json.loads(f.readline())
+                    candidate = item.get("payload")
+                    if (item.get("type") == "event_msg" and isinstance(candidate, dict)
+                            and candidate.get("type") == "thread_settings_applied"):
+                        return candidate["thread_settings"]
+                pos = block.rfind(marker, 0, pos)
+            end = start
+    return None
+
+
+def desktop_proof(c, t, expected=None):
+    if not settings.desktop():
+        return None
+    # An independent reader cannot ask the desktop writer for its live policy.
+    # Pin the verified saved settings, never infer permissions from a chat name.
+    try:
+        if (
+            t["id"] != c["thread"]
+            or c["uid"] == "owner"
+            or c["cid"] != c["uid"] + ":" + c["member"]
+            or not same(t["cwd"], c["cwd"])
+            or t.get("projectId") != c["project"]
+        ):
+            return
+        path = Path(t["path"].removeprefix("\\\\?\\")).resolve(strict=True)
+        if not path.is_relative_to(
+            Path.home() / ".codex/sessions"
+        ) or not path.name.endswith(c["thread"] + ".jsonl"):
+            return
+        meta = latest_desktop_settings(path)
+        if not meta:
+            return
+        permission = meta["permission_profile"]
+        if (
+            meta["active_permission_profile"]["id"] != c["verifiedProfile"]
+            or meta["approval_policy"] != thread_permissions(c, True)["approvalPolicy"]
+            or meta["approvals_reviewer"] != "auto_review"
+            or not same(meta["cwd"], c["cwd"])
+            or permission["network"] != "restricted"
+            or (expected is not None and not matches_guest_policy(c, meta, expected))
+        ):
+            return
+        return key(
+            c["cid"],
+            c["thread"],
+            c["verifiedProfile"],
+            stable_permission(permission),
+            meta["runtime_workspace_roots"],
+        )
+    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+        return
+
+
+def same(a, b):
+    return Path(str(a).removeprefix("\\\\?\\")).resolve() == Path(b).resolve()
+
+
+def in_progress(turn):
+    # A reader in another process projects a running Desktop turn as an
+    # interruption with no completion timestamp until its writer commits.
+    return turn["status"] == "inProgress" or (
+        turn["status"] == "interrupted"
+        and "completedAt" in turn
+        and turn["completedAt"] is None
+        and not turn.get("error")
+    )
+
+
+def find_turn(turns, b):
+    if b.get("turn"):
+        return next((q for q in turns if q["id"] == b["turn"]), None)
+    client = b.get("client")
+    if not client:
+        return None
+    return next(
+        (
+            q
+            for q in reversed(turns)
+            if any(
+                i["type"] == "userMessage"
+                and (i.get("clientId") or i.get("id")) == client
+                for i in q["items"]
+            )
+        ),
+        None,
+    )
+
+
+class _Connection:
+    def __init__(self, root, guest=False, profile=None):
+        self.root = Path(root)
+        self.guest = guest
+        self.profile = profile
+        self.lock = threading.RLock()
+        self.start_lock = threading.RLock()
+        self.shared_reader = False
+        self.executable = None
+        self.wait = {}
+        self.proc = None
+        self.closing = None
+        self.resumed = None
+        self.wake = threading.Event()
+        self.turn = None
+        self.pending_client = None
+        self.started = None
+        self.completed = None
+
+    def _home(self):
+        # Never let a missing launcher configuration fall back to ~/.codex.
+        base = (
+            self.root.parents[2]
+            if self.guest and len(self.root.parents) >= 3
+            else self.root
+        )
+        home = base / ".codex-community"
+        configured = os.environ.get("CODEX_HOME")
+        if (
+            not configured
+            or Path(configured) != home
+            or home.resolve() != home
+            or home.is_symlink()
+            or not home.is_dir()
+            or home == Path.home() / ".codex"
+        ):
+            raise Rejected(
+                tr(
+                    "请先启动社区版独立 Codex 环境。",
+                    "Start Banzi with its dedicated CODEX_HOME.",
+                )
+            )
+        return home
+
+    def _notice(self, p, o):
+        method = o.get("method")
+        if method not in ("turn/started", "turn/completed"):
+            return
+        params = o.get("params")
+        if not isinstance(params, dict) or not isinstance(params.get("turn"), dict):
+            return
+        turn = params["turn"].get("id")
+        with self.lock:
+            if not (
+                self.proc is p
+                and self.resumed
+                and self.resumed == params.get("threadId")
+                and isinstance(turn, str)
+                and turn
+            ):
+                return
+            if method == "turn/started":
+                self.started, self.completed = turn, None
+            elif self.started in (None, turn):
+                self.completed = turn
+                self.wake.set()
+
+    def confirmed(self, tid):
+        # The per-thread gate serializes local sends. An older turn's notice
+        # must never retire the writer for a later (possibly unacknowledged) send.
+        with self.lock:
+            turn = self.turn or (self.started if self.pending_client else None)
+            return bool(
+                turn
+                and self.resumed == tid
+                and self.started in (None, turn)
+                and self.completed == turn
+            )
+
+    def _read(self, p):
+        try:
+            for line in p.stdout:
+                o = json.loads(line)
+                if "id" not in o:
+                    self._notice(p, o)
+                    continue
+                if "method" in o:
+                    # Never grant a tool approval from a web session.
+                    self._write(
+                        p,
+                        dict(
+                            id=o["id"],
+                            error=dict(
+                                code=-32601,
+                                message="Requires interactive Codex approval",
+                            ),
+                        ),
+                    )
+                    continue
+                q = self.wait.get(o["id"])
+                if q:
+                    q.put(o)
+        except (ValueError, KeyError, TypeError, AttributeError, OSError, Unknown):
+            # Do not log malformed protocol lines. They may contain user data.
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except (OSError, ValueError):
+                pass
+            try:
+                p.stdout.close()
+            except (OSError, ValueError):
+                pass
+            finished = False
+            with self.lock:
+                if self.proc is p:
+                    finished = (
+                        self.closing is not p
+                        and self.resumed
+                        and self.confirmed(self.resumed)
+                    )
+                    self.proc = None
+                    self.resumed = None
+                    self.wake.set()
+                    for q in list(self.wait.values()):
+                        q.put(None)
+            # EOF can arrive before the OS releases the writer. Reap this
+            # exact child, never a replacement or an unconfirmed running turn.
+            if p.poll() is None:
+                if finished:
+                    self._wait_closed(p)
+                else:
+                    p.wait()
+
+    def _write(self, p, o):
+        with self.lock:
+            try:
+                p.stdin.write((json.dumps(o, ensure_ascii=False) + "\n").encode())
+                p.stdin.flush()
+            except (OSError, ValueError, AttributeError):
+                raise Unknown(tr("Codex 连接中断", "Codex connection interrupted."))
+
+    def start(self):
+        # Reader EOF must be able to wake initialize if the CLI fails to start.
+        with self.start_lock:
+            running = self.proc and self.proc.poll() is None
+            if running and (
+                not self.shared_reader
+                or self.wait
+                or self.resumed
+                or self.turn
+                or not self.executable
+                or not codex_runtime.is_outdated(self.executable)
+            ):
+                return
+            desktop = settings.desktop()
+            home = None if desktop else self._home()
+            exe = codex_executable()
+            if running:
+                self.close()
+            self.resumed = None
+            self.started = None
+            self.completed = None
+            args = [exe, "app-server", "--listen", "stdio://"]
+            if self.guest:
+                from isolation import inline, runtime
+
+                if not self.profile:
+                    raise Rejected(tr("工作环境尚未核验", "Unverified workspace."))
+                # A desktop profile is already installed and verified in the
+                # guest's project. In standalone mode supply the whole table.
+                if desktop:
+                    overrides = self.profile["args"]
+                    tools = self.profile.get("desktopTools", {})
+                else:
+                    overrides, tools = runtime(self.profile, self.root)
+                args = [
+                    exe,
+                    *overrides,
+                    "app-server",
+                    "--listen",
+                    "stdio://",
+                    "-c",
+                    "mcp_servers=" + inline(tools),
+                    "-c",
+                    'web_search="disabled"',
+                    "-c",
+                    "features.memories=false",
+                    "-c",
+                    "features.apps=false",
+                    "-c",
+                    "features.multi_agent=false" if desktop else "agents.enabled=false",
+                    *([] if desktop else ["-c", "features.multi_agent_v2=false"]),
+                    "-c",
+                    "features.plugins=false",
+                ]
+            if desktop:
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.upper().startswith(("STUDIO_", "BANZI_", "CODEX_THREAD"))
+                }
+            else:
+                # Use the credential store selected at setup. Never borrow the
+                # desktop credential or session environment of the parent process.
+                args.extend(["-c", 'cli_auth_credentials_store="file"'])
+                env = {
+                    k: v
+                    for k, v in os.environ.items()
+                    if not k.upper().startswith(("BANZI_", "CODEX_", "OPENAI_"))
+                }
+                if self.guest:
+                    keep = {
+                        "ALLUSERSPROFILE",
+                        "APPDATA",
+                        "COMSPEC",
+                        "HOMEDRIVE",
+                        "HOMEPATH",
+                        "LANG",
+                        "LC_ALL",
+                        "LOCALAPPDATA",
+                        "PATH",
+                        "PATHEXT",
+                        "PROGRAMDATA",
+                        "PROGRAMFILES",
+                        "PROGRAMFILES(X86)",
+                        "PROGRAMW6432",
+                        "SYSTEMDRIVE",
+                        "SYSTEMROOT",
+                        "TEMP",
+                        "TMP",
+                        "TMPDIR",
+                        "USER",
+                        "USERNAME",
+                        "USERPROFILE",
+                        "HOME",
+                        "WINDIR",
+                        "XDG_RUNTIME_DIR",
+                    }
+                    env = {k: v for k, v in env.items() if k.upper() in keep}
+                env["CODEX_HOME"] = str(home)
+
+            # An update can finish between discovery and CreateProcess. Only
+            # retry a missing binary before a process or RPC has been created.
+            def spawn():
+                return subprocess.Popen(
+                    args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    cwd=self.root,
+                    env=codex_runtime.child_environment(exe, env),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+
+            try:
+                p = spawn()
+            except FileNotFoundError:
+                updated = codex_executable()
+                if updated == exe:
+                    raise
+                args[0] = exe = updated
+                p = spawn()
+            self.proc = p
+            self.executable = exe
+            threading.Thread(target=self._read, args=(p,), daemon=True).start()
+            try:
+                self.call(
+                    "initialize",
+                    clientInfo=dict(
+                        name="banzi" if desktop else "banzi_community", version=VERSION
+                    ),
+                    capabilities=dict(experimentalApi=True),
+                )
+                self._write(p, dict(method="initialized", params={}))
+            except Exception:
+                self.close()
+                raise
+
+    @staticmethod
+    def _wait_closed(p):
+        try:
+            p.wait(4)
+        except subprocess.TimeoutExpired:
+            if p.poll() is None:
+                p.terminate()
+            p.wait(4)
+
+    def close(self):
+        with self.lock:
+            p = self.proc
+            self.closing = p
+        if p and p.poll() is None:
+            try:
+                p.stdin.close()
+            except (OSError, ValueError):
+                pass
+            self._wait_closed(p)
+        self.wake.set()
+
+    def call(self, method, **params):
+        # Reserve the connection before another caller can rotate it.
+        # Never hold either lock while waiting for a protocol response.
+        with self.start_lock:
+            if method != "initialize":
+                self.start()
+            with self.lock:
+                proc = self.proc
+                if proc is None:
+                    raise Unknown(tr("Codex 连接中断", "Codex connection interrupted."))
+                uid = uuid.uuid4().hex
+                self.wait[uid] = q = Queue()
+        try:
+            self._write(proc, dict(id=uid, method=method, params=params))
+            try:
+                o = q.get(timeout=40)
+            except Empty:
+                raise Unknown(method + tr(" 回执超时", " response timed out."))
+            if not o:
+                raise Unknown(method + tr(" 回执未知", " response unknown."))
+            if "error" in o:
+                s = o["error"].get("message", "").lower()
+                if self.guest and (hint := guest_diagnostic(s)):
+                    raise Rejected(method + " " + hint)
+                if (
+                    method == "thread/resume"
+                    and o["error"].get("code") == -32600
+                    and "already has an active writer" in s
+                ):
+                    raise OtherWriter(method)
+                if any(
+                    x in s
+                    for x in (
+                        "active writer",
+                        "turn is active",
+                        "turn in progress",
+                        "already active",
+                        "busy",
+                        "no active turn",
+                        "expected turn",
+                        "turn id mismatch",
+                        "turn has already completed",
+                        "not steerable",
+                        "not currently running",
+                    )
+                ):
+                    raise Busy(method)
+                raise Rejected(method + tr(" 被 Codex 拒绝", " rejected by Codex."))
+            return o["result"]
+        finally:
+            with self.lock:
+                self.wait.pop(uid, None)
+
+    def rows(self, method, **args):
+        cursor = None
+        while True:
+            page = self.call(method, limit=100, cursor=cursor, **args)
+            yield from page["data"]
+            cursor = page.get("nextCursor")
+            if not cursor:
+                return
+
+    def models(self):
+        # Pick only visible, selectable offerings. Expose the upstream defaults
+        # first so first-run setup does not depend on a specific subscription.
+        result = {}
+        desktop = settings.desktop()
+        rows = self.rows("model/list", includeHidden=desktop)
+        for model in sorted(rows, key=lambda m: not m.get("isDefault")):
+            name = model.get("model") or model.get("id")
+            if not name or (model.get("hidden") and not desktop):
+                continue
+            choices = list(
+                dict.fromkeys(
+                    item["reasoningEffort"]
+                    for item in model.get("supportedReasoningEfforts", [])
+                    if item.get("reasoningEffort")
+                )
+            )
+            default = model.get("defaultReasoningEffort")
+            if default in choices:
+                choices.sort(key=lambda effort: effort != default)
+            if choices:
+                result.setdefault(name, choices)
+        if not result:
+            raise Rejected(
+                tr(
+                    "没有可用的模型和推理强度。",
+                    "No supported model and effort pair is available.",
+                )
+            )
+        return result
+
+    def project(self, cwd, name, create=True):
+        if settings.desktop():
+            found = [
+                x
+                for x in self.rows("project/list")
+                if any(same(r["path"], cwd) for r in x["roots"])
+            ]
+            if len(found) == 1:
+                return found[0]["id"]
+            if found or not create:
+                raise Rejected("项目归属待核")
+            return self.call(
+                "project/create",
+                name=name,
+                idempotencyKey="banzi-" + key(str(cwd))[:32],
+                roots=[dict(path=str(cwd))],
+            )["project"]["id"]
+
+        # Grouping belongs to Banzi. No Codex project or sidebar is modified.
+        p = Path(cwd)
+        if (
+            not p.is_absolute()
+            or p.resolve() != p
+            or not p.is_dir()
+            or (self.guest and p != self.root.parent)
+            or (not self.guest and p.parent != self.root / "项目")
+        ):
+            raise Rejected(tr("无效的工作区。", "Invalid project directory."))
+        return "local-" + key(str(p))
+
+    def _scope(self, c):
+        if settings.desktop():
+            # Project membership is checked by thread/read. A desktop
+            # read-only connection may also inspect a verified guest history.
+            return
+        uid = c["uid"]
+        cwd = Path(c["cwd"])
+        valid_user = (uid == "owner" and cwd.parent.name == "班长") or (
+            re.fullmatch("[0-9a-f]{64}", uid) and cwd.parent.name == uid
+        )
+        if (
+            not valid_user
+            or self.guest == (uid == "owner")
+            or c["cid"] != uid + ":" + c["member"]
+            or cwd.name != c["member"]
+            or not cwd.is_dir()
+            or cwd.resolve() != cwd
+            or (self.guest and self.root != cwd)
+            or c["project"] != self.project(cwd.parent, "", False)
+        ):
+            raise Rejected(tr("工作范围不匹配。", "Conversation workspace mismatch."))
+
+    def config(self, m, c):
+        self._scope(c)
+        cfg = {"model_reasoning_effort": m["effort"]}
+        if self.guest:
+            from browser_tool import servers
+
+            if c.get("uid") in (None, "owner") or not c.get("verifiedProfile"):
+                raise Rejected(
+                    tr(
+                        "班友工作环境尚未通过隐私核验",
+                        "Unverified teammate permissions.",
+                    )
+                )
+            cfg.update(
+                {
+                    "memories.use_memories": False,
+                    "memories.generate_memories": False,
+                    "shell_environment_policy.inherit": "core",
+                    "mcp_servers": (self.profile or {}).get("desktopTools", {})
+                    if settings.desktop()
+                    else servers((self.profile or {}).get("browser")),
+                }
+            )
+        params = dict(cwd=c["cwd"], model=m["model"], config=cfg)
+        if self.guest:
+            if (
+                not self.profile
+                or self.profile["name"] != c["verifiedProfile"]
+                or not same(c["cwd"], self.root)
+            ):
+                raise Rejected(tr("工作环境不匹配", "Mismatched workspace."))
+        elif c.get("uid") != "owner":
+            raise Rejected(
+                tr(
+                    "班友对话须使用独立工作环境",
+                    "Teammates require an isolated workspace.",
+                )
+            )
+        params.update(thread_permissions(c, self.guest))
+        return params
+
+    def create(self, m, c):
+        args = self.config(m, c)
+        if settings.desktop():
+            args["projectId"] = c["project"]
+        response = self.call(
+            "thread/start", ephemeral=False, allowProviderModelFallback=False, **args
+        )
+        self.verify(response, c)
+        t = response["thread"]
+        if not same(t["cwd"], c["cwd"]):
+            raise Rejected(tr("工作目录不匹配", "Working directory mismatch."))
+        tid = t["id"]
+        if settings.desktop():
+            if not t.get("projectId"):
+                self.call(
+                    "thread/metadata/update", threadId=tid, projectId=c["project"]
+                )
+            elif t["projectId"] != c["project"]:
+                raise Rejected(tr("项目归属待核", "Project ownership mismatch."))
+        self.call("thread/name/set", threadId=tid, name=m["name"])
+        self.call(
+            "thread/settings/update", threadId=tid, model=m["model"], effort=m["effort"]
+        )
+        return tid
+
+    def verify(self, r, c):
+        want = thread_permissions(c, self.guest)
+        sandbox = r.get("sandbox") or {}
+        roots = r.get("runtimeWorkspaceRoots") or []
+        if (
+            (r.get("activePermissionProfile") or {}).get("id") != want["permissions"]
+            or r.get("approvalPolicy") != want["approvalPolicy"]
+            or r.get("approvalsReviewer") != want["approvalsReviewer"]
+            or sandbox.get("type") != "workspaceWrite"
+            or sandbox.get("networkAccess") is not False
+            or len(roots) != 1
+            or not same(roots[0], c["cwd"])
+            or not same(r.get("cwd"), c["cwd"])
+            or any(not same(p, c["cwd"]) for p in sandbox.get("writableRoots", []))
+            or (
+                self.guest
+                and not (
+                    sandbox.get("excludeTmpdirEnvVar")
+                    and sandbox.get("excludeSlashTmp")
+                )
+            )
+        ):
+            raise Rejected(tr("权限配置未加载", "Codex permission policy not applied."))
+
+    def read(self, c, full=True):
+        self._scope(c)
+        t = self.call("thread/read", threadId=c["thread"], includeTurns=full)["thread"]
+        if (
+            t["id"] != c["thread"]
+            or not same(t["cwd"], c["cwd"])
+            or (settings.desktop() and t.get("projectId") != c["project"])
+        ):
+            raise Rejected(tr("原对话归属不符", "Conversation ownership mismatch."))
+        return t
+
+    def update(self, m, c):
+        self.resume(m, c)
+        self.call(
+            "thread/settings/update",
+            threadId=c["thread"],
+            model=m["model"],
+            effort=m["effort"],
+        )
+        self.call("thread/name/set", threadId=c["thread"], name=m["name"])
+
+    def resume(self, m, c):
+        tid = c["thread"]
+        args = self.config(m, c)
+        self.read(c, False)
+        if self.resumed != tid:
+            r = self.call("thread/resume", threadId=tid, excludeTurns=True, **args)
+            self.verify(r, c)
+            if r["thread"]["id"] != tid or not same(r["thread"].get("cwd"), c["cwd"]):
+                raise Rejected(
+                    tr("未接续到原对话", "Unable to resume the same conversation.")
+                )
+            self.resumed = tid
+
+    def send(self, m, c, payload, client_id):
+        self.resume(m, c)
+        opts = dict(input=payload, threadId=c["thread"], clientUserMessageId=client_id)
+        previous = None
+        # During the first ticks of a turn, thread/read can advertise "active"
+        # before including that turn in its history. The owning writer already has
+        # a receipt. Use the exact ID and never guess a target on another writer.
+        for _ in range(2):
+            t = self.read(c)
+            active = next(
+                (a["id"] for a in reversed(t["turns"]) if a["status"] == "inProgress"),
+                None,
+            )
+            if not active and t["status"].get("type") == "active":
+                if (
+                    not self.turn
+                    or self.completed == self.turn
+                    or any(x["id"] == self.turn for x in t["turns"])
+                ):
+                    raise Busy()
+                active = self.turn
+            if not active:
+                break
+            if active == previous:
+                raise Busy()
+            self.turn = active
+            try:
+                o = self.call("turn/steer", expectedTurnId=active, **opts)
+            except Busy:
+                # Only retry a definitive negative reply. A lost acknowledgement
+                # is reconciled by the dispatcher and must never trigger a replay.
+                previous = active
+                continue
+            if o.get("turnId") != active:
+                raise Unknown(tr("插话状态不明", "Message insertion not confirmed."))
+            return active, "插话"
+        else:
+            raise Busy()
+        # A lost receipt can still mean the turn started. Reconcile before closing.
+        self.turn = self.started = self.completed = None
+        self.pending_client = client_id
+        try:
+            o = self.call("turn/start", model=m["model"], effort=m["effort"], **opts)
+        except Rejected:
+            self.pending_client = None
+            raise
+        self.turn = o["turn"]["id"]
+        self.pending_client = None
+        return self.turn, "已提交"
+
+
+class Native:
+    """Only a writer may resume a thread. Unsubscribe alone can leave its OS lock held."""
+
+    def __init__(self, root, guest=False, profile=None):
+        self.root = Path(root)
+        self.guest = guest
+        self.profile = profile
+        self.reader = self._connect()
+        self.reader.shared_reader = True
+        self.writers = {}
+        self.gates = {}
+        self.lock = threading.Lock()
+
+    def _connect(self):
+        return _Connection(self.root, self.guest, self.profile)
+
+    def _gate(self, tid):
+        with self.lock:
+            return self.gates.setdefault(tid, threading.RLock())
+
+    def rows(self, method, **args):
+        return self.reader.rows(method, **args)
+
+    def models(self):
+        return self.reader.models()
+
+    def project(self, *args, **kw):
+        return self.reader.project(*args, **kw)
+
+    def call(self, method, **params):
+        tid = params.get("threadId")
+        if not tid:
+            return self.reader.call(method, **params)
+        with self._gate(tid):
+            if tid in self.writers:
+                return self.writers[tid].call(method, **params)
+            if method == "thread/read":
+                return self.reader.call(method, **params)
+            with closing(self._connect()) as api:
+                return api.call(method, **params)
+
+    def create(self, m, c):
+        with closing(self._connect()) as api:
+            return api.create(m, c)
+
+    def update(self, m, c):
+        tid = c["thread"]
+        with self._gate(tid):
+            if tid in self.writers:
+                return self.writers[tid].update(m, c)
+            with closing(self._connect()) as api:
+                return api.update(m, c)
+
+    def _release(self, tid, api):
+        if self.writers.get(tid) is api:
+            del self.writers[tid]
+            api.close()
+
+    def _finished(self, api, t):
+        if t["status"]["type"] not in ("idle", "systemError", "notLoaded"):
+            return False
+        turns = t["turns"]
+        if any(x["status"] == "inProgress" for x in turns) or (
+            turns and in_progress(turns[-1])
+        ):
+            return False
+        started = api.started
+        if (
+            isinstance(started, str)
+            and started
+            and started != api.turn
+            and not any(
+                x["id"] == started
+                and x["status"] in ("completed", "failed", "interrupted")
+                and not in_progress(x)
+                for x in turns
+            )
+        ):
+            return False
+        if not api.turn and not api.pending_client:
+            return True
+        found = find_turn(turns, dict(turn=api.turn, client=api.pending_client))
+        return bool(
+            found
+            and found["status"] in ("completed", "failed", "interrupted")
+            and not in_progress(found)
+        )
+
+    def read(self, c, full=True):
+        tid = c["thread"]
+        with self._gate(tid):
+            api = self.writers.get(tid)
+            if not api:
+                return self.reader.read(c, full)
+            t = api.read(c, full)
+            if full and self._finished(api, t):
+                self._release(tid, api)
+            return t
+
+    def _watch(self, c, api):
+        # Delivery, revocation and the message queue may stop polling independently.
+        tid = c["thread"]
+        while True:
+            api.wake.wait(5)
+            api.wake.clear()
+            with self._gate(tid):
+                if self.writers.get(tid) is not api:
+                    return
+                proc = api.proc
+                # A matching completion from our writer is definitive. Do not
+                # hold the desktop lock for another (possibly failing) RPC.
+                if not proc or proc.poll() is not None or api.confirmed(tid):
+                    self._release(tid, api)
+                    return
+                try:
+                    status = api.read(c, False)["status"]["type"]
+                    if status != "active" and self._finished(api, api.read(c)):
+                        self._release(tid, api)
+                        return
+                except (
+                    Unknown,
+                    Rejected,
+                    OSError,
+                    KeyError,
+                    ValueError,
+                    TypeError,
+                    AttributeError,
+                ):
+                    continue
+
+    def _owner_queue(self, c):
+        if (
+            self.guest
+            or c.get("uid") != "owner"
+            or c.get("cid") != "owner:" + c["member"]
+        ):
+            raise Busy(tr("会话使用中", "Conversation busy."))
+        self.reader.read(
+            c, False
+        )  # Check thread id, project and working directory again.
+
+    def _queue_target(self, c):
+        if not settings.desktop() or not self.guest:
+            return self._owner_queue(c)
+        p = self.profile or {}
+        if p.get("name") != c.get("verifiedProfile") or not same(self.root, c["cwd"]):
+            raise Busy("等待原工作环境可用")
+        thread = self.reader.read(c, False)
+        saved = p.get("desktopProof")
+        if saved:
+            if saved != desktop_proof(c, thread):
+                raise Busy("等待原工作环境可用")
+        elif not desktop_proof(c, thread, expected=p):
+            # Re-isolation clears the old pin. Never accept a missing pin on
+            # identity alone: require full equality to the verified policy.
+            raise Busy("等待原工作环境可用")
+
+    def queued(self, c, client_id):
+        self._queue_target(c)
+        return next(
+            (
+                q["id"]
+                for q in self.reader.rows("thread/queue/list", threadId=c["thread"])
+                if q.get("clientUserMessageId") == client_id
+            ),
+            None,
+        )
+
+    def desktop_steer(self, c, title, queue_id, client_id, turn_id, expected):
+        # An independent app-server cannot turn/steer a desktop-owned turn.
+        # Use the desktop's own Steer action, scoped to this exact queue entry.
+        # Never resume a second writer, activate a window or delete a queue item.
+        if not settings.desktop() or os.name != "nt" or not title:
+            return False
+        self._owner_queue(c)
+        t = self.reader.read(c)
+        if t.get("name") != title or not t["turns"]:
+            return False
+        last = t["turns"][-1]
+        if (
+            last["id"] != turn_id
+            or last.get("completedAt") is not None
+            or last.get("error")
+        ):
+            return False
+        if last["status"] not in ("interrupted", "inProgress"):
+            return False
+        queue = list(self.reader.rows("thread/queue/list", threadId=c["thread"]))
+        matches = [
+            (i, q)
+            for i, q in enumerate(queue, 1)
+            if q.get("id") == queue_id and q.get("clientUserMessageId") == client_id
+        ]
+        if len(matches) != 1:
+            return False
+        index, q = matches[0]
+        items = q.get("input", [])
+        if not items or any(
+            x["type"] != "text" or not x["text"].startswith("【飞书】") for x in items
+        ):
+            return False
+        if [x["text"] for x in items] != expected:
+            return False
+        text = "\n".join(x["text"] for x in items)
+        for row in queue:
+            if row is q:
+                continue
+            other = "\n".join(x.get("text", "") for x in row.get("input", []))
+            if preview_conflict(text, other):
+                return False
+        args = dict(title=title, text=text, index=index, count=len(queue), invoke=True)
+        result = subprocess.run(
+            [
+                "pwsh.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(Path(__file__).with_name("desktop_steer.ps1")),
+            ],
+            input=json.dumps(args).encode() + b"\n",
+            capture_output=True,
+            timeout=7,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        code = result.stdout.strip().decode("ascii", "replace")
+        if result.returncode == 0 and code == "invoked":
+            return True
+        raise GuidePending(code)
+
+    def _enqueue(self, c, payload, client_id):
+        self._queue_target(c)
+        if self.guest and (
+            not payload
+            or any(
+                x.get("type") != "text" or not x.get("text", "").startswith("【飞书】")
+                for x in payload
+            )
+        ):
+            raise Busy("等待原工作环境可用")
+        # Only an explicit writer conflict on resume gets here. Never queue after
+        # an uncertain turn/start or steer, which could already have succeeded.
+        result = self.reader.call(
+            "thread/queue/add",
+            threadId=c["thread"],
+            input=payload,
+            clientUserMessageId=client_id,
+        )
+        q = result.get("queuedSubmission") or {}
+        if not q.get("id") or q.get("clientUserMessageId") != client_id:
+            raise Unknown(
+                tr("Codex 排队回执待核实", "Unconfirmed Codex queue receipt.")
+            )
+        return q["id"], "已入原队列"
+
+    def send(self, m, c, payload, client_id):
+        tid = c["thread"]
+        with self._gate(tid):
+            api = self.writers.get(tid)
+            # The final reply may have arrived just before the writer watcher
+            # releases it. Retire only after verifying the exact completed turn.
+            if (
+                api
+                and api.turn
+                and getattr(api, "executable", None)
+                and codex_runtime.is_outdated(api.executable)
+                and self._finished(api, api.read(c))
+            ):
+                self._release(tid, api)
+                api = None
+            if api:
+                return api.send(m, c, payload, client_id)
+            api = self._connect()
+            keep = False
+            try:
+                result = api.send(m, c, payload, client_id)
+                keep = True
+                return result
+            except OtherWriter:
+                return self._enqueue(c, payload, client_id)
+            except Rejected:
+                raise
+            except Exception:
+                # An unacknowledged submission might be running. Never retry it here.
+                keep = api.resumed == tid
+                raise
+            finally:
+                if keep:
+                    self.writers[tid] = api
+                    threading.Thread(
+                        target=self._watch, args=(dict(c), api), daemon=True
+                    ).start()
+                else:
+                    api.close()
+
+    def close(self):
+        for tid in list(self.writers):
+            with self._gate(tid):
+                if tid in self.writers:
+                    self._release(tid, self.writers[tid])
+        self.reader.close()

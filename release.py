@@ -1,0 +1,155 @@
+"""Build from an explicit source manifest. Never package an installed workspace."""
+
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+
+ROOT = Path(__file__).resolve().parent
+MANIFEST = """
+.github/FUNDING.yml.example .github/ISSUE_TEMPLATE/bug.yml .github/ISSUE_TEMPLATE/idea.yml .github/workflows/test.yml
+.gitignore CONTRIBUTING.md LICENSE README.en.md README.md SECURITY.md THIRD_PARTY.md
+Demo-Mac.command Demo-Windows.cmd Start-Mac.command Start-Windows.cmd requirements-macos.txt
+docs/browser.md docs/verification.md docs/en.png docs/zh.png
+guides/banzi-common/SKILL.md guides/banzi-common/牛.md guides/banzi-common/马.md
+guides/banzi-skill-management/SKILL.md guides/banzi-team-operations/SKILL.md guides/ego.md
+skills/brief/SKILL.md skills/content-planning/SKILL.md skills/data-analysis/SKILL.md skills/operations/SKILL.md
+avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format.js codex_runtime.py demo.py deputy.py
+desktop_steer.ps1 ego.mjs extensions.py feishu.cjs guest_config.py i18n.js index.html install.py isolation.py
+launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json protect.py
+register.cjs release.py reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
+skill_api.py skill_api_tool.py test_skill_api.py test_skill_api_tool.py
+test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
+test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py test_outgoing.cjs test_pair_window.py
+test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py
+test_unified_runtime.py test_unified_team.py test_unified_web.cjs test_unified_web.py
+""".split()
+MANIFEST.extend(f"avatars/{i:02d}.png" for i in range(1, 65))
+MANIFEST.extend(
+    f"docs/step-{language}-{i}.png" for language in ("zh", "en") for i in range(1, 4)
+)
+PRIVATE = re.compile(
+    r"(?i)(?:[A-Z]:[/\\](?:users|codex)[/\\]|[/]Users[/][^/]+/|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|cli_[A-Za-z0-9]{12,}|(?:ou|on|om|oc)_[0-9a-f]{18,}|sk-[a-z0-9_-]{25,}|gh[pousr]_[A-Za-z0-9]{28,}|BEGIN [A-Z ]*PRIVATE KEY-----)"
+)
+
+
+def require(ok, name):
+    if not ok:
+        raise ValueError("Release check failed: " + name)
+
+
+def source():
+    require(
+        not any(
+            (ROOT / f).exists()
+            for f in (
+                ".安装标记",
+                "工作区",
+                ".private",
+                "desktop-rules.txt",
+                "shared_read.py",
+                "scoped_browser.py",
+                "metric_tool.py",
+                "skill_clients.py",
+                *(
+                    p.name
+                    for pattern in ("*_api.py", "*_worker.py")
+                    for p in ROOT.glob(pattern)
+                    if p.name not in MANIFEST
+                ),
+                "guest_browser.mjs",
+            )
+        ),
+        "use a clean source checkout",
+    )
+    payload = {}
+    for rel in sorted(MANIFEST):
+        p = ROOT / rel
+        require(
+            p.is_file()
+            and p.resolve() == p
+            and p.stat().st_nlink == 1
+            and rel not in payload,
+            rel,
+        )
+        raw = p.read_bytes()
+        if rel.endswith(".png"):
+            require(
+                raw.startswith(b"\x89PNG\r\n\x1a\n")
+                and not any(
+                    chunk in raw for chunk in (b"tEXt", b"eXIf", b"iTXt", b"zTXt")
+                ),
+                rel,
+            )
+        else:
+            text = raw.decode("utf-8").replace("\r\n", "\n")
+            require(not PRIVATE.search(text), rel)
+            if rel.endswith(".py"):
+                compile(text, rel, "exec")
+            if rel.endswith(".md"):
+                for link in re.findall(r"\]\(([^)]+)\)", text):
+                    require(
+                        link.startswith("https://") or (p.parent / link).is_file(), rel
+                    )
+            if rel.endswith(".json"):
+                json.loads(text)
+            raw = (text.replace("\n", "\r\n") if rel.endswith(".cmd") else text).encode(
+                "utf8"
+            )
+        payload[rel] = raw
+    version = json.loads(payload["package.json"])["version"]
+    lock = json.loads(payload["package-lock.json"])
+    require(re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?", version), "version")
+    require(
+        version == lock["version"] == lock["packages"][""]["version"], "package-lock"
+    )
+    require(f'VERSION = "{version}"'.encode() in payload["settings.py"], "settings")
+    require(
+        all(version.encode() in payload[k] for k in ("README.md", "README.en.md")),
+        "readme",
+    )
+    require(payload["LICENSE"].startswith(b"MIT License"), "license")
+    for name, item in lock["packages"].items():
+        if name:
+            require(
+                item["resolved"].startswith("https://registry.npmjs.org/")
+                and item["integrity"].startswith("sha512-"),
+                "dependencies",
+            )
+    return "Banzi-Community-" + version, payload
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    release, data = source()
+    if args.check:
+        print(release, len(data), "checked")
+        return
+    directory = ROOT / "dist"
+    require(directory.resolve() == directory, "dist")
+    directory.mkdir(exist_ok=True)
+    out = directory / (release + ".zip")
+    with ZipFile(out, "x") as z:
+        for rel, raw in data.items():
+            info = ZipInfo(release + "/" + rel, (2026, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = (
+                0o100755 if rel.endswith(".command") else 0o100644
+            ) << 16
+            z.writestr(info, raw, compress_type=ZIP_DEFLATED)
+    with ZipFile(out) as z:
+        require(
+            len(z.namelist()) == len(data)
+            and z.testzip() is None
+            and all(z.read(release + "/" + rel) == raw for rel, raw in data.items()),
+            "readback",
+        )
+    print(out.name, len(data), sha256(out.read_bytes()).hexdigest())
+
+
+if __name__ == "__main__":
+    main()

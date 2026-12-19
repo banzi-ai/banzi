@@ -1,0 +1,668 @@
+import json
+import mimetypes
+import re
+import secrets
+import shutil
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit
+from textwrap import dedent
+
+import settings
+from bridge import Bridge
+from login import DesktopLogin
+from messages import Dispatcher, file_ok, ticket
+from native import Rejected, Unknown, key
+from settings import language, project_links, is_guest_enabled, tr
+from team import BASE, MANAGEMENT, Team, allowed, ensure, sender_name, teammate_name
+
+
+# Tabs opened before a desktop upgrade still hold the old avatar URLs.
+# Keep only the original 64 names, in desktop ID order. These are lookup
+# keys only. The file served must still be in the current avatar catalog.
+_OLD_AVATAR_NAMES = """
+horse-n01 ox-n02 horse-n03 ox-n04 horse-n05 ox-n06 horse-n07 horse-n08
+ox-n09 horse-n10 ox-n11 horse-n12 ox-n13 horse-n14 horse-n15 ox-n16
+horse-n17 ox-n18 ox-n19 horse-n20 horse-n21 ox-n22 ox-n23 ox-n24
+ox-n25 horse-n26 ox-n27 ox-n28 ox-n29 ox-n30 horse-n31 horse-n32
+horse-n33 horse-n34 horse-n35 ox-n36 ox-n37 ox-n38 horse-n39 ox-n40
+horse-n41 ox-n42 horse-n43 ox-n44 horse-n45 ox-n46 horse-n47 horse-n48
+horse-n49 ox-n50 horse-n51 ox-bay ox-black ox-blue ox-detective ox-gold
+ox-milk ox-pink horse-bay horse-black horse-blue horse-gold horse-milk horse-pink
+""".split()
+_DESKTOP_AVATAR_ALIASES = {
+    f"avatars/{name}.png": "avatars/" + settings.DESKTOP_AVATARS[f"{i:02}"] + ".png"
+    for i, name in enumerate(_OLD_AVATAR_NAMES, 1)
+}
+
+
+def _skill_text(path):
+    # Only read regular files in the registered skill directory.
+    try:
+        if not path.is_file() or path.resolve() != path or path.stat().st_nlink != 1:
+            return ""
+        with path.open(encoding="utf-8-sig") as stream:
+            return stream.read(16384)
+    except (OSError, UnicodeError, RuntimeError):
+        return ""
+
+
+def _display_fields(text, section=""):
+    """Only the plain, quoted and block scalars used by Codex display fields."""
+    if section:
+        block = re.search(rf"(?m)^{section}:[ \t]*\n((?:[ \t]+[^\n]*\n?)+)", text)
+        if not block:
+            return {}
+        text = dedent(block[1])
+    fields = {}
+    for match in re.finditer(
+        r"(?m)^(display[-_]name|short[-_]description|display[-_]description|description):[ \t]*(.*)$",
+        text,
+    ):
+        value = match[2].strip()
+        if re.fullmatch(r"[|>][-+]?", value):
+            lines = re.match(r"\n((?:[ \t]+[^\n]*\n?)+)", text[match.end():])
+            value = dedent(lines[1]).strip() if lines else ""
+        elif value.startswith('"'):
+            try:
+                value, _ = json.JSONDecoder().raw_decode(value)
+            except ValueError:
+                continue
+        elif value.startswith("'"):
+            quoted = re.fullmatch(r"'((?:[^']|'')*)'(?:\s+#.*)?", value)
+            if not quoted:
+                continue
+            value = quoted[1].replace("''", "'")
+        else:
+            value = re.split(r"\s+#", value, 1)[0]
+        fields[match[1].replace("-", "_")] = " ".join(value.split())
+    return fields
+
+
+def skill_hint(path):
+    """Return literal Chinese display text only, never instructions or inferred copy."""
+    text = _skill_text(path)
+    header = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", text, re.S)
+    if not header:
+        return ""
+    ui = _display_fields(_skill_text(path.parent / "agents/openai.yaml"), "interface")
+    meta = _display_fields(header[1], "metadata")
+    fields = _display_fields(header[1])
+    title = re.match(
+        r"(?:#[ \t]+([^\n]+)|\*\*名称[：:][ \t]*(.+?)\*\*)",
+        text[header.end():].lstrip(),
+    )
+    heading = (title[1] or title[2]).strip() if title else ""
+
+    def chinese(*values):
+        return next((v for v in values if v and re.search(r"[\u3400-\u9fff]", v)), "")
+
+    parts = re.split(r"\s+·\s+", heading)
+    if len(parts) == 2 and any(not chinese(part) for part in parts):
+        heading = chinese(*parts)
+    name = chinese(
+        ui.get("display_name"), meta.get("display_name"), fields.get("display_name"), heading
+    )
+    description = chinese(
+        ui.get("short_description"), meta.get("short_description"),
+        meta.get("display_description"), fields.get("short_description"),
+        fields.get("description"),
+    )
+    if description:
+        # A bilingual description can contain a separate English sentence.
+        first, _, rest = description.partition("。 ")
+        if rest and chinese(first) and not chinese(rest):
+            description = first + "。"
+    return "\n".join(dict.fromkeys(v for v in (name, description) if v))
+
+
+class App:
+    def __init__(self, team, port):
+        self.t = team
+        self.port = port
+        self.demo = getattr(team, "demo", False)
+        # An installation's data layout determines its capabilities. Requests
+        # may never enable the desktop management API or scoped tool endpoints.
+        self.desktop = settings.desktop() and not self.demo
+        self.roles = ("owner", "management") if self.desktop else ("owner",)
+        self.d = Dispatcher(team)
+        self.f = team.bridge(team, self.d) if self.demo else Bridge(team, self.d)
+        self.login = team.demo_login if self.demo else DesktopLogin()
+        for k in self.roles:
+            if not team.s.get("token:" + k):
+                team.s.put("token:" + k, secrets.token_urlsafe(40))
+
+    def role(self, token):
+        for k in self.roles:
+            if (
+                token
+                and token.isascii()
+                and secrets.compare_digest(self.t.s.get("token:" + k), token)
+            ):
+                return k
+        return None
+
+    def upload(self, x, r, n):
+        ensure(x.get("conversation", "") == "", "班友的会话仅供查看")
+        c = self.owner(x["mid"])
+        name = Path(x["name"]).name
+        ensure(
+            name not in (".", "..", "")
+            and name == x["name"]
+            and not re.search(r"[:/\\\x00-\x1f]", name)
+            and n > 0,
+            "文件名或内容不可用",
+        )
+        home = Path(c["cwd"]) / "附件"
+        p = home / ticket() / name
+        ensure(p.resolve() == p)
+        p.parent.mkdir()
+        ensure(
+            p.parent.resolve() == p.parent
+            and not name.endswith((" ", "."))
+            and not Path(name).is_reserved()
+        )
+        ensure(
+            shutil.disk_usage(home).free >= n,
+            tr("附件存储空间不足。", "Not enough free space for this file."),
+        )
+        with p.open("xb") as f:
+            try:
+                while n:
+                    block = r.read(min(n, 1024 * 512))
+                    ensure(block, "上传中断")
+                    f.write(block)
+                    n -= len(block)
+                f.flush()
+            except Exception:
+                f.close()
+                p.unlink(missing_ok=True)
+                raise
+        return {"file": p.relative_to(home).as_posix()}
+
+    def owner(self, mid):
+        t = self.t.get()
+        m = self.t.member(t, mid)
+        ensure(m.get("ready"), "成员创建尚未完成")
+        return t["chats"]["owner:" + mid]
+
+    def conversations(self, t, mid):
+        # List identity labels only. An opaque selector is scoped to one member
+        # and one immutable thread, even for archived or re-created chats.
+        m = self.t.member(t, mid)
+        ensure(m.get("ready"), "成员创建尚未完成")
+        owner = t["chats"]["owner:" + mid]
+        ensure(owner["uid"] == "owner" and owner["member"] == mid)
+        rows = {"": (owner, dict(key="", name="班长", mine=True, state=""))}
+        for saved, c in [
+            *t["chats"].items(),
+            *((None, c) for c in t.get("archived", [])),
+        ]:
+            uid = c.get("uid", "")
+            if c.get("member") != mid or uid == "owner" or not c.get("thread"):
+                continue
+            if (
+                not re.fullmatch("[0-9a-f]{64}", uid)
+                or c.get("cid") != uid + ":" + mid
+                or saved not in (None, c["cid"])
+                or not c.get("project")
+                or Path(c["cwd"]) != self.t.root / "项目" / uid / mid
+            ):
+                continue
+            ident = key("owner-history", mid, c["cid"], c["thread"])
+            if ident in rows:
+                continue
+            alias = t.get("viewNames", {}).get(uid, "")
+            name = teammate_name(t, uid)
+            state = (
+                "已归档"
+                if saved is None
+                else "已停止分享"
+                if saved in t["revoked"]
+                else ""
+            )
+            rows[ident] = (
+                c,
+                dict(key=ident, name=name, alias=alias, mine=False, state=state),
+            )
+        return rows
+
+    def summary_users(self, t):
+        # Group by the verified conversation owner, never by a display name.
+        # The shared owner workspace cannot distinguish multiple bound identities.
+        owners = set(t["owners"])
+        owner_name = (
+            sender_name(self.t.s.get("owner-name:" + next(iter(owners))))
+            if len(owners) == 1
+            else ""
+        )
+        labels = {"owner": owner_name + "（班长）" if owner_name else "班长"}
+        for c in t["chats"].values():
+            uid = c["uid"]
+            if uid in labels:
+                continue
+            if not re.fullmatch("[0-9a-f]{64}", uid) or uid not in t["people"]:
+                continue
+            labels[uid] = teammate_name(t, uid)
+        users = {}
+        counts = {}
+        for label in labels.values():
+            counts[label] = counts.get(label, 0) + 1
+        seen = {}
+        for uid, label in labels.items():
+            seen[label] = seen.get(label, 0) + 1
+            if counts[label] > 1:
+                label += " · " + str(seen[label])
+            users[uid] = dict(key=key("summary-user", uid), name=label)
+            if uid != "owner" and t.get("viewNames", {}).get(uid):
+                users[uid]["custom"] = True
+        return users
+
+    def handle(self, role, act, x):
+        team = self.t
+        s = team.s
+        if act == "login":
+            ensure(
+                isinstance(x.get("digits"), str)
+                and re.fullmatch(r"[0-9]{6}", x["digits"])
+            )
+            ensure(
+                self.login.approve(self.port, x["digits"].encode()), "未确认本机登录"
+            )
+            return dict(token=s.get("token:owner"))
+        if act == "check":
+            return dict(
+                version=settings.VERSION,
+                role=role,
+                language=language(),
+                links=project_links(),
+                demo=self.demo,
+                desktop=self.desktop,
+            )
+        ensure(role in self.roles, "请先登录")
+        t = team.get()
+        mid = x.get("mid", "")
+        if act == "members":
+            rows = []
+            catalog = team.available_skills()
+            # Keep paths server-side when looking up a bound entry. A different
+            # installation with the same slug may have entirely different text.
+            hints = {path: skill_hint(Path(path)) for path in catalog}
+            if self.desktop:
+                for name in MANAGEMENT:
+                    path = BASE / "skills" / name / "SKILL.md"
+                    hints[str(path)] = skill_hint(path)
+            for m in t["members"].values():
+                if m.get("retired") or not m.get("ready"):
+                    continue
+                c = self.owner(m["id"])
+                info = self.f.info(m["id"])
+                if role != "owner":
+                    # Only the owner sees QR codes and identity confirmations.
+                    info = {k: info[k] for k in ("bound", "state") if k in info}
+                if self.demo:
+                    permissions = "仅使用演示数据。"
+                elif self.desktop:
+                    permissions = m.get(
+                        "environment",
+                        "沿用班长的 Codex 工作环境，每位班友使用独立的工作环境。",
+                    )
+                else:
+                    permissions = "使用社区版独立的 Codex 工作区。"
+                # Existing installations manage these as actual Skill
+                # bindings. Only a new team receives them as built-ins.
+                management = (
+                    list(MANAGEMENT) if m["id"] == "deputy" and not self.desktop else []
+                )
+                rows.append(
+                    dict(
+                        {
+                            k: m[k]
+                            for k in [
+                                "id",
+                                "name",
+                                "role",
+                                "kind",
+                                "avatar",
+                                "model",
+                                "effort",
+                                "duty",
+                            ]
+                        },
+                        business=list(m["business"]),
+                        businessHints={
+                            slug: hints[path]
+                            for slug, path in m["business"].items()
+                            if hints.get(path)
+                        },
+                        management=management,
+                        feishu=info,
+                        cwd="Demo / " + m["name"] if self.demo else c["cwd"],
+                        permissions=permissions,
+                    )
+                )
+            return dict(
+                rows=rows,
+                avatars=team.avatars,
+                role=role,
+                models=team.model_options(),
+                guests=is_guest_enabled() and not self.demo,
+                skills=catalog,
+                skillHints={slug: hints[path] for path, slug in catalog.items() if hints[path]},
+                links=project_links(),
+                language=language(),
+                demo=self.demo,
+                desktop=self.desktop,
+            )
+        if act == "summary":
+            args = (mid, x.get("day", ""), x.get("kind", ""))
+            user = x.get("user", "")
+            if role != "owner":
+                ensure(user == "", "仅班长可按委托人筛选")
+                return dict(items=team.summary(*args))
+            users = self.summary_users(t)
+            ensure(
+                isinstance(user, str)
+                and (not user or any(p["key"] == user for p in users.values())),
+                "委托人已变更，请刷新",
+            )
+            for member, binding in t["apps"].items():
+                if not t["members"][member].get("retired"):
+                    self.f.request_names(member, binding)
+            return dict(
+                users=list(users.values()),
+                items=team.summary(*args, users=users, user=user),
+            )
+        if self.demo:
+            ensure(
+                act not in ("bind", "confirm", "disconnect", "external", "cancel"),
+                tr(
+                    "演示模式不连接外部账号",
+                    "External accounts are disabled in demo mode.",
+                ),
+            )
+        if act == "edit":
+            team.edit(mid, x)
+            return {}
+        if act in ("local", "external", "unbind"):
+            team.bind(mid, act, x["skill"])
+            return {}
+        if act == "maintain":
+            ensure(self.desktop and role == "management")
+            from operations import maintain
+
+            return maintain(self, x)
+        ensure(role == "owner", "该操作仅限班长本人")
+        if act == "hire":
+            skills = x.get("skills", [])
+            ensure(
+                isinstance(skills, list)
+                and all(isinstance(slug, str) for slug in skills)
+                and len(set(skills)) == len(skills),
+                tr("请重新选择可用的业务 Skill。", "Select currently available business skills."),
+            )
+            result = team.hire(x, skills=skills)
+            if self.demo:
+                self.f.link(result)
+            return dict(mid=result)
+        if act == "conversations":
+            rows = self.conversations(t, mid)
+            if len(rows) > 1:
+                self.f.request_names(mid, t["apps"].get(mid))
+            return dict(items=[row for _, row in rows.values()])
+        selection = x.get("conversation", "")
+        if act == "view-name":
+            name = x.get("name")
+            ensure(
+                isinstance(name, str)
+                and len(name.strip()) <= 32
+                and not re.search(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", name),
+                "请填写不超过 32 个字的备注",
+            )
+            with team.lock:
+                latest = team.get()
+                ensure(isinstance(selection, str) and selection, "请先选择班友的会话")
+                found = self.conversations(latest, mid).get(selection)
+                ensure(found and not found[1]["mine"], "会话不存在或已变更")
+                uid = found[0]["uid"]
+                names = latest.setdefault("viewNames", {})
+                if name.strip():
+                    names[uid] = name.strip()
+                else:
+                    names.pop(uid, None)
+                team.save(latest)
+            if self.desktop and not team.mockapi:
+                # Do not hold up incoming messages during a desktop RPC.
+                from sidebar import repair_saved_labels
+
+                linked = [cid for cid, c in latest["chats"].items() if c["uid"] == uid]
+                try:
+                    missing = repair_saved_labels(team, linked)
+                    if missing:
+                        team.sidebar(missing)
+                except Exception:
+                    team.s.put("sidebar:pending", True)
+            return {}
+        if act == "history" and selection != "":
+            ensure(
+                isinstance(selection, str) and re.fullmatch("[a-f0-9]{64}", selection),
+                "会话不存在或已变更",
+            )
+            found = self.conversations(t, mid).get(selection)
+            ensure(found, "会话不存在或已变更")
+            chat, info = found
+            ensure(
+                not info["mine"] and Path(chat["cwd"]).resolve() == Path(chat["cwd"])
+            )
+            return dict(items=self.d.history(chat, owner_view=True))
+        ensure(selection == "", "班友的会话仅供查看")
+        c = self.owner(mid)
+        if act == "history":
+            return dict(items=self.d.history(c))
+        if act == "post":
+            return dict(status=self.d.accept(c, x["id"], x["text"], x["files"]))
+        if act == "bind":
+            self.f.start_pair(mid)
+        elif act == "confirm":
+            self.f.confirm(mid, x["token"], role)
+        elif act == "cancel":
+            self.f.cancel(mid)
+        elif act == "disconnect":
+            self.f.unbind(mid)
+        else:
+            raise Rejected("未知请求")
+        return {}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def reply(self, n, data, kind="application/json", filename=None):
+        if kind == "application/json" and not filename:
+            data = json.dumps(data, ensure_ascii=False).encode("utf8")
+        self.send_response(n)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", kind)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; base-uri 'none'",
+        )
+        if filename:
+            self.send_header(
+                "Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename)
+            )
+        self.send_header(
+            "Content-Length",
+            str(data.stat().st_size if isinstance(data, Path) else len(data)),
+        )
+        self.end_headers()
+        if isinstance(data, Path):
+            with data.open("rb") as f:
+                shutil.copyfileobj(f, self.wfile)
+        else:
+            self.wfile.write(data)
+
+    def handle_call(self, write):
+        host = "127.0.0.1:" + str(self.server.server_port)
+        ensure(self.headers.get_all("Host") == [host])
+        route = urlsplit(self.path).path
+        app = self.server.app
+        if not write:
+            path = {
+                "/": "index.html",
+                "/ui.js": "ui.js",
+                "/i18n.js": "i18n.js",
+                "/style.css": "style.css",
+                "/chat_format.js": "chat_format.js",
+            }.get(route)
+            if route.startswith("/avatars/"):
+                path = route[1:]
+                if app.desktop:
+                    path = _DESKTOP_AVATAR_ALIASES.get(path, path)
+                ensure(path in {a["file"] for a in app.t.avatars})
+            ensure(path)
+            f = allowed(BASE, path)
+            self.reply(
+                200,
+                f,
+                "text/javascript; charset=utf-8"
+                if path.endswith(".js")
+                else mimetypes.guess_type(str(f))[0] or "application/octet-stream",
+            )
+            return
+        ensure(
+            self.headers.get_all("Origin") == ["http://" + host]
+            and not self.headers.get("Transfer-Encoding")
+            and self.headers.get("Sec-Fetch-Site", "same-origin") == "same-origin"
+        )
+        role = app.role(self.headers.get("X-Banzi", ""))
+        ensure(len(self.headers.get_all("Content-Length", [])) == 1)
+        n = int(self.headers["Content-Length"])
+        ensure(n >= 0)
+        scoped = route in ("/api/scoped-read", "/api/scoped-browser", "/api/scoped-skill")
+        if scoped:
+            ensure(app.desktop and n <= 128 * 1024)
+        ensure(
+            route == "/upload" or n <= 2 * 1024 * 1024,
+            tr("请求过大", "Request too large."),
+        )
+        if route == "/upload":
+            ensure(role == "owner" and not self.headers.get("X-Conversation"))
+            ensure(
+                not getattr(app.t, "demo", False),
+                tr("演示模式不接收真实文件", "Demo mode does not accept real files."),
+            )
+            result = app.upload(
+                dict(
+                    mid=self.headers.get("X-Member", ""),
+                    name=unquote(self.headers.get("X-Name", "")),
+                ),
+                self.rfile,
+                n,
+            )
+        else:
+            ensure(
+                self.headers.get_content_type() == "application/json"
+                and route.startswith("/api/")
+            )
+            x = json.loads(self.rfile.read(n))
+            ensure(isinstance(x, dict))
+            if scoped:
+                # Access to each operation is independently checked by the
+                # extension against the server-side conversation and grant.
+                ensure(
+                    set(x) == {"profile", "op", "args"}
+                    and len(self.headers.get_all("X-Read-Grant", [])) == 1
+                )
+                if route == "/api/scoped-browser":
+                    from extensions import serve_browser as serve
+
+                    message = "本次浏览器操作不可用"
+                elif route == "/api/scoped-skill":
+                    from extensions import serve_skill as serve
+
+                    message = "本次业务接口调用不可用，请核对绑定和参数。"
+                else:
+                    from extensions import serve_read as serve
+
+                    message = "本次只读汇总不可用"
+                try:
+                    result = serve(
+                        app.t,
+                        app.f,
+                        x["profile"],
+                        self.headers["X-Read-Grant"],
+                        x["op"],
+                        x["args"],
+                    )
+                except Exception:
+                    raise Rejected(message) from None
+                self.reply(200, result)
+                return
+            if route == "/api/file":
+                ensure(role == "owner" and x.get("conversation", "") == "")
+                f = file_ok(app.owner(x["mid"]), x["bucket"], x["file"])
+                self.reply(200, f, "application/octet-stream", f.name)
+                return
+            result = app.handle(role, route[5:], x)
+        self.reply(200, result)
+
+    def safe(self, write):
+        try:
+            self.handle_call(write)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except (Unknown, Rejected) as e:
+            self.reply(403, dict(error=str(e)))
+        except Exception:
+            self.reply(400, dict(error="操作未完成，请核对文件、连接及配置。"))
+
+    def do_POST(self):
+        self.safe(True)
+
+    def do_GET(self):
+        self.safe(False)
+
+
+def listen(team, port=None):
+    if port is None:
+        port = settings.DESKTOP_PORT if settings.desktop() else settings.PORT
+    http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    try:
+        http.app = App(team, http.server_port)
+    except Exception:
+        http.server_close()
+        raise
+    return http
+
+
+def main():
+    ensure(
+        settings.desktop(),
+        tr("新安装请使用 launch.py。", "Run launch.py for a new installation."),
+    )
+    team = Team(BASE / "工作区")
+    try:
+        ensure(team.get()["members"], "尚未初始化")
+        team.verify_workspace(team.get())
+        with listen(team, settings.DESKTOP_PORT) as http:
+            server = http.app
+            for func in (server.d.service, server.f.listener, team.watch_records):
+                threading.Thread(target=func, daemon=True).start()
+            try:
+                http.serve_forever()
+            finally:
+                for pipe in list(server.f.pipes.values()):
+                    pipe.close()
+    finally:
+        team.api.close()
+        for api in team.visitors.values():
+            api.close()
+        team.s.db.close()
+
+
+if __name__ == "__main__":
+    main()

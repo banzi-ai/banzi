@@ -1,0 +1,434 @@
+"""Synthetic regression checks for coexistence with an installed desktop team."""
+
+import os
+import json
+import sqlite3
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import browser_tool
+import deputy
+import guest_config
+import isolation
+import messages
+import native
+import sidebar
+from team import Team
+
+
+class InstalledRuntime(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.desktop = self.enterContext(patch("settings.desktop", return_value=True))
+        self.run = self.enterContext(
+            patch("subprocess.run", side_effect=AssertionError("Unexpected tool"))
+        )
+        self.spawn = self.enterContext(patch("subprocess.Popen"))
+        self.workspace = self.root / "工作区"
+        self.owner = self.workspace / "项目" / "班长" / "deputy"
+        self.guest = self.workspace / "项目" / ("a" * 64) / ("b" * 32)
+        self.shared = self.root / "skills" / "example"
+        for path in (self.owner, self.guest, self.shared):
+            path.mkdir(parents=True)
+
+    def test_saved_profile_keeps_original_id_and_config(self):
+        with patch.object(guest_config, "BASE", self.root):
+            p = isolation.profile(self.guest, [self.shared])
+            self.assertEqual(p["name"], "banzi_" + native.key(str(self.guest))[:16])
+            self.assertEqual(guest_config._validated(p)[:2], (self.guest, p["name"]))
+            self.desktop.return_value = False
+            with self.assertRaises(native.Rejected):
+                isolation.runtime(p, self.guest)
+            independent = isolation.profile(self.guest, [self.shared])
+            self.assertNotEqual(p["name"], independent["name"])
+            with self.assertRaises(guest_config.GuestConfigError):
+                guest_config._validated(independent)
+
+    def test_desktop_home_and_guest_launch(self):
+        p = isolation.profile(self.guest, [self.shared])
+        conn = native._Connection(self.guest, True, p)
+        conn.call = Mock(return_value={})
+        conn._write = Mock()
+        with (
+            patch.dict(os.environ, CODEX_HOME="fixture", BANZI_TEST_SECRET="ignored"),
+            patch("native.codex_executable", return_value="mock-codex"),
+            patch("native.threading.Thread"),
+        ):
+            conn.start()
+        args = self.spawn.call_args.args[0]
+        env = self.spawn.call_args.kwargs["env"]
+        self.assertEqual(args[1:9], p["args"])
+        self.assertIn("mcp_servers={}", args)
+        self.assertNotIn('cli_auth_credentials_store="file"', args)
+        self.assertEqual(env["CODEX_HOME"], "fixture")
+        self.assertNotIn("BANZI_TEST_SECRET", env)
+
+    def test_project_and_original_thread_ownership(self):
+        conn = native._Connection(self.workspace)
+        conn.rows = Mock(
+            return_value=[dict(id="p", roots=[{"path": str(self.owner.parent)}])]
+        )
+        chat = dict(
+            cwd=str(self.owner),
+            project=conn.project(self.owner.parent, "owner"),
+            thread="old",
+        )
+        self.assertEqual(chat["project"], "p")
+        conn.call = Mock(
+            return_value=dict(thread=dict(id="old", projectId="p", cwd=str(self.owner)))
+        )
+        self.assertEqual(conn.read(chat)["id"], "old")
+        with self.assertRaises(native.Rejected):
+            conn.read(dict(chat, project="another"))
+        self.desktop.return_value = False
+        self.assertNotEqual(conn.project(self.owner.parent, "owner"), "p")
+        conn.rows.assert_called_once()
+        with self.assertRaises(sidebar.LayoutError):
+            sidebar.verified(Mock(), ["owner:deputy"])
+
+    def test_saved_teammate_label_survives_a_stale_desktop_write(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.execute("create table settings(scope text, key text primary key, value text)")
+        project = dict(id="remote", name="同事", root=self.guest.parent, threads=["original"])
+        for key,value in {
+            sidebar.PROJECTS: {}, sidebar.MAPPING: {"local": {"other":"existing"}},
+            sidebar.ASSIGN: {}, sidebar.HOSTS: {}, sidebar.ORDER: [], "projectless-thread-ids": [],
+            sidebar.SECTIONS: {"a":{"sections":[dict(name="班子",hostSectionIds={"local":"s"},itemKeys=[])]}},
+        }.items():
+            scope = "account" if key == sidebar.SECTIONS else "global"
+            db.execute("insert into settings values (?,?,?)", (scope,key,sidebar.encode(value)))
+        db.commit()
+        backups = []
+        def write(target,dry):
+            return sidebar.sync(db,"local","s",[target],backups.append,dry=dry)
+        pid, = write(project,False)["ids"]
+        def projects():
+            return json.loads(db.execute("select value from settings where key=?", (sidebar.PROJECTS,)).fetchone()[0])
+        def set_title(value):
+            data = projects()
+            data[pid]["name"] = value
+            with db:
+                db.execute("update settings set value=? where key=?", (sidebar.encode(data),sidebar.PROJECTS))
+        def rpc(method,projectId,**data):
+            self.assertEqual(projectId,"remote")
+            if method == "project/update":
+                project.update(data)
+            return {"project": dict(id=projectId, name=project["name"],roots=[dict(path=str(project["root"]))])}
+        db_store = {}
+        uid,mid,cid = "guest","agent","guest:agent"
+        state = dict(people={uid:dict(name="同事",agent="sender")}, owners=[], revoked=[],
+                     members={mid:{}}, apps={mid:dict(version="v1")},
+                     chats={cid:dict(uid=uid,member=mid,verifiedProfile="verified",project="remote")})
+        team = SimpleNamespace(get=lambda:state,api=SimpleNamespace(call=rpc),
+                               s=SimpleNamespace(get=db_store.get,put=db_store.__setitem__))
+        def linked(team,channels,name_guard):
+            self.assertEqual(channels,[cid])
+            self.assertFalse(name_guard(dict(state,revoked=[cid])))
+            self.assertFalse(name_guard(dict(state,apps={mid:dict(version="v2")})))
+            return sidebar.sync_label(team,dict(project),uid,name_guard,write)
+        with patch("sidebar.verified",side_effect=linked),patch.dict(os.environ,BANZI_LANG="zh"):
+            def repair():
+                sidebar.repair_saved_labels(team,[cid])
+                return projects()[pid]["name"]
+            def preview():
+                return sidebar.sync_label(team,dict(project),uid,lambda _:True,write,dry=True)
+            self.assertEqual(repair(),"班友 01")
+            state["people"][uid]["name"] = "示例昵称"
+            self.assertEqual(repair(),"示例昵称")
+            self.assertEqual(project["name"],"示例昵称")
+            set_title("同事")
+            self.assertEqual(repair(),"示例昵称")
+            count = len(backups)
+            self.assertEqual(repair(),"示例昵称")
+            self.assertEqual(len(backups),count)
+            state["viewNames"] = {uid:"业务备注"}
+            self.assertEqual(repair(),"业务备注")
+            self.assertEqual(project["name"],"业务备注")
+            state["people"][uid]["name"] = "新昵称"
+            self.assertEqual(repair(),"业务备注")
+            set_title("同事")
+            self.assertEqual(repair(),"业务备注")
+            state["viewNames"][uid] = "新的备注"
+            self.assertEqual(repair(),"新的备注")
+            # A desktop flush after the new marker was committed can still
+            # restore a retired alias or a nickname from before the rename.
+            marker = "sidebar:label:remote"
+            state["viewNames"][uid] = "新  备注 A"
+            self.assertEqual(repair(),"新  备注 A")
+            self.assertNotIn("业务备注", sidebar.encode(db_store[marker]))
+            self.assertNotIn("示例昵称", sidebar.encode(db_store[marker]))
+            set_title("业务备注")
+            before = (sidebar.encode(db_store),len(backups),project["name"])
+            self.assertEqual(preview()["changes"],1)
+            self.assertEqual(projects()[pid]["name"],"业务备注")
+            self.assertEqual(before,(sidebar.encode(db_store),len(backups),project["name"]))
+            self.assertEqual(repair(),"新  备注 A")
+            project["name"] = "示例昵称"
+            self.assertEqual(preview()["changes"],1)
+            self.assertEqual(project["name"],"示例昵称")
+            self.assertEqual(repair(),"新  备注 A")
+            self.assertEqual(project["name"],"新  备注 A")
+            self.assertEqual(preview()["changes"],0)
+            set_title("新 备注 A")  # deliberate custom spelling
+            self.assertEqual(repair(),"新 备注 A")
+            set_title("新  备注 A")
+            state["viewNames"].clear()
+            self.assertEqual(repair(),"新昵称")
+            set_title("新  备注 A")
+            self.assertEqual(repair(),"新昵称")
+            # Old markers contain one verified nickname but no history.
+            db_store[marker] = dict(uid=uid,name="旧备注",alias=True,nickname="旧 昵称")
+            project["name"] = "旧备注"
+            set_title("旧 昵称")
+            self.assertEqual(repair(),"新昵称")
+            set_title("旧 昵称")
+            self.assertEqual(repair(),"新昵称")
+            foreign = sidebar._title_digest("different-project", uid, "无关标题")
+            db_store[marker]["retired"].append(foreign)
+            set_title("无关标题")
+            self.assertEqual(repair(),"无关标题")
+            set_title("新昵称")
+            # Missing assignment belongs to ordinary sync, not to name repair.
+            with db:
+                db.execute("update settings set value='{}' where key=?", (sidebar.HOSTS,))
+            state["viewNames"][uid] = "待关联"
+            self.assertEqual(sidebar.repair_saved_labels(team,[cid]),[cid])
+            self.assertEqual(project["name"],"新昵称")
+            write(project,False)
+            self.assertEqual(sidebar.repair_saved_labels(team,[cid]),[])
+            self.assertEqual(projects()[pid]["name"],"待关联")
+            # A failing local commit must not mark the remote-only change as done.
+            state["viewNames"][uid] = "  另一个 备注  "
+            def fail_commit(target,dry):
+                if not dry:
+                    raise sidebar.LayoutError
+                return write(target,True)
+            with self.assertRaises(sidebar.LayoutError):
+                sidebar.sync_label(team,dict(project),uid,lambda _:True,fail_commit)
+            self.assertEqual(project["name"],"另一个 备注")
+            self.assertEqual(db_store[marker]["name"],"待关联")
+            self.assertEqual(repair(),"另一个 备注")
+            self.assertEqual(db_store[marker]["name"],"另一个 备注")
+            state["viewNames"][uid] = "   "
+            self.assertEqual(repair(),"新昵称")
+            state["viewNames"].clear()
+            state["people"][uid]["name"] = "示例昵称"
+            self.assertEqual(repair(),"示例昵称")
+            state["viewNames"] = {uid:"临时备注"}
+            self.assertEqual(repair(),"临时备注")
+            state["people"][uid]["name"] = ""
+            state["viewNames"].clear()
+            self.assertEqual(repair(),"示例昵称")
+            project["name"] = "同事"
+            set_title("同事")
+            self.assertEqual(repair(),"示例昵称")
+            set_title("自定标题")
+            self.assertEqual(repair(),"自定标题")
+            set_title("同事")
+            state["revoked"] = [cid]
+            self.assertEqual(repair(),"同事")
+
+    def test_latest_desktop_settings_before_image_heavy_history(self):
+        path = self.root / "rollout.jsonl"
+        header = b'{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":'
+        path.write_bytes(
+            header + b'{"id":"old"}}}\n' + header + b'{"id":"current"}}}\n'
+            + b'{"type":"response_item","payload":{"data":"' + b'x' * (5 << 20) + b'"}}\n'
+            + b'{"type":"response_item","payload":{"type":"thread_settings_applied","thread_settings":{}}}\n'
+        )
+        self.assertEqual(native.latest_desktop_settings(path), {"id": "current"})
+
+    def test_guest_queue_requires_matching_saved_proof(self):
+        p = isolation.profile(self.guest, [self.shared])
+        chat = dict(
+            uid=self.guest.parent.name,
+            cwd=str(self.guest),
+            thread="thread",
+            verifiedProfile=p["name"],
+        )
+        api = native.Native(self.guest, True, dict(p, desktopProof="saved"))
+        api.reader.read = Mock(return_value={})
+        api.reader.call = Mock(
+            return_value={
+                "queuedSubmission": {"id": "q", "clientUserMessageId": "client"}
+            }
+        )
+        payload = [dict(type="text", text="【飞书】hello")]
+        with patch("native.desktop_proof", return_value="other") as proof:
+            with self.assertRaises(native.Busy):
+                api._enqueue(chat, payload, "client")
+            proof.return_value = "saved"
+            self.assertEqual(api._enqueue(chat, payload, "client"), ("q", "已入原队列"))
+            self.desktop.return_value = False
+            with self.assertRaises(native.Busy):
+                api._enqueue(chat, payload, "client")
+        api.reader.call.assert_called_once()
+
+    def test_desktop_queue_only_invokes_exact_feishu_row(self):
+        api = native.Native(self.workspace)
+        chat = dict(uid="owner", member="deputy", cid="owner:deputy", thread="t")
+        api.reader.read = Mock(
+            return_value=dict(name="test", turns=[dict(id="turn", status="inProgress")])
+        )
+        data = dict(
+            id="queue",
+            clientUserMessageId="only",
+            input=[dict(type="text", text="【飞书】test")],
+        )
+        api.reader.rows = Mock(return_value=[data])
+        self.run.side_effect = None
+        self.run.return_value = subprocess.CompletedProcess([], 0, stdout=b"invoked")
+        with (
+            patch.object(native.os, "name", "nt"),
+            patch.object(native, "Path", type(self.root)),
+        ):
+            args = (chat, "test", "queue", "only", "turn")
+            self.assertFalse(api.desktop_steer(*args, ["【飞书】different"]))
+            self.assertTrue(api.desktop_steer(*args, ["【飞书】test"]))
+            self.desktop.return_value = False
+            self.assertFalse(api.desktop_steer(*args, ["【飞书】test"]))
+        self.run.assert_called_once()
+
+    def test_browser_profiles_do_not_cross_modes(self):
+        profile = "banzi_" + "f" * 16
+        registration = browser_tool.servers(profile)["banziweb"]
+        self.assertEqual(registration["enabled_tools"], ["browser"])
+        self.assertEqual(registration["args"][-1], profile)
+        fetch = Mock(return_value={"result": "ok"})
+        msg = dict(
+            id=1,
+            method="tools/call",
+            params=dict(name="browser", arguments=dict(action="sites")),
+        )
+        self.assertFalse(browser_tool.respond(msg, fetch)["result"]["isError"])
+        msg["params"]["arguments"]["profile"] = "unrelated"
+        self.assertEqual(browser_tool.respond(msg, fetch)["error"]["code"], -32602)
+        fetch.assert_called_once()
+        with self.assertRaises(ValueError):
+            browser_tool.servers({"hashes": {}})
+        self.desktop.return_value = False
+        with self.assertRaises(ValueError):
+            browser_tool.servers(profile)
+        with (
+            patch("browser_tool.sqlite3.connect") as connect,
+            self.assertRaises(ValueError),
+        ):
+            browser_tool.read(profile, "browser", {"action": "sites"})
+        connect.assert_not_called()
+
+    def test_incomplete_binding_cannot_break_other_dispatches(self):
+        d = messages.Dispatcher(Mock())
+        c = dict(uid="owner", cid="owner:example", member="example", thread="t")
+        t = dict(chats={c["cid"]: c}, revoked=[], members={"example": {}}, apps={})
+        origin = {"person": "owner", "chat": "chat", "from": "sender", "version": "v"}
+        job = dict(cid=c["cid"], via="飞书", thread=c["thread"], origin=origin)
+        t["apps"]["example"] = {"app": None}
+        self.assertFalse(d.valid(t, job))
+        t["apps"]["example"]["version"] = "v"
+        self.desktop.return_value = False
+        for app in (None, {}, {"user_info": None}, {"user_info": {"open_id": "other"}}):
+            t["apps"]["example"]["app"] = app
+            self.assertFalse(d.valid(t, job))
+        t["apps"]["example"]["app"] = {"user_info": {"open_id": "sender"}}
+        self.assertTrue(d.valid(t, job))
+
+    def test_verified_followup_hidden_only_with_matching_source(self):
+        c = dict(
+            member=self.guest.name,
+            uid=self.guest.parent.name,
+            thread="t",
+            cwd=str(self.guest),
+            cid="guest:worker",
+        )
+        team = Mock()
+        team.get.return_value = dict(chats={c["cid"]: c})
+        followup = dict(
+            parent="m",
+            chat="chat",
+            state="飞书已接受",
+            receipt="ack",
+            text="corrected",
+            deliveredAt=120,
+            sourceTurn="source",
+            sourceClient="original",
+        )
+        job = dict(
+            via="飞书",
+            id="m",
+            thread="t",
+            turn="first",
+            origin=dict(message="m", chat="chat"),
+            status="飞书已接受",
+            followup=followup,
+        )
+
+        def final(text):
+            return dict(type="agentMessage", phase="final_answer", text=text)
+
+        first = dict(id="first", status="completed", items=[final("initial")])
+        second = dict(
+            id="source",
+            status="completed",
+            items=[
+                dict(
+                    type="userMessage",
+                    clientId="original",
+                    content=[dict(type="text", text="check")],
+                ),
+                final("corrected"),
+            ],
+        )
+        team.api.read.return_value = dict(turns=[first, second])
+        d = messages.Dispatcher(team)
+        d.batch = Mock(return_value=[job])
+
+        def answers():
+            return [v["text"] for v in d.history(c, owner_view=True)]
+
+        self.assertEqual(answers(), ["initial", "corrected"])
+        followup["sourceClient"] = "unrelated"
+        self.assertEqual(answers(), ["initial", "corrected", "check", "corrected"])
+
+    def test_same_management_plan_does_not_repeat_on_restart(self):
+        team = Team(
+            self.workspace,
+            api=Mock(),
+            codec=SimpleNamespace(protect=bytes, unprotect=bytes),
+        )
+        self.addCleanup(team.s.db.close)
+        c = dict(
+            uid="owner",
+            member="deputy",
+            cid="owner:deputy",
+            thread="t",
+            cwd=str(self.owner),
+        )
+        t = team.get()
+        t["members"]["deputy"] = {}
+        t["chats"][c["cid"]] = c
+        team.save(t)
+        d = messages.Dispatcher(team)
+        d.accept(c, "incoming", "组建团队")
+        (b,) = d.batch()
+        b["turn"] = "turn"
+        team.s.put(b["id"], b)
+        turn = dict(
+            id="turn",
+            items=[dict(type="agentMessage", text=deputy.OPEN + "{}" + deputy.CLOSE)],
+        )
+        with (
+            patch("deputy.parse_plan", return_value={}),
+            patch("deputy.prepare", return_value=[("hire", "Test", {}, [])]),
+            patch.object(team, "hire", return_value="new") as hire,
+            patch("deputy.summary", return_value="added"),
+        ):
+            first = d.resolve_plan(c, turn, [b])
+            again = messages.Dispatcher(team).resolve_plan(c, turn, [b])
+        self.assertEqual(first, again)
+        self.assertIn("added", first)
+        hire.assert_called_once()

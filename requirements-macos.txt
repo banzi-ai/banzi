@@ -1,0 +1,3 @@
+# The OS keychain and authenticated encryption are required for real macOS sessions.
+keyring>=25.5,<27; sys_platform == "darwin"
+cryptography>=44,<50; sys_platform == "darwin"

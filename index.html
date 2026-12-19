@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>班子 · Banzi</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/i18n.js"></script>
+  <script defer src="/chat_format.js"></script>
+  <script defer src="/ui.js"></script>
+</head>
+<body>
+<header>
+  <strong class="wordmark">
+    <svg viewBox="0 0 44 44" aria-hidden="true"><rect width="44" height="44" rx="14" fill="#176451"/><path d="M10 10Q8 18 19 15H25Q36 18 34 10Q41 18 33 22L31 29Q29 35 22 35Q15 35 13 29L11 22Q3 18 10 10" fill="#fff8df"/><circle cx="18" cy="24" r="2"/><circle cx="26" cy="24" r="2"/></svg>
+    <span data-key>班子</span>
+  </strong>
+  <nav hidden><button data-key>牛马会话</button><button data-key>我的牛马</button><button data-key>工作摘要</button></nav>
+  <div class="tools">
+    <span id="actor"></span>
+    <button id="links" hidden aria-haspopup="dialog" data-key>社区</button>
+    <button id="language" lang="en">English</button>
+  </div>
+</header>
+<div id="demo" role="status" hidden data-key>演示模式 · 数据仅临时保存，飞书、外部技能导入和文件上传已停用。</div>
+<main id="login">
+  <article class="brand">
+    <svg viewBox="0 0 290 172" aria-hidden="true">
+      <ellipse cx="100" cy="153" rx="74" ry="8" fill="#124538"/>
+      <ellipse cx="197" cy="146" rx="65" ry="7" fill="#124538"/>
+      <g stroke-linejoin="round" stroke-linecap="round" stroke="#143f36" stroke-width="4">
+        <path fill="#fac277" d="M151 111Q140 95 159 72L177 54L174 31Q183 24 197 44L220 46Q225 26 238 25L241 58Q251 77 250 102L246 144H209Q203 124 198 118L168 125Z"/>
+        <path fill="#88442d" d="M208 44Q227 34 218 25Q189 29 173 51L159 77Q181 76 199 61Q208 59 208 44ZM235 54Q247 45 252 70L265 92L255 92L268 117L257 114L263 133L247 135Q251 88 235 54Z"/>
+        <path fill="#ffe6b3" d="M189 94Q210 108 193 122L174 135Q146 147 138 128Q133 117 147 103Q172 80 189 94Z"/>
+        <circle fill="#143f36" cx="208" cy="79" r="3"/><path fill="none" d="M159 112l-4 5m18 5l4-3"/>
+        <path fill="#f6ae77" d="M62 80Q33 59 24 80Q19 96 57 102M133 80Q154 62 168 78Q176 95 140 104"/>
+        <path fill="#fff5d6" d="M65 82Q38 72 47 41Q60 59 76 59L117 59Q134 59 146 41Q156 71 127 83"/>
+        <path fill="#fff5d6" d="M49 107Q45 62 78 61H116Q149 64 146 108L139 136L115 150H76L55 136Z"/>
+        <path fill="#1d5449" d="M119 63Q146 69 145 100Q129 115 110 98Q94 75 119 63Z"/>
+        <circle fill="#143f36" cx="73" cy="99" r="3"/><circle fill="#fff" stroke="#fff" cx="122" cy="96" r="3"/>
+        <rect fill="#f8b293" x="53" y="110" width="87" height="43" rx="21"/>
+        <path fill="none" d="M79 128l-1 5m37-5l1 5"/>
+      </g>
+      <path fill="#ffcf76" d="M120 7q1 15 15 16q-14 2 -15 16q-1 -14 -15 -16q14 -1 15 -16ZM56 19q1 9 9 10q-8 1 -9 10q-1 -9 -9 -10q8 -1 9 -10Z"/>
+      <circle cx="266" cy="46" r="4" fill="#97d2ab"/>
+    </svg>
+    <h1 data-key>无班子，不工作。</h1>
+    <p data-key>让每个打工人都能赶上这波 AI 红利。</p>
+  </article>
+  <article class="verify">
+    <h2 data-key>本机登录</h2>
+    <p data-key>点击验证后，请核对系统窗口中的六位数字。数字一致时才确认登录。</p>
+    <b id="code" aria-live="polite">······</b>
+    <button class="cta" id="sign" disabled data-key>验证班长身份</button>
+    <small id="login-error" role="alert" hidden></small>
+  </article>
+</main>
+<main id="body" hidden><aside id="people"></aside><section id="work"></section></main>
+<dialog id="dialog"></dialog><output role="status" hidden></output>
+</body>
+</html>

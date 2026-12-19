@@ -1,0 +1,988 @@
+import json
+import subprocess
+import settings
+import re
+import threading
+import time
+import uuid
+from collections import defaultdict
+from datetime import datetime
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from urllib.parse import unquote
+
+import deputy
+from native import Busy, GuidePending, Rejected, Unknown, find_turn, in_progress, key
+from settings import tr
+from team import Team as Team, allowed, ensure
+
+LEGACY_HINTS = (
+    "【渠道提示】业务提问请用本轮最终答复列出问题和编号选项，等待飞书回复，不用桌面提问卡。",
+    "【渠道提示】请在最终回复中列出问题及编号选项，等待飞书回复，不用桌面提问卡。",
+    "[Channel] Ask questions in the final reply with numbered options. Wait for a Feishu reply, without a desktop dialog.",
+)
+FEISHU_HINTS = (
+    "【渠道提示】本条已从飞书私聊收到。班子会在本轮结束后将正文和标记的文件自动回传到原私聊。"
+    "文件放在交付目录，每个文件在最终答复中单独写一行“交付文件：相对文件名”。"
+    "直接给出结果，不另行发送、不要求再次绑定或选择接收方式。发送回执由班子核验，勿推测投递状态。"
+    "仅在任务确实缺少必要信息时列出问题和编号选项，等待飞书回复，不用桌面提问卡。",
+    "[Channel] This request arrived in a verified Feishu DM. Banzi automatically relays your final answer "
+    "and marked files back to that chat after the turn. Save each file under 交付 and include a separate "
+    "Output file: relative-name line for each. Return the result directly. Do not send separately, ask to link "
+    "again or offer delivery choices. Banzi checks delivery receipts. Do not guess delivery status. "
+    "Ask numbered questions only if needed to proceed. Wait for a Feishu reply without a desktop dialog.",
+)
+# Desktop queue previews are abbreviated. Keep the channel hint compact and
+# put the longer instructions for file markers in the installed member guide.
+DESKTOP_HINTS = (
+    "【渠道提示】结果和文件自动回传飞书。必要提问列编号选项，等待飞书回复，不用桌面提问卡。",
+    "[Feishu] Auto-reply. Number questions here.",
+)
+DM_HINT = tr(*(DESKTOP_HINTS if settings.desktop() else FEISHU_HINTS))
+
+
+def without_channel_hint(value):
+    # Preserve literal user text if it contains an older marker higher up.
+    for hint in (*FEISHU_HINTS, *LEGACY_HINTS, *DESKTOP_HINTS):
+        before, found, after = value.rpartition("\n" + hint)
+        if found:
+            return before + after
+    return value
+
+
+def file_ok(c, bucket, f):
+    ensure(bucket in ("附件", "交付"))
+    home = Path(c["cwd"])
+    directory = home / bucket
+    ensure(
+        home.resolve() == home
+        and directory.resolve() == directory
+        and not Path(f).is_absolute()
+        and ".." not in Path(f).parts
+    )
+    return allowed(directory, f)
+
+
+def output_reference(c, line):
+    # A Codex output may repeat the explicit 交付文件 marker. Only parse a
+    # complete output directive, never promote citations, links or arbitrary paths.
+    match = re.fullmatch(r":codex-file-citation\s*\{(.*)\}", line)
+    if not match:
+        return None
+    fields = {}
+    rest = match[1].strip()
+    while rest:
+        attr = re.match(r'([A-Za-z_]\w*)\s*=\s*("(?:[^"\\]|\\.)*")(?=\s|$)', rest)
+        if not attr or attr[1] in fields:
+            return None
+        fields[attr[1]] = json.loads(attr[2])
+        rest = rest[attr.end() :].lstrip()
+    if fields.get("purpose") != "output":
+        return None
+    path = Path(fields.get("path", ""))
+    ensure(path.is_absolute())
+    return path.relative_to(Path(c["cwd"]) / "交付")
+
+
+def delivery(c, text, *, labels_only=False):
+    public = []
+    out = []
+    seen = set()
+    invalid = False
+    for line in text.splitlines():
+        marker = line.strip()
+        try:
+            if ":codex-file-citation" in marker:
+                ref = output_reference(c, marker)
+                if ref is None:
+                    # Strip internal citation markup even if malformed or not an output.
+                    prefix = line.partition(":codex-file-citation")[0].rstrip()
+                    if prefix:
+                        public.append(prefix)
+                    continue
+            elif marker.startswith(("交付文件：", "Output file:")):
+                ref = Path(
+                    re.split("：|:", marker, maxsplit=1)[1]
+                    .strip()
+                    .replace(chr(92), "/")
+                )
+            else:
+                public.append(line)
+                continue
+            ensure(
+                ref.parts
+                and not ref.anchor
+                and ".." not in ref.parts
+                and not re.search(r"[:\x00-\x1f]", str(ref))
+            )
+            if ref in seen:
+                continue
+            if not labels_only:
+                file_ok(c, "交付", ref)
+            seen.add(ref)
+            out.append(ref.name if labels_only else ref.as_posix())
+        except (ValueError, OSError, Rejected):
+            invalid = True
+    if invalid:
+        public.append(
+            tr(
+                "交付文件无法核验，请检查对应工作目录。",
+                "Output validation failed. Check the output folder.",
+            )
+        )
+    body = "\n".join(public).strip("\n")
+    return body if body.strip() else "", out
+
+
+def content(item):
+    if item["type"] == "userMessage":
+        return "\n".join(
+            p.get("text", "")
+            for p in item.get("content", [])
+            if p.get("type") == "text"
+        )
+    if item["type"] == "agentMessage" and item.get("phase") != "commentary":
+        return item.get("text", "")
+    return ""
+
+
+def ticket():
+    return uuid.uuid4().hex
+
+
+def is_question(item):
+    # Only explicitly structured, user-facing choices, never tool/approval requests.
+    return (
+        item.get("type") == "agentMessage"
+        and item.get("phase") == "final_answer"
+        and item.get("delivery") == "async"
+        and bool(item.get("id"))
+        and isinstance(item.get("questions"), list)
+        and bool(item["questions"])
+    )
+
+
+def question_text(item):
+    blocks = []
+    for q in item["questions"]:
+        if (
+            not isinstance(q, dict)
+            or not isinstance(q.get("title"), str)
+            or not q["title"].strip()
+        ):
+            return ""
+        options = q.get("options") or []
+        if not isinstance(options, list) or not all(
+            isinstance(s, str) for s in options
+        ):
+            return ""
+        blocks.append(
+            "\n".join(
+                [q["title"].strip()] + [f"{i}. {s}" for i, s in enumerate(options, 1)]
+            )
+        )
+    hint = (
+        "直接在飞书回复编号或文字即可。"
+        if len(blocks) == 1 and options
+        else "直接在飞书回复即可。"
+    )
+    return "\n\n".join(blocks + [tr(hint, "Reply in Feishu with a number or text.")])
+
+
+def private_reply(c, text):
+    return c["uid"] != "owner" and re.search(
+        r"(?:/(?:Users|home|private|var|Volumes)/|(?<![a-zA-Z0-9])[a-zA-Z]:[\\/]|\\\\|BEGIN .*PRIVATE KEY|(?:password|token|secret)\s*[:=])",
+        text,
+        re.I,
+    )
+
+
+_LOCAL_LINK = re.compile(
+    r"!?\[[^\[\]\r\n]*\]\((?P<target><[^<>\r\n]+>|(?:[^()\r\n]|\([^()\r\n]*\))+)\)"
+)
+
+
+def omit_local_links(c, text):
+    """Drop links into this chat's workspace. A link never authorizes an upload."""
+    if c["uid"] == "owner" or "](" not in text:
+        return text
+    root = c["cwd"]
+    cls = PureWindowsPath if PureWindowsPath(root).drive else PurePosixPath
+    home = cls(root)
+    if not home.is_absolute():
+        return text
+
+    def replace(match):
+        value = match["target"].strip()
+        if value.startswith("<") and value.endswith(">"):
+            value = value[1:-1]
+        value = unquote(value.removeprefix("file://"))
+        if cls is PureWindowsPath and re.match(r"^/[a-zA-Z]:/", value):
+            value = value[1:]
+        path = cls(value)
+        if ".." in path.parts or not path.is_relative_to(home):
+            return match[0]
+        return tr("（本机链接已省略）", "(Local link omitted)")
+
+    return _LOCAL_LINK.sub(replace, text)
+
+
+def feishu_delivery(c, answer):
+    body, files = delivery(c, answer)
+    body = omit_local_links(c, body)
+    if private_reply(c, body):
+        return tr(
+            "回复含有待检查的隐私信息，已暂停交付。",
+            "Delivery paused to check for private information.",
+        ), [], True
+    return body, files, False
+
+
+class Dispatcher:
+    def __init__(self, team):
+        self.team = team
+        self.s = team.s
+        self.gates = defaultdict(threading.Lock)
+        self.sender = None
+        self.check = None
+        self.ack = None
+        self.wake = threading.Event()
+        self.running = set()
+        self.last_arrival = 0
+
+    def accept(self, c, request, text, files=(), via="web", origin=None):
+        ensure(
+            isinstance(text, str)
+            and (text.strip() or files)
+            and isinstance(request, str)
+            and request
+        )
+        with self.s.lock:
+            t = self.team.get()
+            cid = c["cid"]
+            ensure(t["chats"].get(cid) == c and cid not in t["revoked"])
+            ensure(
+                (via == "web" and c["uid"] == "owner" and not origin)
+                or (via == "飞书" and origin)
+            )
+            rid = "msg:" + key(cid, via, request)
+            old = self.s.get(rid)
+            if old:
+                return old["status"]
+            for f in files:
+                file_ok(c, "附件", f)
+            self.last_arrival = max(self.last_arrival + 1, time.perf_counter_ns())
+            B = dict(
+                cid=cid,
+                thread=c["thread"],
+                via=via,
+                origin=origin,
+                text=text,
+                files=list(files),
+                id=rid,
+                status="排队",
+                created=time.time(),
+                arrival=self.last_arrival,
+            )
+            ensure(self.valid(t, B))
+            if plan := deputy.intent(c, text, files):
+                B["plan"] = plan
+            if via == "飞书" and self.ack:
+                B.update(ack="待发送", dm_hint=True)
+            self.s.put(rid, B)
+            self.wake.set()
+            return B["status"]
+
+    def valid(self, t, b):
+        c = t["chats"].get(b["cid"])
+        if (
+            not c
+            or b["cid"] in t["revoked"]
+            or c.get("thread") != b["thread"]
+            or t["members"][c["member"]].get("retired")
+        ):
+            return False
+        if b["via"] == "web":
+            return c["uid"] == "owner"
+        a = t["apps"].get(c["member"])
+        o = b.get("origin")
+        if (
+            not isinstance(a, dict)
+            or not isinstance(o, dict)
+            or not a.get("version")
+            or a["version"] != o.get("version")
+            or o.get("person") != c["uid"]
+            or not o.get("chat")
+            or not o.get("from")
+        ):
+            return False
+        # The desktop can have several explicitly verified owner identities.
+        # Bridge.destination rechecks the exact sender and binding before delivery.
+        if settings.desktop() or c["uid"] != "owner":
+            return True
+        app = a.get("app")
+        info = app.get("user_info") if isinstance(app, dict) else None
+        return isinstance(info, dict) and info.get("open_id") == o["from"]
+
+    def batch(self, cid=None):
+        return [
+            b
+            for k in self.s.keys("msg:")
+            if (b := self.s.get(k)) and (not cid or b["cid"] == cid)
+        ]
+
+    def change(self, b, state, **opt):
+        with self.s.lock:
+            stored = self.s.get(b["id"])
+            if stored["status"] == "已停止" and state != "已停止":
+                return
+            b.update(status=state, **opt)
+            self.s.put(b["id"], b)
+
+    def stop(self, cid):
+        for b in self.batch(cid):
+            if b["status"] not in ["完成", "飞书已接受", "回执不明", "明确失败"]:
+                self.change(b, "已停止")
+
+    def check_access(self, b):
+        if b["via"] == "web":
+            return True
+        return self.check and self.check(b)
+
+    def acknowledge(self, b):
+        if b.get("ack") != "待发送" or not self.ack:
+            return
+        with self.s.lock:
+            if (
+                not self.valid(self.team.get(), b)
+                or self.s.get(b["id"]).get("ack") != "待发送"
+            ):
+                return
+            # An interrupted request may already have reached Feishu. Never replay it.
+            self.change(b, "排队", ack="回执不明")
+        try:
+            r = self.ack(b)
+            self.change(b, "排队", ack=r["state"], ackReceipt=r.get("receipt"))
+        except (KeyError, OSError, ValueError, Unknown, Rejected):
+            pass
+
+    def guide(self, api, c, m, b, todo, turns):
+        if (
+            not settings.desktop()
+            or not b.get("queue_id")
+            or c["uid"] != "owner"
+            or b["via"] != "飞书"
+        ):
+            return
+        if (
+            not turns
+            or not in_progress(turns[-1])
+            or b.get("guideAfter", 0) > time.time()
+        ):
+            return
+        group = [x for x in todo if x.get("client") == b.get("client")]
+        if group[0] is not b or any(x["via"] != "飞书" for x in group):
+            return
+        if any(x.get("queue_id") != b["queue_id"] or x.get("turn") for x in group):
+            return
+        if b.get("targetTurn", turns[-1]["id"]) != turns[-1]["id"]:
+            return
+        # The desktop can take a moment to render a new queue row. Never add a
+        # second submission, even if this attempt times out or a user steers first.
+        attempts = b.get("guideAttempts", 0) + 1
+        if not all(
+            self.valid(self.team.get(), x) and self.check_access(x) for x in group
+        ):
+            return
+        self.change(
+            b,
+            b["status"],
+            guideAttempts=attempts,
+            targetTurn=turns[-1]["id"],
+            guideAfter=time.time()
+            + (1 if attempts <= 3 else 4 if attempts <= 8 else 10),
+        )
+        try:
+            invoked = api.desktop_steer(
+                c,
+                m["name"],
+                b["queue_id"],
+                b["client"],
+                turns[-1]["id"],
+                [self.note(c, x) for x in group],
+            )
+        except GuidePending as e:
+            reason = str(e)
+        except subprocess.TimeoutExpired:
+            reason = "desktop-timeout"
+        except (Rejected, Unknown, OSError, ValueError, subprocess.SubprocessError):
+            reason = "check-failed"
+        else:
+            if not invoked:
+                reason = "queue-changed"
+            else:
+                # Invoking a button is not proof of receipt. Check the client id
+                # in the actual turn before marking a message as guided.
+                self.change(
+                    b,
+                    b["status"],
+                    guideRequested=True,
+                    guideReason="requested",
+                    guideAfter=time.time() + 6,
+                )
+                return
+        if b.get("guideReason") != reason:
+            self.change(b, b["status"], guideReason=reason)
+
+    def note(self, c, b):
+        if b.get("queue_id") and b.get("queue_text"):
+            return b["queue_text"]
+        lines = ["【" + b["via"] + "】" + b["text"]] + [
+            "附件原件 " + str(file_ok(c, "附件", f)) for f in b["files"]
+        ]
+        if b.get("editedDM"):
+            sent = datetime.fromtimestamp(b["origin"]["at"] / 1000).astimezone()
+            lines.append(tr(
+                f"【渠道提示】这是 {sent:%Y-%m-%d %H:%M:%S %z} 原消息的最新编辑版。请结合随后收到的要求，核对已完成的工作，避免重复操作。",
+                f"[Channel] Latest edit of the message sent at {sent:%Y-%m-%d %H:%M:%S %z}. "
+                "Check later instructions and completed work before acting. Avoid duplicate actions.",
+            ))
+        if b.get("dm_hint") and b["via"] == "飞书":
+            # Legacy desktop submissions have no snapshot. Match their original
+            # text byte-for-byte so a restart cannot strand a queued message.
+            lines.append(
+                LEGACY_HINTS[0] if settings.desktop() and b.get("queue_id") else DM_HINT
+            )
+        if b.get("plan") and deputy.owner_chat(c):
+            lines.append(deputy.request_note(self.team, b["plan"]).lstrip("\n"))
+        return "\n".join(lines)
+
+    def relay_question(self, c, b, turn, todo, question):
+        # Match the actual preceding user input. A later user reply (including a
+        # desktop question response) supersedes the old card, even after restart.
+        events = [
+            i for i in turn["items"] if i["type"] == "userMessage" or i is question
+        ]
+        recent = events[-2] if len(events) >= 2 and events[-1] is question else None
+        client = (recent.get("clientId") or recent.get("id")) if recent else None
+        if not client or client != b.get("client"):
+            return {"state": "完成", "receipts": []}
+        group = [
+            x for x in todo if x.get("client") == client and x["status"] != "已停止"
+        ]
+        if any(not x.get("origin") for x in group):
+            return {"state": "完成", "receipts": []}
+        if not group or any(
+            any(
+                x["origin"][k] != b["origin"][k]
+                for k in ("version", "person", "chat", "from")
+            )
+            for x in group
+        ):
+            return {"state": "已停止", "receipts": []}
+        if b is not group[-1]:
+            return {"state": "完成", "receipts": []}
+        o = b["origin"]
+        qid = "question:" + key(
+            c["thread"],
+            turn["id"],
+            question["id"],
+            o["version"],
+            o["person"],
+            o["chat"],
+            o["from"],
+        )
+        previous = self.s.get(qid)
+        if previous:
+            return previous
+        if not self.sender or not self.check_access(b):
+            return
+        body = omit_local_links(c, question_text(question))
+        if not body or private_reply(c, body):
+            return {"state": "明确失败", "receipts": []}
+        record = dict(state="回执不明", receipts=[])
+        with self.s.lock:
+            if (
+                not self.valid(self.team.get(), b)
+                or self.s.get(b["id"])["status"] == "已停止"
+            ):
+                return
+            previous = self.s.get(qid)
+            if previous:
+                return previous
+            self.s.put(qid, record)
+        try:
+            state, receipts = self.sender(dict(b, id=qid), body, [])
+            record = dict(state=state, receipts=receipts)
+            self.s.put(qid, record)
+        except Exception:
+            pass
+        return record
+
+    def work(self, cid):
+        if not self.gates[cid].acquire(False):
+            return
+        try:
+            self.pump(cid)
+        except (OSError, Rejected, Unknown, ValueError, KeyError):
+            pass
+        finally:
+            self.gates[cid].release()
+
+    def resolve_plan(self, c, turn, todo):
+        if not deputy.owner_chat(c):
+            return None
+        answer = next(
+            (
+                content(i)
+                for i in reversed(turn["items"])
+                if i["type"] == "agentMessage" and content(i)
+            ),
+            "",
+        )
+        if deputy.OPEN not in answer:
+            return None
+        prior = self.s.get(deputy.receipt_id(c, turn))
+        if prior:
+            return prior["text"]
+        linked = [
+            b
+            for b in todo
+            if b.get("turn") == turn["id"] or not b.get("turn") and find_turn([turn], b)
+        ]
+        if not linked:
+            return None
+        source = linked[-1]
+        if not self.valid(self.team.get(), source) or not self.check_access(source):
+            result = tr(
+                "无法核实来源，未执行变更。", "Source unverified. No changes made."
+            )
+            self.s.put(deputy.receipt_id(c, turn), dict(text=result))
+            return result
+        with self.s.lock:
+            stored = self.s.get(source["id"])
+            if (
+                not stored
+                or stored["status"] == "已停止"
+                or not self.valid(self.team.get(), stored)
+            ):
+                result = tr("请求已失效。", "Request expired.")
+                self.s.put(deputy.receipt_id(c, turn), dict(text=result))
+                return result
+            return deputy.apply_plan(self.team, c, turn, answer, stored)
+
+    def pump(self, cid):
+        t = self.team.get()
+        c = t["chats"].get(cid)
+        todo = [
+            b
+            for b in self.batch(cid)
+            if b["status"] in ("排队", "提交中", "核实中", "已提交", "插话", "交付中")
+        ]
+        # Store.put replaces rows. Row order therefore changes on every retry.
+        # Equal wall-clock timestamps must keep intake order, not request hash order.
+        todo.sort(key=lambda b: (b["created"], b.get("arrival", 0), b["id"]))
+        for b in todo:
+            if not self.valid(t, b):
+                self.change(b, "已停止")
+            elif b["status"] == "交付中":
+                self.change(b, "回执不明")
+        if not c or cid in t["revoked"]:
+            return
+        m = self.team.member(t, c["member"])
+        api = self.team.client(c)
+        turns = None
+        for b in todo:
+            if b["status"] not in ("提交中", "核实中", "已提交", "插话"):
+                continue
+            if turns is None:
+                turns = api.read(c)["turns"]
+            turn = find_turn(turns, b)
+            if not turn:
+                # A queued submission is not a turn. Match the original client id
+                # across restarts and lost receipts. Never re-submit on a missing read.
+                if not b.get("queue_id") and b.get("client") and not b.get("turn"):
+                    try:
+                        queued = api.queued(c, b["client"])
+                    except (Rejected, Unknown, OSError):
+                        queued = None
+                    if queued:
+                        self.change(b, "核实中", queue_id=queued)
+                if b["status"] != "核实中":
+                    self.change(b, "核实中")
+                self.guide(api, c, m, b, todo, turns)
+                continue
+            if not b.get("turn") or b["status"] in ("提交中", "核实中"):
+                self.change(
+                    b,
+                    "已提交",
+                    turn=turn["id"],
+                    guided=bool(b.get("targetTurn") == turn["id"]),
+                )
+            active = in_progress(turn)
+            if b["via"] == "飞书" and (active or turn["status"] == "completed"):
+                item = next(
+                    (
+                        i
+                        for i in reversed(turn["items"])
+                        if i["type"] == "agentMessage"
+                        and i.get("phase") != "commentary"
+                    ),
+                    None,
+                )
+                if item and is_question(item):
+                    receipt = self.relay_question(c, b, turn, todo, item)
+                    if not active and receipt:
+                        self.change(b, receipt["state"], receipts=receipt["receipts"])
+                    continue
+            if active:
+                continue
+            if turn["status"] != "completed":
+                self.change(b, "明确失败")
+                continue
+            result = self.resolve_plan(c, turn, todo)
+            if b["via"] == "web":
+                self.change(b, "完成")
+                continue
+            related = [
+                j
+                for j in todo
+                if j.get("origin")
+                and j["status"] != "已停止"
+                and all(
+                    j["origin"][k] == b["origin"][k]
+                    for k in ("version", "person", "chat", "from")
+                )
+                and (
+                    j.get("turn") == turn["id"]
+                    or j.get("client") == b.get("client")
+                    and b.get("client")
+                )
+            ]
+            if related and b is not related[-1]:
+                self.change(b, "完成")
+                continue
+            answer = result or next(
+                (
+                    content(i)
+                    for i in reversed(turn["items"])
+                    if i["type"] == "agentMessage" and content(i)
+                ),
+                None,
+            )
+            if not answer:
+                self.change(b, "明确失败")
+                continue
+            if not self.sender or not self.check_access(b):
+                continue
+            body, files, notice = feishu_delivery(c, answer)
+            with self.s.lock:
+                if not self.valid(self.team.get(), b):
+                    self.change(b, "已停止")
+                    continue
+                self.change(b, "交付中", privacyNotice=notice)
+            try:
+                state, receipts = self.sender(
+                    b, body, [file_ok(c, "交付", x) for x in files]
+                )
+                self.change(b, state, receipts=receipts)
+            except Exception:
+                self.change(b, "回执不明")
+        pending = []
+        for b in todo:
+            if b["status"] == "排队" and self.check_access(b):
+                self.acknowledge(b)
+                pending.append(b)
+        if not pending or any(
+            b["status"] == "核实中" and not b.get("queue_id") for b in todo
+        ):
+            return
+        payload = []
+        for b in pending:
+            try:
+                note = self.note(c, b)
+            except (OSError, Rejected):
+                self.change(b, "附件无法访问")
+                return
+            payload.append(dict(type="text", text=note, text_elements=[]))
+        client = str(uuid.uuid4())
+        with self.s.lock:
+            fresh = self.team.get()
+            if not all(self.valid(fresh, b) for b in pending):
+                return
+            for b in pending:
+                self.change(b, "提交中", client=client)
+        try:
+            tid, action = api.send(m, c, payload, client)
+        except Busy:
+            for b in pending:
+                self.change(b, "排队")
+        except Rejected:
+            for b in pending:
+                self.change(b, "明确失败")
+        except Exception:
+            for b in pending:
+                self.change(b, "核实中")
+        else:
+            for b, item in zip(pending, payload, strict=True):
+                if action == "已入原队列":
+                    self.change(b, "核实中", queue_id=tid, queue_text=item["text"])
+                else:
+                    self.change(b, action, turn=tid)
+            if action == "已入原队列" and pending[0]["via"] == "飞书":
+                self.wake.set()
+
+    def service(self):
+        while True:
+            todo = {
+                b["cid"]
+                for b in self.batch()
+                if b["status"]
+                in ("排队", "提交中", "核实中", "已提交", "插话", "交付中")
+            }
+            for cid in todo:
+                if not self.gates[cid].locked():
+                    threading.Thread(target=self.work, args=(cid,), daemon=True).start()
+            self.wake.wait(1.2)
+            self.wake.clear()
+
+    def history(self, c, *, owner_view=False):
+        ensure(c["uid"] == "owner" or owner_view)
+        cfg = self.team.get()
+        if owner_view:
+            ensure(
+                c["uid"] != "owner"
+                and (cfg["chats"].get(c["cid"]) == c or c in cfg.get("archived", []))
+            )
+        # thread/read verifies id, project and cwd without resuming the writer.
+        reader = self.team.api if settings.desktop() else self.team.client(c)
+        t = reader.read(c)
+        out = []
+        jobs = [b for b in self.batch(c["cid"]) if b.get("thread") == c["thread"]]
+
+        # A maintenance turn may be the source of a follow-up already shown under
+        # its original request. Never match on answer text alone or hide user jobs.
+        shown = {}
+
+        def visible(files):
+            return [Path(f).name for f in files] if owner_view else files
+
+        for turn in t["turns"]:
+            if owner_view:
+                final = next(
+                    (
+                        it
+                        for it in reversed(turn["items"])
+                        if it.get("type") == "agentMessage"
+                        and it.get("phase") in (None, "final_answer")
+                        and (content(it) or is_question(it))
+                    ),
+                    None,
+                )
+                sent = [
+                    b
+                    for b in jobs
+                    if b.get("turn") == turn["id"] and b["via"] == "飞书"
+                ]
+                proof = shown.get(turn["id"])
+                if (
+                    proof
+                    and turn.get("status") == "completed"
+                    and final
+                    and not any(
+                        b.get("turn") == turn["id"]
+                        or b.get("client") == proof["sourceClient"]
+                        for b in jobs
+                    )
+                ):
+                    inputs = [i for i in turn["items"] if i["type"] == "userMessage"]
+                    if (
+                        len(inputs) == 1
+                        and (inputs[0].get("clientId") or inputs[0].get("id"))
+                        == proof["sourceClient"]
+                        and sum(
+                            i["type"] == "agentMessage" and bool(content(i))
+                            for i in turn["items"]
+                        )
+                        == 1
+                        and delivery(c, content(final), labels_only=True)
+                        == (proof["text"], [])
+                    ):
+                        continue
+            for i in turn["items"]:
+                if (
+                    owner_view
+                    and i["type"] == "agentMessage"
+                    and i.get("phase") not in (None, "final_answer")
+                ):
+                    continue
+                v = question_text(i) if is_question(i) else content(i)
+                if not v:
+                    continue
+                mine = i["type"] == "userMessage"
+                files = []
+                if mine:
+                    if deputy.owner_chat(c):
+                        v = re.sub(
+                            r"(?m)^\[Banzi request\] [^\n]*(?:\n|$)", "", v
+                        ).rstrip()
+                    for b in jobs:
+                        if (
+                            b.get("turn") == turn["id"]
+                            or b.get("client")
+                            and b["client"] == i.get("clientId")
+                        ) and ("【" + b["via"] + "】" + b["text"]) in v:
+                            if (
+                                owner_view
+                                and b.get("restored")
+                                and b["via"] == "飞书"
+                                and b.get("client")
+                                and b["client"] == (i.get("clientId") or i.get("id"))
+                                and b.get("turn") == turn["id"]
+                            ):
+                                # Recovered replies may include one-off drafting instructions. Display the original event.
+                                v = "【飞书】" + b["text"]
+                            if b.get("dm_hint") and b.get("client") == (
+                                i.get("clientId") or i.get("id")
+                            ):
+                                v = without_channel_hint(v)
+                            for f in b["files"]:
+                                v = v.replace(
+                                    "\n附件原件 " + str(Path(c["cwd"]) / "附件" / f), ""
+                                )
+                                if f not in files:
+                                    files.append(f)
+                else:
+                    if deputy.owner_chat(c) and deputy.OPEN in v:
+                        receipt = self.s.get(deputy.receipt_id(c, turn))
+                        v = (
+                            receipt["text"]
+                            if receipt
+                            else tr("正在核对团队变更…", "Checking team changes…")
+                        )
+                    # Only preserve labels when reviewing a colleague's conversation.
+                    v, files = delivery(c, v, labels_only=owner_view)
+                    if owner_view:
+                        # For legacy receipts check the original text before masking paths.
+                        notice = next(
+                            (b["privacyNotice"] for b in sent
+                             if b.get("receipts") and "privacyNotice" in b),
+                            bool(private_reply(c, v)),
+                        )
+                        v = omit_local_links(c, v)
+                if owner_view:
+                    v = without_channel_hint(v)
+                    v = re.sub(
+                        r"(?m)^附件原件 "
+                        + re.escape(str(Path(c["cwd"]) / "附件"))
+                        + r"[\\/][^\r\n]*",
+                        "",
+                        v,
+                    )
+                    v = (
+                        v.replace(c["cwd"], "[工作目录]")
+                        .replace(c["uid"], "[用户]")
+                        .rstrip()
+                    )
+                out.append(dict(mine=mine, text=v, files=visible(files)))
+                if owner_view:
+                    when = turn.get("startedAt") if mine else turn.get("completedAt")
+                    extra = ""
+                    if mine:
+                        row = next(
+                            (
+                                b
+                                for b in sent
+                                if b.get("client")
+                                and b["client"] == (i.get("clientId") or i.get("id"))
+                            ),
+                            None,
+                        )
+                        if row:
+                            when = row.get("created", when)
+                    elif i is final and sent:
+                        if any(
+                            b.get("receipts") and b["status"] == "飞书已接受"
+                            for b in sent
+                        ):
+                            when = next(
+                                (
+                                    b["deliveredAt"]
+                                    for b in sent
+                                    if b.get("deliveredAt") and b.get("receipts")
+                                ),
+                                when,
+                            )
+                            extra = (
+                                "已发送隐私提示"
+                                if notice
+                                else "飞书已接受"
+                            )
+                        elif any(b["status"] == "明确失败" for b in sent):
+                            extra = "发送失败"
+                        elif any(b["status"] == "回执不明" for b in sent):
+                            extra = "发送回执不明"
+                    stamp = (
+                        datetime.fromtimestamp(when).strftime("%m-%d %H:%M:%S")
+                        if isinstance(when, (float, int)) and 0 < when < 4102444800
+                        else ""
+                    )
+                    if stamp or extra:
+                        out[-1]["state"] = " · ".join(filter(None, [stamp, extra]))
+                    if i is final:
+                        # A verified follow-up sent from the original Feishu chat has its own receipt.
+                        for b in sent:
+                            reply = b.get("followup")
+                            if (
+                                not reply
+                                or not reply.get("receipt")
+                                or reply.get("state") != "飞书已接受"
+                            ):
+                                continue
+                            if (
+                                reply.get("parent") != b["origin"]["message"]
+                                or reply.get("chat") != b["origin"]["chat"]
+                            ):
+                                continue
+                            stamp = datetime.fromtimestamp(
+                                reply["deliveredAt"]
+                            ).strftime("%m-%d %H:%M:%S")
+                            out.append(
+                                dict(
+                                    mine=False,
+                                    text=reply["text"],
+                                    files=visible(reply.get("files", [])),
+                                    state=stamp + " · 飞书已接受",
+                                )
+                            )
+                            if all(
+                                isinstance(reply.get(k), str) and reply[k]
+                                for k in ("sourceTurn", "sourceClient")
+                            ):
+                                shown[reply["sourceTurn"]] = reply
+        for b in jobs:
+            if b["status"] not in (
+                "排队",
+                "提交中",
+                "核实中",
+                "明确失败",
+                "回执不明",
+                "附件无法访问",
+            ):
+                continue
+            if not self.valid(cfg, b) or find_turn(t["turns"], b):
+                continue
+            state = (
+                "已进入 Codex 队列，等待处理"
+                if b.get("queue_id") and b["status"] == "核实中"
+                else b["status"]
+            )
+            prefix = "【飞书】" if b["via"] == "飞书" else ""
+            out.append(
+                dict(
+                    mine=True,
+                    text=prefix + b["text"],
+                    files=visible(b["files"]),
+                    state=state,
+                )
+            )
+        return out

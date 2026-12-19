@@ -1,0 +1,264 @@
+"""Banzi Community CLI. Start the demo without contacting external services."""
+
+import argparse
+import importlib.util
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import webbrowser
+from contextlib import contextmanager
+from pathlib import Path
+
+import settings
+from settings import PORT, VERSION, data_root, language, tr
+
+BASE = Path(__file__).resolve().parent
+EGO_DOWNLOAD = "https://lite.ego.app/download"
+DEMO_PORT = 17834
+
+
+def prepare(root):
+    root = Path(root)
+    if root.name != "BanziCommunity" or not root.is_absolute():
+        raise ValueError("Unexpected data location")
+    for folder in [root, root / ".private", root / ".codex-community", root / "项目"]:
+        if folder.resolve() != folder or folder.is_symlink():
+            raise ValueError("Linked data directory")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home = root / ".codex-community"
+    # Set only for this process tree. Never edit a shell profile.
+    os.environ["CODEX_HOME"] = str(home)
+    return home
+
+
+@contextmanager
+def single_writer(root):
+    # A second instance on another port must not read or replay a live queue.
+    with (root / ".private" / "instance.lock").open("a+b") as f:
+        f.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise RuntimeError(
+                tr("已有社区版实例运行。", "Another community instance is running.")
+            ) from None
+        yield
+
+
+def check(install=False):
+    from native import Rejected, codex_executable
+
+    ok = True
+
+    def line(name, passed):
+        nonlocal ok
+        ok = ok and passed
+        print(("[OK] " if passed else "[--] ") + name)
+
+    line("Windows / macOS", sys.platform in ("win32", "darwin"))
+    line("Python 3.12+", sys.version_info >= (3, 12))
+    try:
+        codex_executable()
+        line("Codex CLI", True)
+    except Rejected:
+        line("Codex CLI", False)
+    node = shutil.which("node")
+    try:
+        line(
+            "Node.js 22+",
+            bool(node)
+            and int(
+                subprocess.check_output([node, "--version"], text=True, timeout=10)
+                .lstrip("v")
+                .split(".")[0]
+            )
+            >= 22,
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        line("Node.js 22+", False)
+    if sys.platform == "darwin":
+        for module in ["cryptography", "keyring"]:
+            line(module, importlib.util.find_spec(module) is not None)
+    ego = shutil.which("ego-browser")
+    line("Ego CLI", bool(ego))
+    if not ego:
+        print(EGO_DOWNLOAD)
+        if install:
+            webbrowser.open(EGO_DOWNLOAD)
+            print(
+                tr(
+                    "请在官网安装 Ego，完成初始配置并重新运行安装。",
+                    "Install Ego from the official download, finish setup, then rerun setup.",
+                )
+            )
+    manifest = BASE / "node_modules"
+    modules = ["@larksuite/channel", "@larksuiteoapi/node-sdk", "qrcode"]
+
+    def installed():
+        return all(
+            (manifest / m / "package.json").is_file()
+            and (manifest / m).resolve() == manifest / m
+            for m in modules
+        )
+
+    if install and ok and not installed():
+        if manifest.exists() or manifest.is_symlink():
+            raise RuntimeError(
+                tr(
+                    "依赖目录不完整，请在全新解压目录重试。",
+                    "Partial dependencies. Retry in a fresh copy.",
+                )
+            )
+        npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+        if not npm:
+            raise RuntimeError("npm missing")
+        subprocess.run(
+            [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"],
+            cwd=BASE,
+            check=True,
+        )
+    line("Feishu SDK / QR", installed())
+    return ok
+
+
+def login(root):
+    from codex_runtime import child_environment
+    from native import codex_executable
+
+    cli = codex_executable()
+    args = [cli, "-c", 'cli_auth_credentials_store="file"', "login"]
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("BANZI_", "CODEX_", "OPENAI_"))
+    }
+    env["CODEX_HOME"] = str(root / ".codex-community")
+    if subprocess.run(
+        [*args, "status"],
+        cwd=root,
+        env=child_environment(cli, env),
+        capture_output=True,
+    ).returncode:
+        print(
+            tr(
+                "登录社区版专用 Codex 环境。",
+                "Sign in to the separate Codex environment for Banzi.",
+            )
+        )
+        args[0] = codex_executable()
+        subprocess.run(args, cwd=root, env=child_environment(args[0], env), check=True)
+
+
+def serve(team, port, launch_browser):
+    from reviews import service as review_service
+    from site_app import listen
+
+    with listen(team, port) as http:
+        app = http.app
+        jobs = [app.d.service, team.watch_records]
+        if not getattr(team, "demo", False):
+            jobs.append(app.f.listener)
+            jobs.append(lambda: review_service(team))
+        workers = [threading.Thread(target=fn, daemon=True) for fn in jobs]
+        for th in workers:
+            th.start()
+        url = f"http://127.0.0.1:{http.server_port}/"
+        print(url, flush=True)
+        if launch_browser:
+            webbrowser.open(url)
+        try:
+            http.serve_forever()
+        finally:
+            for pipe in list(app.f.pipes.values()):
+                pipe.close()
+            team.api.close()
+            for api in team.visitors.values():
+                api.close()
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description="Banzi Community " + VERSION)
+    p.add_argument(
+        "mode", choices=("check", "setup", "run", "demo"), nargs="?", default="run"
+    )
+    p.add_argument("--lang", choices=("en", "zh"), default=language())
+    p.add_argument("--no-open", action="store_true")
+    a = p.parse_args(argv)
+    if settings.desktop() and a.mode in ("setup", "run"):
+        print(
+            tr(
+                "已检测到原工作区，请使用原启动入口。",
+                "Existing workspace detected. Use its existing launcher.",
+            ),
+            file=sys.stderr,
+        )
+        return 1
+    settings._standalone = True
+    os.environ["BANZI_LANG"] = a.lang
+    if sys.version_info < (3, 12):
+        print("Python 3.12+ required")
+        return 1
+    if a.mode == "demo":
+        from demo import make_demo
+
+        with tempfile.TemporaryDirectory(prefix="banzi-demo-") as tmp:
+            team = make_demo(Path(tmp).resolve())
+            try:
+                serve(team, DEMO_PORT, not a.no_open)
+            finally:
+                team.s.db.close()
+        return 0
+    if not check(a.mode == "setup"):
+        print(
+            tr(
+                "补齐依赖后运行 setup。",
+                "Install missing prerequisites, then run setup.",
+            )
+        )
+        return 1
+    if a.mode == "check":
+        return 0
+    root = data_root()
+    prepare(root)
+    with single_writer(root):
+        if a.mode == "setup":
+            login(root)
+        from team import Team
+
+        team = Team(root)
+        try:
+            team.setup()
+            serve(team, PORT, not a.no_open)
+        finally:
+            team.api.close()
+            team.s.db.close()
+    return 0
+
+
+if __name__ == "__main__":
+    from native import Rejected, Unknown
+
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print(tr("已退出。", "Stopped."))
+    except (
+        Rejected,
+        Unknown,
+        RuntimeError,
+        OSError,
+        ValueError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(tr("启动未完成。", "Startup incomplete."), str(exc), file=sys.stderr)
+        sys.exit(1)

@@ -1,0 +1,1057 @@
+import ipaddress
+import json
+import os
+import re
+import secrets
+import subprocess
+import threading
+import time
+import unicodedata
+from pathlib import Path
+from queue import Empty, Queue
+from urllib.parse import quote, urlsplit
+
+import settings
+from messages import ticket
+from native import Rejected, Unknown, key
+from settings import is_guest_enabled, language, tr
+from team import BASE, allowed, ensure, sender_name
+
+
+def permitted_sender(binding, sender):
+    app = binding.get("app") if isinstance(binding, dict) else None
+    info = app.get("user_info") if isinstance(app, dict) else None
+    scanner = info.get("open_id") if isinstance(info, dict) else None
+    if not isinstance(scanner, str) or not re.fullmatch(r"ou_[a-zA-Z0-9_-]+", scanner):
+        return False
+    return bool(
+        isinstance(sender, str)
+        and re.fullmatch(r"ou_[a-zA-Z0-9_-]+", sender)
+        and (sender == scanner or is_guest_enabled())
+    )
+
+
+def public_avatar_host(host):
+    # Exclude machine-local hosts and literal private addresses. This is an
+    # operator-configured CDN, not a relay or an automatic image upload.
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return bool(
+            host
+            and "." in host
+            and not host.endswith((".localhost", ".local", ".internal", ".lan"))
+            and re.search(r"\.[a-z]{2,63}$", host)
+            and all(
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.split(".")
+            )
+        )
+    return addr.is_global and not addr.is_multicast and not addr.is_reserved
+
+
+def app_preset(member, avatar):
+    # Feishu fetches images remotely. Only preset public artwork is mapped.
+    # Never upload local files or send local paths to an image host.
+    preset = dict(name=member["name"], desc=member["role"])
+    base = os.environ.get("BANZI_FEISHU_AVATAR_BASE_URL", "").strip()
+    number = avatar.get("no")
+    if number:
+        ensure(isinstance(number, str) and re.fullmatch(r"[0-9]{2}", number))
+        # Existing desktop teams store the original portrait number. Files and
+        # public links use the unified artwork order in both installations.
+        if settings.desktop():
+            number = settings.avatar_number(number)
+        ensure(number and avatar.get("file") == f"avatars/{number}.png")
+    if not base:
+        if not number:
+            return preset
+        links = json.loads((BASE / "feishu-avatars.json").read_text("utf8"))
+        link = links.get(number)
+        ensure(
+            isinstance(link, str)
+            and re.fullmatch(
+                r"https://images\.weserv\.nl/\?url=https://imgdb\.io/i/[a-zA-Z0-9_-]+\.png",
+                link,
+            ),
+            "Invalid built-in avatar URL",
+        )
+        return dict(preset, avatar=link)
+    try:
+        url = urlsplit(base)
+        port = url.port
+    except ValueError:
+        raise Rejected("Invalid BANZI_FEISHU_AVATAR_BASE_URL") from None
+    ensure(
+        url.scheme == "https"
+        and public_avatar_host(url.hostname)
+        and (port is None or 0 < port <= 65535)
+        and url.username is None
+        and url.password is None
+        and not url.query
+        and not url.fragment
+        and not re.search(r"[\s\\\x00-\x1f\x7f]", base)
+        and ".." not in url.path.split("/"),
+        "Invalid BANZI_FEISHU_AVATAR_BASE_URL",
+    )
+    name = Path(avatar["file"]).name
+    ensure(name.lower().endswith(".png"))
+    return dict(preset, avatar=base.rstrip("/") + "/" + quote(name))
+
+
+class _BindWait:
+    """Only the pair worker owns this pipe. Never extend Feishu's scan window."""
+
+    def __init__(self, active):
+        self.active = active
+        self.end = time.monotonic() + 45  # Node startup, SDK begin (20s) and rendering
+        self.expires = None
+        self.verifying = False
+
+    def event(self, x):
+        if x.get("type") == "verifying" and not self.verifying:
+            # Credentials arrived in time. Owner proof has 35.5s of backoff plus I/O.
+            self.verifying = True
+            self.end = time.monotonic() + 120
+            return dict(state="已扫码，正在核验所有者", verifying=True)
+        if x.get("type") != "qr" or self.verifying or self.expires is not None:
+            return None
+        seconds = x.get("seconds")
+        if type(seconds) is not int or not 0 < seconds <= 2147483:
+            return None  # SDK uses a signed 32-bit timer in milliseconds.
+        now = int(time.time() * 1000)
+        expires = x.get("expiresAt", now + seconds * 1000)
+        if type(expires) is not int:
+            return None
+        self.expires = min(expires, now + seconds * 1000)
+        # Count rendering time against the SDK expiry. Allow the final IPC event.
+        self.end = time.monotonic() + max(0, self.expires - now) / 1000 + 10
+        return dict(
+            state="请扫码",
+            qr=x["image"],
+            qrExpiresAt=self.expires,
+            avatarPreset=x.get("avatarPreset") is True,
+        )
+
+    def receive(self, q):
+        while self.active():
+            remaining = self.end - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                return q.get(timeout=min(1, remaining))
+            except Empty:
+                pass  # Recheck the live ticket and any deadline received on stdout.
+        raise Empty
+
+    def failure(self, exc):
+        if self.verifying:
+            return "飞书已创建应用，所有者核验未通过，请先核对已有应用"
+        if str(exc) == "QR_EXPIRED" or (
+            self.expires is not None and self.expires <= time.time() * 1000
+        ):
+            return "二维码已过期，请重新绑定"
+        return "扫码或所有者核验未通过"
+
+
+class Pipe:
+    def __init__(self, events):
+        self.events = events
+        self.pending = {}
+        self.lock = threading.Lock()
+        # Require a project-local installation. A checkout inside another Node
+        # project must not silently reuse the parent project's Feishu SDK.
+        for module in ("@larksuite/channel", "@larksuiteoapi/node-sdk", "qrcode"):
+            allowed(BASE, Path("node_modules") / module / "package.json")
+        env = dict(
+            os.environ,
+            BANZI_LANG=language(),
+            BANZI_ALLOW_GUESTS="1" if is_guest_enabled() else "0",
+            BANZI_DESKTOP="1" if settings.desktop() else "0",
+        )
+        self.p = subprocess.Popen(
+            ["node", str(BASE / "feishu.cjs")],
+            cwd=BASE,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        try:
+            for line in self.p.stdout:
+                try:
+                    x = json.loads(line)
+                except ValueError:
+                    continue
+                if "id" in x:
+                    q = self.pending.get(x["id"])
+                    if q:
+                        q.put(x)
+                elif "type" in x:
+                    self.events(x)
+        finally:
+            for q in list(self.pending.values()):
+                q.put({})
+            self.events(dict(type="offline"))
+
+    def call(self, cmd, timeout=60, *, bind_wait=None, **kw):
+        j = ticket()
+        q = Queue()
+        self.pending[j] = q
+        try:
+            with self.lock:
+                self.p.stdin.write(
+                    (json.dumps(dict(cmd=cmd, id=j, **kw)) + "\n").encode()
+                )
+                self.p.stdin.flush()
+            r = (
+                bind_wait.receive(q)
+                if cmd == "bind" and bind_wait
+                else q.get(timeout=timeout)
+            )
+            if cmd == "bind" and r.get("reason") == "QR_EXPIRED":
+                raise Rejected("QR_EXPIRED")
+            ensure("value" in r, "飞书未能核验当前状态")
+            return r["value"]
+        except (Empty, OSError):
+            raise Unknown("飞书状态未知")
+        finally:
+            self.pending.pop(j, None)
+
+    def close(self):
+        self.p.stdin.close()
+        try:
+            self.p.wait(4)
+        except subprocess.TimeoutExpired:
+            self.p.terminate()
+
+
+def principal(a):
+    return key("union", a)
+
+
+def identify(app, event):
+    if event["from"] == app["app"]["user_info"]["open_id"]:
+        ensure(not event.get("union") or event["union"] == app["principal"])
+        return principal(app["principal"])
+    if re.fullmatch("on_[a-zA-Z0-9_-]+", event.get("union", "")):
+        return principal(event["union"])
+    return key("open", app["app"]["client_id"], event["from"])
+
+
+def additional_owner(t, binding, pid):
+    # A desktop team can already have several explicitly confirmed Feishu
+    # accounts. Its other scanner IDs are valid across that team's apps.
+    # The scanner of this app must always match its exact open_id.
+    return (
+        settings.desktop()
+        and pid in t["owners"]
+        and pid != principal(binding["principal"])
+    )
+
+
+# Original document names are display metadata, never staging paths.
+DOCUMENT_SUFFIX = re.compile(
+    r"\.(?:xlsx?|xlsm|xlsb|docx?|docm|pptx?|pptm|ppsx?|pdf|csv|tsv|txt|md|rtf|odt|ods|odp|wps|et|dps|json|xml|html?|srt|vtt|zip|7z|rar|tar|gz)",
+    re.I | re.ASCII,
+)
+DEVICE_NAME = re.compile(
+    r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])", re.I
+)
+
+
+def attachment_name(staged, names):
+    name = names.get(staged) if isinstance(names, dict) else None
+    ext = Path(staged).suffix
+    if (
+        not DOCUMENT_SUFFIX.fullmatch(ext)
+        or not isinstance(name, str)
+        or not 0 < len(name) <= 180
+        or name != name.strip()
+        or name.startswith(".")
+        or re.search(r'[<>:"/\\|?*]', name)
+        or any(
+            unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Zl", "Zp") for ch in name
+        )
+        or DEVICE_NAME.fullmatch(name.partition(".")[0].rstrip())
+        or Path(name).suffix.lower() != ext.lower()
+        or len(name.encode("utf-16-le")) > 360
+    ):
+        return staged
+    return name
+
+
+def receive_files(c, stage, files, names):
+    if not files:
+        return []
+    home = Path(c["cwd"]) / "附件"
+    ensure(home.resolve(strict=True) == home and stage.resolve(strict=True) == stage)
+    sources = {}
+    for f in files:
+        ensure(
+            isinstance(f, str)
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,64}\.[A-Za-z0-9]{1,12}", f)
+            and not DEVICE_NAME.fullmatch(f.partition(".")[0])
+            and f.lower() not in sources
+        )
+        sources[f.lower()] = allowed(stage, f)
+    paths = []
+    for source in sources.values():
+        folder = home / ticket()
+        folder.mkdir()
+        target = folder / attachment_name(source.name, names)
+        ensure(target.parent == folder and folder.resolve(strict=True) == folder)
+        # Both locations are in the same workspace. Never overwrite a racing file.
+        if os.name == "nt":
+            source.rename(target)
+        else:
+            os.link(source, target)
+            source.unlink()
+        paths.append(target.relative_to(home).as_posix())
+    return paths
+
+
+def discard_duplicates(stage, files):
+    """A live event and a history replay may stage two copies of one resource."""
+    if not files or stage.resolve() != stage:
+        return
+    for f in files:
+        if isinstance(f, str) and re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[a-z0-9]{1,12}", f
+        ):
+            try:
+                allowed(stage, f).unlink()
+            except (OSError, Rejected):
+                pass
+
+
+class Bridge:
+    def __init__(self, team, d, pipe=Pipe):
+        self.team = team
+        self.d = d
+        self.s = d.s
+        self.pipe = pipe
+        self.pipes = {}
+        self.status = {}
+        self.inbox = Queue()
+        self.tickets = {}
+        self.name_queue = Queue()
+        self.name_due = {}
+        self.list_due = {}
+        self.d.sender = self.send
+        self.d.check = self.access
+        self.d.ack = self.ack
+
+    def request_names(self, mid, a):
+        # Coalesce owner page polls. Only this worker does directory I/O.
+        if not a or mid not in self.pipes:
+            return
+        with self.s.lock:
+            now = time.monotonic()
+            if self.list_due.get(a["version"], 0) > now:
+                return
+            self.list_due[a["version"]] = now + 120
+            self.name_queue.put((mid, a["version"], None))
+
+    def name_worker(self):
+        while True:
+            mid, version, d = self.name_queue.get()
+            try:
+                if d is None:
+                    for k in self.s.keys("dialog:" + version + ":"):
+                        record = self.s.get(k)
+                        if record:
+                            self.name_queue.put((mid, version, record))
+                    self.sync_owner_name(mid, version)
+                else:
+                    self.sync_name(mid, version, d)
+            except Exception:
+                # Optional metadata must never block a reply or clear a saved name.
+                continue
+
+    def sync_owner_name(self, mid, version):
+        t = self.team.get()
+        a = t["apps"].get(mid)
+        p = self.pipes.get(mid)
+        if (
+            not p
+            or not a
+            or a["version"] != version
+            or t["members"][mid].get("retired")
+        ):
+            return
+        pid = principal(a["principal"])
+        token = ("owner", pid)
+        if pid not in t["owners"] or self.name_due.get(token, 0) > time.monotonic():
+            return
+        result = p.call("ownerName", timeout=12)
+        name = sender_name(result.get("name"))
+        if not name or result.get("from") != a["app"]["user_info"]["open_id"]:
+            return
+        with self.s.lock:
+            live = self.team.get()
+            if (
+                self.pipes.get(mid) != p
+                or live["apps"].get(mid) != a
+                or pid not in live["owners"]
+                or live["members"][mid].get("retired")
+            ):
+                return
+            cache = "owner-name:" + pid
+            if self.s.get(cache) != name:
+                self.s.put(cache, name)
+            self.name_due[token] = time.monotonic() + 3600
+
+    def sync_name(self, mid, version, d):
+        if not is_guest_enabled():
+            return
+        sender = d["from"]
+        cid = d["cid"]
+        token = (mid, version, sender)
+        if cid == "owner:" + mid or self.name_due.get(token, 0) > time.monotonic():
+            return
+        p = self.pipes.get(mid)
+        if not p:
+            return
+
+        def target(t):
+            a = t["apps"].get(mid)
+            c = t["chats"].get(cid)
+            if (
+                not a
+                or a["version"] != version
+                or self.pipes.get(mid) != p
+                or not c
+                or not c.get("thread")
+                or cid in t["revoked"]
+                or c["member"] != mid
+                or t["members"][mid].get("retired")
+            ):
+                return
+            uid = identify(a, d)
+            if uid in t["owners"] or c["uid"] != uid or cid != uid + ":" + mid:
+                return
+            person = t["people"].get(uid)
+            if person and person.get(mid) == sender:
+                return person
+
+        before = target(self.team.get())
+        if before is None:
+            return
+        self.name_due[token] = time.monotonic() + 120
+        # Directory visibility alone does not identify personal accounts.
+        # The original direct message may prove access just for this lookup.
+        evidence = {"from": sender}
+        message = d.get("message") or d.get("nameMessage")
+        if message:
+            evidence.update(message=message, chat=d["chat"], at=d["at"])
+        result = p.call("displayName", timeout=15, **evidence)
+        name = sender_name(result.get("name"))
+        if not name or result.get("from") != sender:
+            return
+        # Unbinding, revocation, or newer metadata may have arrived during the lookup.
+        with self.s.lock:
+            t = self.team.get()
+            person = target(t)
+            if person is None or person.get("name") != before.get("name"):
+                return
+            if person.get("name") != name:
+                person["name"] = name
+                self.team.save(t)
+        # Existing desktop projects can still carry an old placeholder, even
+        # when the web label already matches. Keep desktop I/O outside the lock.
+        if settings.desktop() and not self.team.mockapi:
+            from sidebar import verified
+
+            def still_bound(latest):
+                return (target(latest) or {}).get("name") == name and all(
+                    latest["chats"][cid].get(k) == t["chats"][cid].get(k)
+                    for k in ("thread", "project", "cwd")
+                )
+
+            verified(self.team, [cid], name_guard=still_bound)
+        self.name_due[token] = time.monotonic() + 3600
+
+    def start_pair(self, mid):
+        with self.s.lock:
+            t = self.team.get()
+            m = self.team.member(t, mid)
+            ensure(
+                mid not in t["apps"]
+                and mid not in t["pending"]
+                and mid not in self.tickets,
+                "请先核对已有绑定",
+            )
+            version = ticket()
+            self.tickets[mid] = version
+            self.status[mid] = {"state": "正在申请二维码"}
+
+        def pair():
+            wait = _BindWait(lambda: self.tickets.get(mid) == version)
+
+            def event(x):
+                with self.s.lock:
+                    if wait.active() and (state := wait.event(x)):
+                        self.status[mid] = state
+
+            p = None
+            try:
+                p = self.pipe(event)
+                a = next(x for x in self.team.avatars if x["no"] == m["avatar"])
+                preset = app_preset(m, a)
+                r = p.call("bind", bind_wait=wait, preset=preset)
+                with self.s.lock:
+                    if self.tickets.get(mid) == version:
+                        self.offer(mid, r, version)
+            except Exception as exc:
+                with self.s.lock:
+                    if self.tickets.get(mid) == version:
+                        self.status[mid] = {"state": wait.failure(exc)}
+            finally:
+                with self.s.lock:
+                    if self.tickets.get(mid) == version:
+                        self.tickets.pop(mid, None)
+                if p:
+                    p.close()
+
+        threading.Thread(target=pair, daemon=True).start()
+
+    def offer(self, mid, r, version):
+        t = self.team.get()
+        self.team.member(t, mid)
+        ensure(
+            mid not in t["apps"]
+            and all(
+                a["app"]["client_id"] != r["app"]["client_id"]
+                for a in t["apps"].values()
+            )
+        )
+        ensure(re.fullmatch("on_[a-zA-Z0-9_-]+", r["principal"]))
+        r = dict(r, version=version, expires=time.time() + 300)
+        if t["owners"] and principal(r["principal"]) not in t["owners"]:
+            t["pending"][mid] = r
+            self.team.save(t)
+            self.status[mid] = {"state": "请班长确认新增身份"}
+            return
+        self.activate(t, mid, r)
+
+    def activate(self, t, mid, r):
+        pid = principal(r["principal"])
+        ensure(
+            mid not in t["apps"]
+            and all(
+                a["app"]["client_id"] != r["app"]["client_id"]
+                for a in t["apps"].values()
+            )
+        )
+        if pid not in t["owners"]:
+            for cid, c in list(t["chats"].items()):
+                if c["uid"] == pid:
+                    self.revoke(t, cid)
+                    self.team.client(c).call("thread/archive", threadId=c["thread"])
+                    t["archived"].append(t["chats"].pop(cid))
+            t["owners"].append(pid)
+        t["apps"][mid] = r
+        t["pending"].pop(mid, None)
+        self.team.save(t)
+        self.connect(mid, r)
+
+    def confirm(self, mid, token, role):
+        with self.s.lock:
+            t = self.team.get()
+            r = t["pending"].get(mid)
+            ensure(
+                role == "owner"
+                and r
+                and secrets.compare_digest(r["version"], token)
+                and t["owners"]
+            )
+            if r["expires"] <= time.time():
+                self.cancel(mid)
+                raise Rejected("确认已过期")
+            p = self.pipe(lambda x: None)
+            try:
+                ensure(
+                    r["principal"] == p.call("verify", app=r["app"])["principal"]
+                    and r["expires"] > time.time()
+                )
+            finally:
+                p.close()
+            self.activate(t, mid, r)
+
+    def cancel(self, mid):
+        with self.s.lock:
+            self.tickets.pop(mid, None)
+            t = self.team.get()
+            t["pending"].pop(mid, None)
+            self.team.save(t)
+            self.status.pop(mid, None)
+
+    def unbind(self, mid):
+        with self.s.lock:
+            t = self.team.get()
+            ensure(mid in t["apps"])
+            t["apps"].pop(mid)
+            self.team.save(t)
+            p = self.pipes.pop(mid, None)
+            self.status.pop(mid, None)
+        if p:
+            p.close()
+
+    def revoke(self, t, cid):
+        if cid not in t["revoked"]:
+            t["revoked"].append(cid)
+        self.s.put("direct:" + cid, None)
+        self.team.save(t)
+        self.d.stop(cid)
+        c = t["chats"].get(cid)
+        if c and c.get("thread"):
+            if settings.desktop() and c.get("verifiedProfile"):
+                for prefix in ("readgrant:", "webgrant:", "webtab:"):
+                    self.s.put(prefix + c["verifiedProfile"], None)
+                self.s.put("desktop-proof:" + cid, None)
+            api = self.team.client(c)
+            for turn in api.read(c)["turns"]:
+                if turn["status"] == "inProgress":
+                    api.call("turn/interrupt", threadId=c["thread"], turnId=turn["id"])
+
+    def info(self, mid):
+        with self.s.lock:
+            t = self.team.get()
+            r = t["pending"].get(mid)
+            if r and r["expires"] <= time.time():
+                self.cancel(mid)
+                r = None
+            info = dict(
+                self.status.get(mid, {"state": "未绑定"}),
+                bound=mid in t["apps"],
+                pending=r["version"] if r else None,
+                waiting=mid in self.tickets,
+            )
+            # Stop showing an expired image. Keep the valid binding attempt
+            # alive for a scan that arrived just before its polling deadline.
+            if info.get("qr") and info["qrExpiresAt"] <= time.time() * 1000:
+                info.pop("qr")
+                info.update(qrExpired=True, state="二维码已过期，正在核验扫码结果")
+            return info
+
+    def dialogues(self, mid, a):
+        t = self.team.get()
+        results = []
+        for k in self.s.keys("dialog:" + a["version"] + ":"):
+            d = self.s.get(k)
+            if (
+                permitted_sender(a, d["from"])
+                and d["cid"] not in t["revoked"]
+                and d["cid"] in t["chats"]
+                and t["chats"][d["cid"]]["member"] == mid
+                and d["at"] > 0
+            ):
+                d["seen"] = [
+                    b["origin"]["message"]
+                    for b in self.d.batch(d["cid"])
+                    if b["origin"]
+                    and b["origin"]["version"] == a["version"]
+                    and b["origin"]["chat"] == d["chat"]
+                    and b["origin"]["from"] == d["from"]
+                ]
+                results.append(d)
+        return results
+
+    def reconnected(self, mid, a, p):
+        # Run on the inbox thread. The pipe reader must remain free to resolve
+        # pending calls and must never wait for a database lock.
+        if self.pipes.get(mid) != p or self.team.get()["apps"].get(mid) != a:
+            return
+        self.status[mid] = dict(state="已连接")
+        try:
+            p.call("recover", timeout=10, dialogues=self.dialogues(mid, a))
+            self.request_names(mid, a)
+        except (Rejected, Unknown, OSError, KeyError):
+            if self.pipes.get(mid) == p:
+                self.status[mid] = dict(state="已连接，历史消息补收不完整")
+
+    def connect(self, mid, a):
+        self.status[mid] = dict(state="连接中")
+
+        def runner():
+            while self.team.get()["apps"].get(mid) == a:
+                p = None
+
+                def event(x):
+                    if self.pipes.get(mid) != p:
+                        return
+                    if x["type"] == "in":
+                        self.inbox.put((mid, a, x))
+                    elif x["type"] == "reconnected":
+                        self.inbox.put((mid, a, {"type": "reconnected", "pipe": p}))
+                    elif x["type"] == "failure" and x.get("reason") in (
+                        "mediaDenied",
+                        "mediaTooLarge",
+                    ):
+                        self.status[mid] = dict(
+                            state="缺少消息附件读取权限"
+                            if x["reason"] == "mediaDenied"
+                            else "接收的附件超过 100 MB"
+                        )
+                    else:
+                        self.status[mid] = dict(
+                            state={
+                                "online": "已连接",
+                                "offline": "连接中断，离线消息可能不全",
+                                "incomplete": "已连接，历史消息补收不完整",
+                                "failure": "收到未能核验的消息或附件",
+                            }.get(x["type"], "连接中")
+                        )
+
+                try:
+                    path = self.s.root / "接收" / a["version"]
+                    path.mkdir(parents=True, exist_ok=True)
+                    p = self.pipe(event)
+                    self.pipes[mid] = p
+                    p.call(
+                        "connect",
+                        stage=str(path),
+                        principal=a["principal"],
+                        app=a["app"],
+                        dialogues=self.dialogues(mid, a),
+                    )
+                    if self.pipes.get(mid) == p:
+                        self.status[mid] = dict(state="已连接")
+                        self.request_names(mid, a)
+                    p.p.wait()
+                except Exception:
+                    if p:
+                        p.close()
+                if self.pipes.get(mid) == p:
+                    self.status[mid] = dict(state="连接失败，离线消息可能不全")
+                time.sleep(12)
+
+        threading.Thread(target=runner, daemon=True).start()
+
+    def listener(self):
+        threading.Thread(target=self.name_worker, daemon=True).start()
+        for mid, a in self.team.get()["apps"].items():
+            self.connect(mid, a)
+        while True:
+            mid, a, x = self.inbox.get()
+            if x["type"] == "reconnected":
+                self.reconnected(mid, a, x["pipe"])
+                continue
+            try:
+                self.receive(mid, a, x)
+            except Exception:
+                self.s.put(
+                    "hold:" + key(mid, x["message"]),
+                    dict(mid=mid, event=x, version=a["version"]),
+                )
+                self.status[mid] = dict(state="消息待核验，请检查飞书连接")
+
+    def recover_direct(self, mid, handle):
+        # Management can select a stored event, never supply a new recipient or body.
+        with self.s.lock:
+            ensure(
+                isinstance(handle, str) and re.fullmatch("hold:[0-9a-f]{64}", handle)
+            )
+            held = self.s.get(handle)
+            t = self.team.get()
+            a = t["apps"].get(mid)
+            ensure(
+                a and held and held["mid"] == mid and held["version"] == a["version"]
+            )
+            x = held["event"]
+            ensure(x["type"] == "in" and handle == "hold:" + key(mid, x["message"]))
+            uid = identify(a, x)
+            cid = uid + ":" + mid
+            ensure(uid not in t["owners"] and cid not in t["revoked"])
+            rid = "msg:" + key(cid, "飞书", x["message"])
+            existing = self.s.get(rid)
+            if not existing:
+                ensure(
+                    not any(
+                        b["status"]
+                        in ("排队", "提交中", "交付中", "插话", "已提交", "核实中")
+                        for b in self.d.batch(cid)
+                    ),
+                    "此人的上一条消息还在处理中",
+                )
+                self.receive(mid, a, x)
+                existing = self.s.get(rid)
+            ensure(
+                existing
+                and existing["cid"] == cid
+                and existing["origin"]["version"] == a["version"]
+                and all(
+                    existing["origin"][k] == x[k] for k in ("chat", "from", "message")
+                )
+            )
+            self.s.put(handle, None)
+            if self.status.get(mid, {}).get("state", "").startswith(
+                "消息待核验"
+            ) and not any(
+                h and h.get("mid") == mid and h.get("version") == a["version"]
+                for h in (self.s.get(k) for k in self.s.keys("hold:"))
+            ):
+                self.status[mid] = dict(state="已连接")
+            return dict(status=existing["status"])
+
+    def receive(self, mid, a, x):
+        # Directory requests and direct-message verification can block. Do not
+        # hold the store lock across them. Revalidate the app, identity and
+        # conversation after returning from the network.
+        t = self.team.get()
+        ensure(t["apps"].get(mid) == a)
+        if not permitted_sender(a, x["from"]):
+            return
+        pid = identify(a, x)
+        scanner = x["from"] == a["app"]["user_info"]["open_id"]
+        owner = scanner or additional_owner(t, a, pid)
+        uid = "owner" if owner else pid
+        cid = uid + ":" + mid
+        stage = self.s.root / "接收" / a["version"]
+        rid = "msg:" + key(cid, "飞书", x["message"])
+        if cid in t["revoked"] or self.s.get(rid):
+            discard_duplicates(stage, x["files"])
+            return
+        if not owner:
+            ensure(pid not in t["owners"])
+            first = cid not in t["chats"] and not sender_name(
+                t["people"].get(uid, {}).get("name")
+            )
+            p = self.pipes[mid]
+            for attempt in range(2):
+                try:
+                    access = p.call(
+                        "access",
+                        timeout=12,
+                        includeName=first,
+                        **{k: x.get(k) for k in ("from", "chat", "message", "at")},
+                    )
+                    ensure(type(access.get("ok")) is bool, "分享状态待核验")
+                    break
+                except (Rejected, Unknown, OSError):
+                    if attempt or self.pipes.get(mid) is not p:
+                        raise
+        with self.s.lock:
+            t = self.team.get()
+            ensure(t["apps"].get(mid) == a)
+            if (
+                not permitted_sender(a, x["from"])
+                or cid in t["revoked"]
+                or self.s.get(rid)
+            ):
+                discard_duplicates(stage, x["files"])
+                return
+            if owner:
+                ensure(pid in t["owners"] and (scanner or additional_owner(t, a, pid)))
+            else:
+                ensure(pid not in t["owners"] and self.pipes.get(mid) is p)
+                if access["ok"] is False:
+                    discard_duplicates(stage, x["files"])
+                    self.revoke(t, cid)
+                    return
+                person = t["people"].setdefault(uid, dict(name=""))
+                name = (
+                    sender_name(access.get("name"))
+                    if first and access.get("from") == x["from"]
+                    else ""
+                )
+                name = name or sender_name(x.get("name"))
+                if name:
+                    person["name"] = name
+                person[mid] = x["from"]
+                self.team.save(t)
+            m = self.team.member(t, mid)
+            c = self.team.chat(t, m, uid)
+            if settings.desktop() and not owner and c.get("verifiedProfile"):
+                from extensions import sync_access
+
+                sync_access(self.team, c)
+            origin = {
+                "version": a["version"],
+                "person": uid,
+                **{k: x[k] for k in ("from", "chat", "message")},
+            }
+            external = not owner and access.get("direct") is True
+            if external or (owner and not scanner):
+                origin["at"] = x["at"]
+            paths = receive_files(c, stage, x["files"], x.get("fileNames"))
+            self.d.accept(c, x["message"], x["text"], paths, "飞书", origin)
+            if external:
+                slot = "direct:" + c["cid"]
+                last = self.s.get(slot) or {}
+                if (
+                    last.get("version") != a["version"]
+                    or last.get("thread") != c["thread"]
+                    or last.get("at", 0) <= x["at"]
+                ):
+                    self.s.put(slot, dict(origin, thread=c["thread"]))
+            k = "dialog:" + a["version"] + ":" + key(x["chat"], x["from"])
+            dialog = dict(
+                cid=c["cid"],
+                **{k: x.get(k, "") for k in ("from", "chat", "union", "at")},
+            )
+            if external or (owner and not scanner):
+                dialog["message"] = x["message"]
+            elif not owner:
+                # Keep a verified lookup reference without granting DM-based recovery.
+                dialog["nameMessage"] = x["message"]
+            if (x.get("at") or 0) > self.s.get(k, {}).get("at", 0):
+                self.s.put(k, dialog)
+            if uid != "owner":
+                self.name_queue.put((mid, a["version"], dialog))
+
+    def destination(self, b):
+        """Pin a reply to its original binding, sender, session and transport."""
+        with self.s.lock:
+            t = self.team.get()
+            c = t["chats"].get(b.get("cid"))
+            if not c or not b.get("origin"):
+                return
+            mid = c["member"]
+            p = self.pipes.get(mid)
+            sender = b["origin"].get("from")
+            a = t["apps"].get(mid)
+            if not p or not permitted_sender(a, sender) or not a.get("version"):
+                return
+            if not self.d.valid(t, b):
+                return
+            expected = (
+                a["app"]["user_info"]["open_id"]
+                if c["uid"] == "owner"
+                else t["people"].get(c["uid"], {}).get(mid)
+            )
+            if sender == expected:
+                if (
+                    c["uid"] == "owner"
+                    and principal(a.get("principal")) not in t["owners"]
+                ):
+                    return
+                return mid, p
+            if c["uid"] == "owner" and settings.desktop():
+                # Reread the receiver's binding-specific DM, never infer
+                # cross-app owner status from the job's person field alone.
+                chat = b["origin"]["chat"]
+                d = self.s.get("dialog:" + a["version"] + ":" + key(chat, sender))
+                if (
+                    d
+                    and d.get("cid") == c["cid"]
+                    and d.get("from") == sender
+                    and d.get("chat") == chat
+                    and additional_owner(t, a, identify(a, d))
+                ):
+                    return mid, p
+
+    def bound_dm(self, b):
+        origin = b["origin"]
+        if not origin.get("at") or origin.get("person") == "owner":
+            return False
+        original = self.s.get("direct:" + b["cid"]) or {}
+        return bool(original.get("thread") and original["thread"] == b.get("thread") and all(
+            original.get(k) and original[k] == origin.get(k)
+            for k in ("version", "person", "chat", "from")
+        ))
+
+    def access(self, b):
+        target = self.destination(b)
+        if not target:
+            return False
+        mid, p = target
+        pending_text = (
+            b.get("status") == "排队" and b.get("via") == "飞书"
+            and b["origin"].get("person") != "owner" and b["origin"].get("at")
+            and not any(b.get(k) for k in ("files", "turn", "queue_id", "plan", "receipts"))
+        )
+        try:
+            result = p.call(
+                "access",
+                **({"readRevision": True} if pending_text else {}),
+                **({"boundDirect": self.bound_dm(b)} if pending_text or b.get("editedDM") else {}),
+                **({"confirmedRevision": b["text"]} if b.get("editedDM") else {}),
+                **{
+                    k: v
+                    for k, v in b["origin"].items()
+                    if k in ("from", "chat", "message", "at")
+                },
+            )
+            ok = result["ok"]
+        except (Unknown, Rejected):
+            return False
+        with self.s.lock:
+            if self.pipes.get(mid) is not p or not self.destination(b):
+                return False
+            if "revision" in result:
+                text = result["revision"]
+                if (ok is not True or not pending_text or result.get("direct") is not True
+                        or not isinstance(text, str) or not text.strip()
+                        or self.s.get(b["id"]) != b):
+                    return False
+                if b.get("text") != text or not b.get("editedDM"):
+                    b.update(text=text, editedDM=True)
+                    self.s.put(b["id"], b)
+            if ok is False and b["origin"]["person"] != "owner":
+                self.revoke(self.team.get(), b["cid"])
+            return ok is True
+
+    def ack(self, b):
+        # Independent idempotency key. A receipt for this reply is not a delivery.
+        target = self.destination(b)
+        if not target:
+            return dict(state="已停止")
+        o = b["origin"]
+        _, p = target
+        receipt = tr("收到", "Received")
+        return p.call(
+            "send",
+            timeout=10,
+            to=o["from"],
+            chat=o["chat"],
+            message=o["message"],
+            token=key(b["id"], "ack")[:32],
+            text=receipt,
+            **({"confirmedRevision": b["text"], "boundDirect": self.bound_dm(b)} if b.get("editedDM") else {}),
+            **({"at": o["at"]} if "at" in o else {}),
+        )
+
+    def send(self, b, text, paths):
+        origin = b["origin"]
+        results = []
+        for i, part in enumerate(
+            ([dict(text=text)] if text else []) + [dict(file=str(f)) for f in paths]
+        ):
+            if not self.access(b):
+                return "已停止", results
+            target = self.destination(b)
+            if not target:
+                return "已停止", results
+            mid, p = target
+            try:
+                r = p.call(
+                    "send",
+                    timeout=600,
+                    to=origin["from"],
+                    chat=origin["chat"],
+                    message=origin["message"],
+                    token=key(b["id"], i)[:32],
+                    **({"confirmedRevision": b["text"], "boundDirect": self.bound_dm(b)} if b.get("editedDM") else {}),
+                    **({"at": origin["at"]} if "at" in origin else {}),
+                    **part,
+                )
+            except Unknown:
+                return "回执不明", results
+            if r["state"] != "飞书已接受":
+                reason = {
+                    "mediaTooLarge": "发送的附件超过 30 MB",
+                    "mediaDenied": "缺少附件上传权限",
+                    "uploadFailed": "附件上传失败，请核对文件格式",
+                }.get(r.get("reason"))
+                if reason:
+                    self.status[mid] = dict(state=reason)
+                return r["state"], results
+            results.append(r["receipt"])
+            self.s.put("receipt:" + key(b["id"], i), r)
+        return "飞书已接受", results

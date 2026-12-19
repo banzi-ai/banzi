@@ -1,0 +1,27 @@
+name: 故障反馈 / Bug report
+description: 描述可复现问题 / Report a reproducible problem
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请移除密钥、账号、聊天、二维码和个人路径。安全问题请按 SECURITY.md 私下报告。
+        Omit credentials, account IDs, messages, QR codes and personal paths. Follow SECURITY.md for private reports.
+  - type: input
+    id: version
+    attributes:
+      label: 版本和系统 / Version and operating system
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 预期与实际情况 / Expected and actual behavior
+    validations:
+      required: true

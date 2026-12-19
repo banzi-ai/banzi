@@ -1,0 +1,387 @@
+"""Offline owner/deputy contract. No models, browser sessions or Feishu accounts."""
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from datetime import date
+import reviews
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import deputy
+from bridge import Bridge, principal
+from demo import make_demo
+from messages import Dispatcher
+from native import Rejected
+from site_app import App
+from team import MANAGEMENT, key
+
+EXAMPLE = "我是做跨境电商的，帮我组建一个运营团队"
+
+
+class DeputyTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                BANZI_LANG="zh",
+                BANZI_MODEL="",
+                BANZI_ALLOW_GUESTS="1",
+                BANZI_DISCOVER_DESKTOP_SKILLS="0",
+            )
+        )
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.team = make_demo(self.root)
+        self.addCleanup(self.team.s.db.close)
+        self.app = App(self.team, 0)
+        self.d = self.app.d
+        self.c = self.app.owner("deputy")
+        self.cid = self.c["cid"]
+        self.counter = 0
+
+    def post(self, text, changes=None, *, spoof=False, c=None):
+        c = c or self.c
+        self.counter += 1
+        self.d.accept(c, str(self.counter), text)
+        self.d.pump(c["cid"])
+        if changes is not None:
+            b = self.d.batch(c["cid"])[-1]
+            turn = self.team.api.threads[c["thread"]]["turns"][-1]
+            req = "invalid" if spoof else (b.get("plan") or {}).get("request")
+            turn["items"][-1]["text"] = (
+                deputy.OPEN
+                + json.dumps(dict(request=req, changes=changes))
+                + deputy.CLOSE
+            )
+        self.d.pump(c["cid"])
+        return self.d.history(c)[-1]["text"]
+
+    def test_build_team_and_restart_and_replay(self):
+        self.assertEqual(list(self.team.get()["members"]), ["deputy"])
+        result = self.post(EXAMPLE)
+        before = self.team.get()
+        self.assertEqual(len(before["members"]), 4)
+        self.assertEqual(len({m["space"] for m in before["members"].values()}), 4)
+        self.assertEqual(len({m["thread"] for m in before["chats"].values()}), 4)
+        self.assertIn("运营牛", result)
+        self.assertNotIn(deputy.OPEN, result)
+        self.assertEqual(self.d.history(self.c)[0]["text"], "【web】" + EXAMPLE)
+        self.assertTrue(
+            all(m["ready"] and m["business"] for m in before["members"].values())
+        )
+        for c in before["chats"].values():
+            guide = (Path(c["cwd"]) / "AGENTS.md").read_text("utf8")
+            self.assertEqual(MANAGEMENT[0] in guide, c == self.c)
+            self.assertIn("finish(", guide)
+            self.assertTrue(list((Path(c["cwd"]) / "guidance").glob("*/SKILL.md")))
+        self.d.accept(self.c, "1", EXAMPLE)
+        self.d.pump(self.cid)
+        self.team.setup()
+        self.assertEqual(self.team.get(), before)
+        self.assertIn("已存在", self.post(EXAMPLE))
+        self.assertEqual(len(self.team.api.threads), 4)
+        self.assertEqual(len(self.d.batch()), 2)
+
+    def test_binding_is_live_and_delivery_hints_survive_upgrades(self):
+        from messages import FEISHU_HINTS, LEGACY_HINTS, without_channel_hint
+        guide = (Path(self.c["cwd"]) / "AGENTS.md").read_text("utf8")
+        self.assertNotIn('"feishu":',guide)
+        t=self.team.get()
+        for linked in (False, True, False):
+            t["apps"]={"deputy":dict(version="v")} if linked else {}
+            self.team.save(t)
+            note=deputy.request_note(self.team,{"request":"check"})
+            self.assertIn('"feishu": '+json.dumps(linked),note)
+        for hint in (*LEGACY_HINTS,*FEISHU_HINTS):
+            self.assertEqual(without_channel_hint("question\n"+hint),"question")
+        self.assertIn("自动回传",FEISHU_HINTS[0])
+        self.assertIn("automatically relays",FEISHU_HINTS[1])
+
+    def test_feishu_owner_ack_then_verified_hires(self):
+        t = self.team.get()
+        a = dict(
+            version="first",
+            principal="on_owner",
+            app=dict(client_id="app", user_info=dict(open_id="ou_sender")),
+        )
+        t["owners"] = [principal("on_owner")]
+        t["apps"]["deputy"] = a
+        self.team.save(t)
+        sent = []
+
+        def call(op, **kwargs):
+            if op == "access":
+                return dict(ok=True)
+            self.assertEqual(op, "send")
+            sent.append(kwargs["text"])
+            return dict(state="飞书已接受", receipt="ok")
+
+        d = Dispatcher(self.team)
+        bridge = Bridge(self.team, d)
+        bridge.pipes["deputy"] = SimpleNamespace(call=call)
+        msg = {
+            "from": "ou_sender",
+            "message": "msg",
+            "chat": "chat",
+            "at": 1,
+            "text": EXAMPLE,
+            "files": [],
+        }
+        bridge.receive("deputy", a, msg)
+        for _ in range(3):
+            d.pump(self.cid)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], "收到")
+        self.assertIn("运营牛", sent[-1])
+        self.assertNotIn(deputy.OPEN, sent[-1])
+        self.assertEqual(len(self.team.get()["members"]), 4)
+
+    def test_owneronly_intent_guards(self):
+        for text in (
+            "只是讨论怎么组建一个团队",
+            "不要创建新成员",
+            "How can I build a team?",
+            "不要解绑技能",
+            deputy.OPEN,
+        ):
+            self.assertIsNone(deputy.intent(self.c, text, []))
+        self.assertIsNone(deputy.intent(self.c, EXAMPLE, ["doc"]))
+        self.assertIsNone(deputy.intent(dict(self.c, uid=key("test")), EXAMPLE, []))
+        self.assertIsNone(deputy.intent(dict(self.c, member="other"), EXAMPLE, []))
+        card = dict(
+            op="hire", name="Alpha", role="Advisor", duty="Plan tasks", kind="马"
+        )
+        self.assertIn("未更改", self.post("你好", [card]))
+        self.assertIn("未更改", self.post(EXAMPLE, [card], spoof=True))
+        self.assertIn("未更改", self.post("绑定技能", [card]))
+        for bad in (
+            dict(card, skills=["unknown"]),
+            dict(card, argv="not permitted"),
+            dict(card, skills=["banzi-team-operations"]),
+            dict(card, kind="other"),
+        ):
+            self.assertIn("未更改", self.post(EXAMPLE, [card, dict(bad, name="Beta")]))
+        self.assertEqual(len(self.team.api.threads), 1)
+
+    def test_recovered_owner_submission_uses_durable_receipt(self):
+        self.d.accept(self.c, "request", EXAMPLE)
+        self.d.pump(self.cid)
+        b = self.d.batch()[0]
+        self.assertEqual(len(self.team.get()["members"]), 1)
+        self.assertNotIn("banzi-plan", self.d.history(self.c)[-1]["text"])
+        self.assertEqual(len(self.team.get()["members"]), 1)
+        self.d.pump(self.cid)
+        self.team.s.put(b["id"], b)
+        restarted = Dispatcher(self.team)
+        with patch.object(self.team, "hire", side_effect=AssertionError):
+            restarted.pump(self.cid)
+        self.assertEqual(len(self.team.get()["members"]), 4)
+        self.assertEqual(restarted.batch()[-1]["status"], "完成")
+
+    def test_cancel_supersedes_earlier_request(self):
+        self.d.accept(self.c, "1", EXAMPLE)
+        self.d.accept(self.c, "2", "先不要创建")
+        self.d.pump(self.cid)
+        first = next(b for b in self.d.batch() if b["text"] == EXAMPLE)
+        item = self.team.api.threads[self.c["thread"]]["turns"][-1]["items"][-1]
+        item["text"] = (
+            deputy.OPEN
+            + json.dumps(
+                dict(
+                    request=first["plan"]["request"],
+                    changes=[
+                        dict(op="hire", name="One", role="Help", kind="牛", duty="Work")
+                    ],
+                )
+            )
+            + deputy.CLOSE
+        )
+        self.d.pump(self.cid)
+        self.assertEqual(len(self.team.get()["members"]), 1)
+
+    def test_edit_bind_unbind_sync(self):
+        self.post(EXAMPLE)
+        mid = next(
+            m["id"]
+            for m in self.team.get()["members"].values()
+            if m["name"] == "运营牛"
+        )
+        original = self.app.owner(mid)
+        self.assertIn(
+            "新运营",
+            self.post(
+                "将运营牛改名为新运营",
+                [dict(op="edit", name="运营牛", changes=dict(name="新运营"))],
+            ),
+        )
+        self.assertEqual(original, self.app.owner(mid))
+        self.assertEqual(self.team.api.read(original)["name"], "新运营")
+        self.assertIn(
+            "brief",
+            self.post(
+                "给新运营绑定 brief", [dict(op="bind", name="新运营", skill="brief")]
+            ),
+        )
+        self.post(
+            "给新运营解绑 brief", [dict(op="unbind", name="新运营", skill="brief")]
+        )
+        self.assertNotIn("brief", self.team.get()["members"][mid]["business"])
+        self.assertNotIn(
+            "brief", (Path(original["cwd"]) / "AGENTS.md").read_text("utf8")
+        )
+        self.assertIn("新运营", (Path(self.c["cwd"]) / "AGENTS.md").read_text("utf8"))
+
+    def test_real_mode_no_auto_binding_and_interrupted_hire(self):
+        self.team.demo = False
+        try:
+            with patch.object(self.team, "ego", side_effect=Rejected("unavailable")):
+                self.assertIn("未完成", self.post(EXAMPLE))
+            self.assertEqual(len(self.team.get()["members"]), 2)
+            self.assertIn("网页可用", self.post(EXAMPLE))
+            state = self.team.get()
+            self.assertEqual(list(state["apps"]), ["deputy"])
+            self.assertEqual(len(state["members"]), 4)
+            self.assertEqual(len(self.team.api.threads), 4)
+        finally:
+            self.team.demo = True
+
+    def test_owner_web_only_deputy_hires_without_a_binding(self):
+        self.team.demo = False
+        state = self.team.get()
+        state["apps"].clear()
+        self.team.save(state)
+        self.assertIn("网页可用", self.post(EXAMPLE))
+        state = self.team.get()
+        self.assertFalse(state["apps"])
+        self.assertEqual(len(state["members"]), 4)
+
+    def test_new_local_skill_is_a_copy(self):
+        self.team.demo = False
+        source = self.root / ".codex-community" / "skills" / "new-guide" / "SKILL.md"
+        source.parent.mkdir(parents=True)
+        source.write_text(
+            "---\nname: new-guide\ndescription: Demo\n---\nBody", encoding="utf8"
+        )
+        self.assertIn("new-guide", self.team.available_skills().values())
+        self.team.bind("deputy", "local", str(source))
+        installed = Path(self.team.get()["members"]["deputy"]["business"]["new-guide"])
+        self.assertTrue(installed.is_relative_to(self.root / "imported-skills"))
+        self.assertEqual(installed.read_bytes(), source.read_bytes())
+        self.assertNotEqual(installed, source)
+        self.team.bind("deputy", "unbind", "new-guide")
+        self.assertTrue(source.exists())
+
+    def test_broken_file_not_visible(self):
+        with self.assertRaises(Rejected):
+            self.app.upload(
+                dict(mid="deputy", name="broken.mov"), io.BytesIO(b"half"), 8
+            )
+        self.assertFalse(list((Path(self.c["cwd"]) / "附件").rglob("broken.mov")))
+
+    def test_author_assign_revise_and_keep_manual_edits(self):
+        self.team.demo = False
+        action = dict(
+            op="create-skill",
+            name="check-notes",
+            description="Check reports",
+            instructions="Check dates.\r\nRead totals.",
+        )
+        bind = dict(op="bind", name="老黄牛", skill="check-notes")
+        self.assertIn(
+            "已保存并核对", self.post("创建日报技能并绑定给老黄牛", [action, bind])
+        )
+        p = self.root / "imported-skills" / "check-notes" / "SKILL.md"
+        self.assertEqual(
+            str(p), self.team.get()["members"]["deputy"]["business"]["check-notes"]
+        )
+        update = dict(action, op="revise-skill", instructions="Check totals and dates.")
+        self.assertIn("已保存并核对", self.post("更新日报技能", [update]))
+        self.assertIn("Read totals", self.team.s.get("previous-guide:check-notes"))
+        self.assertIn(update["instructions"], p.read_text("utf8"))
+        p.write_text(p.read_text("utf8") + "Manual edit\n", encoding="utf8")
+        self.assertIn("未更改", self.post("更新日报技能", [update]))
+        self.assertIn("Manual edit", p.read_text("utf8"))
+
+    def test_skill_cannot_overwrite_builtin_or_accept_paths(self):
+        self.team.demo = False
+        action = dict(
+            op="create-skill",
+            name="example",
+            description="Review",
+            instructions="Write conclusions.",
+        )
+        for bad in ("../other", "brief", "banzi-common", "banzi-deputy", "member-xyz"):
+            self.assertIn("未更改", self.post("创建技能", [dict(action, name=bad)]))
+        self.assertIn(
+            "未更改",
+            self.post("更新技能", [dict(action, op="revise-skill", name="brief")]),
+        )
+        self.assertFalse((self.root / "imported-skills").exists())
+
+    def test_atomic_profile_staging_and_suspended_guests(self):
+        t = self.team.get()
+        for i in range(2):
+            uid = key("guest", i)
+            t["people"][uid] = {"name": "Guest"}
+            self.team.chat(t, t["members"]["deputy"], uid)
+        saved = {x: self.team.s.get(x) for x in self.team.s.keys("isolate:")}
+        old = self.team.isolate
+
+        def probe(m, c, *, stage):
+            if stage:
+                raise Rejected("unavailable")
+            return old(m, c, stage=stage)
+
+        with patch.object(self.team, "isolate", probe), self.assertRaises(Rejected):
+            self.team.bind("deputy", "unbind", "brief")
+        self.assertEqual(saved, {x: self.team.s.get(x) for x in saved})
+        self.assertIn("brief", self.team.get()["members"]["deputy"]["business"])
+        with patch.dict(os.environ, BANZI_ALLOW_GUESTS="0"):
+            self.team.setup()
+            self.team.bind("deputy", "unbind", "brief")
+            self.team.edit("deputy", dict(role="Lead"))
+        self.assertFalse(self.team.get()["members"]["deputy"]["business"])
+        self.assertEqual(self.team.get()["members"]["deputy"]["role"], "Lead")
+
+    def test_shared_import_and_duplicate_names(self):
+        self.team.demo = False
+        self.post(EXAMPLE)
+        t = self.team.get()
+        ids = list(t["members"])
+        self.team.edit(ids[1], dict(name="Alex"))
+        with self.assertRaises(Rejected):
+            self.team.edit(ids[2], dict(name=" alex "))
+        source = self.root / ".codex-community" / "skills" / "multi" / "SKILL.md"
+        source.parent.mkdir(parents=True)
+        source.write_text("---\nname: multi\ndescription: Test\n---\n", encoding="utf8")
+        self.post(
+            "给两人绑定 multi",
+            [
+                dict(op="bind", name=n, skill="multi")
+                for n in ["Alex", t["members"][ids[2]]["name"]]
+            ],
+        )
+        rows = self.team.get()["members"]
+        self.assertEqual(
+            rows[ids[1]]["business"]["multi"], rows[ids[2]]["business"]["multi"]
+        )
+
+    def test_local_reviews_daily_weekly_without_sending_turns(self):
+        t = self.team.get()
+        t["chats"][self.cid]["since"] = "2025-01-03"
+        self.team.save(t)
+        folder = Path(self.c["cwd"]) / "工作记录"
+        (folder / "2025-01-04.md").write_text("任务：整理交付要求。\n", encoding="utf8")
+        (folder / "2025-01-05.md").write_text(
+            "任务：检查交付清单。\n复盘：核对遗漏的事项。\n", encoding="utf8"
+        )
+        for _ in range(2):
+            reviews.collect(self.team, date(2025, 1, 6))
+        rows = self.team.summary(kind="复盘")
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len([r for r in rows if r["range"]]), 1)
+        self.assertEqual(self.team.api.read(self.c)["turns"], [])
+        self.assertIn("回执", reviews.observation({"回执不明"}, False, False))

@@ -1,0 +1,450 @@
+[
+  {
+    "no": "01",
+    "name": "工帽牛",
+    "nameEn": "Hard Hat Ox",
+    "kind": "牛",
+    "file": "avatars/01.png"
+  },
+  {
+    "no": "02",
+    "name": "侦探牛",
+    "nameEn": "Detective Ox",
+    "kind": "牛",
+    "file": "avatars/02.png"
+  },
+  {
+    "no": "03",
+    "name": "蓝帽牛",
+    "nameEn": "Blue Cap Ox",
+    "kind": "牛",
+    "file": "avatars/03.png"
+  },
+  {
+    "no": "04",
+    "name": "风镜牛",
+    "nameEn": "Goggle Ox",
+    "kind": "牛",
+    "file": "avatars/04.png"
+  },
+  {
+    "no": "05",
+    "name": "栗棕牛",
+    "nameEn": "Chestnut Ox",
+    "kind": "牛",
+    "file": "avatars/05.png"
+  },
+  {
+    "no": "06",
+    "name": "奶牛",
+    "nameEn": "Dairy Cow",
+    "kind": "牛",
+    "file": "avatars/06.png"
+  },
+  {
+    "no": "07",
+    "name": "工帽马",
+    "nameEn": "Hard Hat Horse",
+    "kind": "马",
+    "file": "avatars/07.png"
+  },
+  {
+    "no": "08",
+    "name": "蓝帽马",
+    "nameEn": "Blue Cap Horse",
+    "kind": "马",
+    "file": "avatars/08.png"
+  },
+  {
+    "no": "09",
+    "name": "风镜马",
+    "nameEn": "Goggle Horse",
+    "kind": "马",
+    "file": "avatars/09.png"
+  },
+  {
+    "no": "10",
+    "name": "栗棕马",
+    "nameEn": "Chestnut Horse",
+    "kind": "马",
+    "file": "avatars/10.png"
+  },
+  {
+    "no": "11",
+    "name": "白马",
+    "nameEn": "White Horse",
+    "kind": "马",
+    "file": "avatars/11.png"
+  },
+  {
+    "no": "12",
+    "name": "红帽马",
+    "nameEn": "Red Cap Horse",
+    "kind": "马",
+    "file": "avatars/12.png"
+  },
+  {
+    "no": "13",
+    "name": "班味牛",
+    "nameEn": "Office Ox",
+    "kind": "牛",
+    "file": "avatars/13.png"
+  },
+  {
+    "no": "14",
+    "name": "摸鱼牛",
+    "nameEn": "Gone Fishing",
+    "kind": "牛",
+    "file": "avatars/14.png"
+  },
+  {
+    "no": "15",
+    "name": "社牛",
+    "nameEn": "Social Butterfly",
+    "kind": "牛",
+    "file": "avatars/15.png"
+  },
+  {
+    "no": "16",
+    "name": "牛蛙",
+    "nameEn": "Bullfrog",
+    "kind": "牛",
+    "file": "avatars/16.png"
+  },
+  {
+    "no": "17",
+    "name": "牦利率",
+    "nameEn": "Yak",
+    "kind": "牛",
+    "file": "avatars/17.png"
+  },
+  {
+    "no": "18",
+    "name": "牛工智能",
+    "nameEn": "AI Ox",
+    "kind": "牛",
+    "file": "avatars/18.png"
+  },
+  {
+    "no": "19",
+    "name": "牛上天",
+    "nameEn": "Flying Ox",
+    "kind": "牛",
+    "file": "avatars/19.png"
+  },
+  {
+    "no": "20",
+    "name": "牛角包",
+    "nameEn": "Croissant",
+    "kind": "牛",
+    "file": "avatars/20.png"
+  },
+  {
+    "no": "21",
+    "name": "牛油果",
+    "nameEn": "Avocado",
+    "kind": "牛",
+    "file": "avatars/21.png"
+  },
+  {
+    "no": "22",
+    "name": "牛顿",
+    "nameEn": "Newton",
+    "kind": "牛",
+    "file": "avatars/22.png"
+  },
+  {
+    "no": "23",
+    "name": "对牛弹琴",
+    "nameEn": "Serenade",
+    "kind": "牛",
+    "file": "avatars/23.png"
+  },
+  {
+    "no": "24",
+    "name": "牛仔很忙",
+    "nameEn": "Cowboy",
+    "kind": "牛",
+    "file": "avatars/24.png"
+  },
+  {
+    "no": "25",
+    "name": "蜗牛",
+    "nameEn": "Snail",
+    "kind": "牛",
+    "file": "avatars/25.png"
+  },
+  {
+    "no": "26",
+    "name": "牛气冲天",
+    "nameEn": "Sky High",
+    "kind": "牛",
+    "file": "avatars/26.png"
+  },
+  {
+    "no": "27",
+    "name": "大牛市",
+    "nameEn": "Bull Market",
+    "kind": "牛",
+    "file": "avatars/27.png"
+  },
+  {
+    "no": "28",
+    "name": "吹牛",
+    "nameEn": "Tall Tales",
+    "kind": "牛",
+    "file": "avatars/28.png"
+  },
+  {
+    "no": "29",
+    "name": "退休返聘",
+    "nameEn": "Encore",
+    "kind": "牛",
+    "file": "avatars/29.png"
+  },
+  {
+    "no": "30",
+    "name": "牛脾气",
+    "nameEn": "Stubborn Ox",
+    "kind": "牛",
+    "file": "avatars/30.png"
+  },
+  {
+    "no": "31",
+    "name": "红绒",
+    "nameEn": "Red Velvet",
+    "kind": "牛",
+    "file": "avatars/31.png"
+  },
+  {
+    "no": "32",
+    "name": "绮罗",
+    "nameEn": "Brocade",
+    "kind": "牛",
+    "file": "avatars/32.png"
+  },
+  {
+    "no": "33",
+    "name": "小醒狮",
+    "nameEn": "Lion Cub",
+    "kind": "牛",
+    "file": "avatars/33.png"
+  },
+  {
+    "no": "34",
+    "name": "竹影",
+    "nameEn": "Bamboo",
+    "kind": "牛",
+    "file": "avatars/34.png"
+  },
+  {
+    "no": "35",
+    "name": "海棠",
+    "nameEn": "Begonia",
+    "kind": "牛",
+    "file": "avatars/35.png"
+  },
+  {
+    "no": "36",
+    "name": "桃酥",
+    "nameEn": "Walnut Cookie",
+    "kind": "牛",
+    "file": "avatars/36.png"
+  },
+  {
+    "no": "37",
+    "name": "青花",
+    "nameEn": "Blue Porcelain",
+    "kind": "牛",
+    "file": "avatars/37.png"
+  },
+  {
+    "no": "38",
+    "name": "红帽牛",
+    "nameEn": "Red Cap Ox",
+    "kind": "牛",
+    "file": "avatars/38.png"
+  },
+  {
+    "no": "39",
+    "name": "草泥马",
+    "nameEn": "Alpaca",
+    "kind": "马",
+    "file": "avatars/39.png"
+  },
+  {
+    "no": "40",
+    "name": "马赛克",
+    "nameEn": "Mosaic",
+    "kind": "马",
+    "file": "avatars/40.png"
+  },
+  {
+    "no": "41",
+    "name": "马上有对象",
+    "nameEn": "Perfect Match",
+    "kind": "马",
+    "file": "avatars/41.png"
+  },
+  {
+    "no": "42",
+    "name": "马上有钱",
+    "nameEn": "Payday",
+    "kind": "马",
+    "file": "avatars/42.png"
+  },
+  {
+    "no": "43",
+    "name": "马上有房",
+    "nameEn": "Dream Home",
+    "kind": "马",
+    "file": "avatars/43.png"
+  },
+  {
+    "no": "44",
+    "name": "上班马",
+    "nameEn": "Workhorse",
+    "kind": "马",
+    "file": "avatars/44.png"
+  },
+  {
+    "no": "45",
+    "name": "马到橙功",
+    "nameEn": "Orange Lucky",
+    "kind": "马",
+    "file": "avatars/45.png"
+  },
+  {
+    "no": "46",
+    "name": "马不停碟",
+    "nameEn": "DJ Pony",
+    "kind": "马",
+    "file": "avatars/46.png"
+  },
+  {
+    "no": "47",
+    "name": "马尾辫",
+    "nameEn": "Ponytail",
+    "kind": "马",
+    "file": "avatars/47.png"
+  },
+  {
+    "no": "48",
+    "name": "黑马",
+    "nameEn": "Dark Horse",
+    "kind": "马",
+    "file": "avatars/48.png"
+  },
+  {
+    "no": "49",
+    "name": "马铃薯",
+    "nameEn": "Potato",
+    "kind": "马",
+    "file": "avatars/49.png"
+  },
+  {
+    "no": "50",
+    "name": "马卡龙",
+    "nameEn": "Macaron",
+    "kind": "马",
+    "file": "avatars/50.png"
+  },
+  {
+    "no": "51",
+    "name": "天马行空",
+    "nameEn": "Pegasus",
+    "kind": "马",
+    "file": "avatars/51.png"
+  },
+  {
+    "no": "52",
+    "name": "老马识途",
+    "nameEn": "Wise Horse",
+    "kind": "马",
+    "file": "avatars/52.png"
+  },
+  {
+    "no": "53",
+    "name": "马耳东风",
+    "nameEn": "Breeze",
+    "kind": "马",
+    "file": "avatars/53.png"
+  },
+  {
+    "no": "54",
+    "name": "一马当先",
+    "nameEn": "Trailblazer",
+    "kind": "马",
+    "file": "avatars/54.png"
+  },
+  {
+    "no": "55",
+    "name": "马力全开",
+    "nameEn": "Full Speed",
+    "kind": "马",
+    "file": "avatars/55.png"
+  },
+  {
+    "no": "56",
+    "name": "小马当家",
+    "nameEn": "Little Boss",
+    "kind": "马",
+    "file": "avatars/56.png"
+  },
+  {
+    "no": "57",
+    "name": "凌风",
+    "nameEn": "Swift Wind",
+    "kind": "马",
+    "file": "avatars/57.png"
+  },
+  {
+    "no": "58",
+    "name": "敦煌飞马",
+    "nameEn": "Celestial Horse",
+    "kind": "马",
+    "file": "avatars/58.png"
+  },
+  {
+    "no": "59",
+    "name": "茶婆婆",
+    "nameEn": "Tea Granny",
+    "kind": "马",
+    "file": "avatars/59.png"
+  },
+  {
+    "no": "60",
+    "name": "小麦",
+    "nameEn": "Wheat",
+    "kind": "马",
+    "file": "avatars/60.png"
+  },
+  {
+    "no": "61",
+    "name": "夜斗",
+    "nameEn": "Midnight",
+    "kind": "马",
+    "file": "avatars/61.png"
+  },
+  {
+    "no": "62",
+    "name": "老船长",
+    "nameEn": "Captain",
+    "kind": "马",
+    "file": "avatars/62.png"
+  },
+  {
+    "no": "63",
+    "name": "星河",
+    "nameEn": "Galaxy",
+    "kind": "马",
+    "file": "avatars/63.png"
+  },
+  {
+    "no": "64",
+    "name": "糖画",
+    "nameEn": "Sugar Art",
+    "kind": "马",
+    "file": "avatars/64.png"
+  }
+]

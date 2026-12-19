@@ -1,0 +1,79 @@
+# 试用清单 · Trial checklist
+
+## 验证范围
+
+| 对象 | 验证情况 |
+| --- | --- |
+| 班子 Banzi 0.2.0-alpha.18 | Windows 上 157 项 Python 测试、110 项 Node.js 测试通过。中英文演示都完成了找老黄牛招聘和给新成员发送任务。在独立的测试目录中，不接入飞书，使用真实 Codex app-server、Ego 空间和本地模拟模型，验证了网页收发、附件、改岗及重启后恢复原会话和文件。本次没有实测 Mac 安装或飞书收发。 |
+| 班子 Banzi 0.2.0-alpha.17 | 在 Windows 上全新解压，156 项 Python 测试和 109 项 Node.js 测试共 265 项通过。中英文演示均核对了初始成员、头像和改岗。重新打包的 SHA-256 与原包相同。另在原 Windows 桌面环境完成备份和空闲升级，核对了网页、已有飞书连接、会话和工具。 |
+| 班子 Banzi 0.2.0-alpha.4 | 中英文离线演示检查了招聘模板、桌面和手机布局及多选技能。桌面模拟测试核验了首次对话指引、空选、重复与失效技能。未在真实团队试招。 |
+| 班子 Banzi 0.2.0-alpha.3 | 在中英文离线演示中检查了网页直招和老黄牛代招。桌面模式使用合成数据核验个人指引、固定空间、原对话、协作名单、手动绑定技能和重名保护。未进行真实账号招聘。 |
+| 班子 Banzi 0.2.0-alpha.2 | 在 Windows 原桌面环境等任务空闲后完成备份和升级，核验网页、飞书连接、历史会话和工作摘要。 |
+| 早期独立预览版 | 曾在 Windows 独立环境完成首次登录、Ego 空间创建、飞书扫码及头像核对、真实模型对话和文件回传。这些记录仅适用于当时的版本。 |
+| macOS | 尚未在实体 Mac 上完成安装、登录、钥匙串和飞书验收。 |
+
+## 先离线验证
+
+使用全新解压目录。演示数据随进程销毁。首次默认只有副班长，点击并发送跨境电商示例后，检查三名新成员的分工、会话和技能，切换语言后确认草稿仍在。查看工作摘要的筛选、排序和时间。请勿输入真实资料。
+
+## 在独立环境验证网页流程
+
+1. 在新目录用测试账号运行独立安装向导，核对专属 Codex 环境和本机登录提示。全程无需飞书账号或绑定。确认只有老黄牛，头像可见，已有专属 Ego 空间。
+2. 从「牛马会话」给老黄牛分派任务，追加一条要求。在原会话核对回复和历史记录。让老黄牛招聘成员，再试一次手动招聘。检查岗位、技能、独立对话、Ego 空间和个人工作指引。
+3. 修改岗位并刷新页面，核对原对话仍可用。试着粘贴附件、切换语言和筛选工作摘要。用合成材料检查多个成员的工作区互不混用。
+4. 等任务结束后停止服务，备份数据目录，重新启动，核对原成员、消息、文件与技能。用专门的测试数据演练恢复和回退。macOS 还需在实体 Mac 上另行核对钥匙串、目录权限和重启。
+
+## 原桌面安装升级前
+
+1. 保留原启动入口和安装标记，清点原工作区、Codex 项目、会话、飞书绑定、Ego 空间、技能和扩展。源码包不含团队数据和私有扩展。
+2. 用合成数据演练原入口和权限。禁止将真实工作区、数据库、安装标记或凭据复制到测试目录。旧数据库中的路径仍可能指向原文件。
+3. 等待在途任务、排队消息和文件交付完成，确认没有扫码流程或待核回执。备份原代码、数据和本机配置，核对恢复方法。未经验证请继续用原安装。
+4. 更新后从原入口核对登录、历史、成员头像、工具权限和工作摘要。同一飞书应用只启动一个接收实例。核对已有消息与回执，避免重发。异常时停用新实例，按备份恢复匹配的代码与数据。
+
+## 可选验证中国版飞书
+
+- 使用受控可见范围的飞书测试应用。核对扫码、关闭后重开、过期与重取。新建应用时核对飞书预览与网页的头像一致，实际效果以扫码预览和创建结果为准。姓名需平台返回，首次注册会申请对应权限，已有应用若缺权限需在平台补齐并生效。
+- 让班长在副班长的飞书单聊中提出实际用人需求。先查回复和真实成员卡片，再验证改名、技能绑定、生成文字技能和解绑。单独检查每个新成员的飞书绑定。
+- 由已知测试班友发送两条相邻的消息、图片、短视频和普通文件。核对先收到接收确认，运行中补充进入同一轮，飞书能收到编号问题、格式化结果与交付原件。网页核对姓名、只读查阅和会话隔离。第三方应用占用写入权时不能强制插入，回执不明时避免重复投递。
+- 在测试环境中断后重连，检查已知会话的补收和去重。没有历史游标的首次离线来信需要单独检查。按[共享网页设置](browser.md)核对指定内容与未共享内容的边界。
+
+## English
+
+### What has been verified
+
+**Banzi 0.2.0-alpha.18** passed 157 Python tests and 110 Node.js tests on Windows. Both language demos covered hiring through Old Ox and sending a task to a new agent. In an isolated Windows profile without Feishu, we tested the web app with Codex app-server, a dedicated Ego space and a simulated local model. Checks covered messages, attachments, changing a role and recovering the conversation and files after restart. We did not test on a physical Mac or exchange live Feishu messages in this round.
+
+**Banzi 0.2.0-alpha.17** passed all 265 tests in a clean Windows extraction, including 156 Python tests and 109 Node.js tests. Both language demos covered the initial agent, avatars and role changes. The rebuilt archive matched the original SHA-256 digest. An existing Windows desktop installation was also backed up and upgraded while idle. Checks covered the web app, existing Feishu connections, conversations and tools.
+
+For **Banzi 0.2.0-alpha.4**, the Chinese and English demos covered the hiring template, desktop and mobile layouts, and multiple skill selection. A synthetic desktop test checked the first conversation guide and empty, duplicate and stale selections. No live team member was hired.
+
+For **Banzi 0.2.0-alpha.3**, the Chinese and English demos covered direct hiring and hiring through Old Ox. A synthetic desktop test checked the personal guide, dedicated space, original conversation, team roster, manual skill assignment and duplicate name handling. No live account was created. For **0.2.0-alpha.2**, an existing Windows desktop installation was backed up and upgraded while idle. The web interface, Feishu connections, chat history and work log were verified. **An earlier standalone Windows preview** completed initial sign-in, Ego space creation, Feishu QR registration, avatar checks, live model responses and file delivery. Those results apply to the earlier build. A physical Mac still needs testing.
+
+### Test the web interface without Feishu
+
+Start from a clean extraction. Run the demo in both languages and check that the workspace starts with one deputy. Inspect the three sample hires, work logs, draft preservation and task separation. Discard demo data on exit.
+
+1. Run standalone setup in a new folder with a dedicated test account. Verify the dedicated Codex environment and local sign-in prompt. Leave Feishu disconnected. Check that Old Ox is the only agent and has an avatar and a dedicated Ego space.
+2. Open **Chats**, assign a task and send a follow-up. Verify both messages and the reply in the same conversation. Try hiring through Old Ox and manually. Check the roles, skills, separate chats, Ego spaces and agent guides.
+3. Edit a role and refresh the page. Confirm that the original chat still works. Try pasting an attachment, switching languages and filtering the work log. Use synthetic data to check that agents keep their workspaces separate.
+4. Once tasks finish, stop the service, back up the data directory and restart. Verify agents, messages, files and skills. Practice restoration and rollback with test data. On macOS, Keychain, filesystem permissions and restart behavior still need testing on a physical Mac.
+
+### Upgrade an existing desktop installation
+
+For an original desktop upgrade, inventory the existing launcher, projects, bindings, skills and local extensions. Releases exclude team data and private extensions. Rehearse with synthetic fixtures. Never copy a live workspace, database, credentials or installation marker into a test folder. Stored paths can still reference the originals. Wait for queued tasks, transfers, pairing and delivery checks to finish. Back up matching code, local configuration and data, then check the rollback procedure. Verify the original login, history, portraits, tool access and work logs after the switch. Keep only one Feishu receiver active per app and review receipts before retrying any delivery.
+
+### Optional checks for Feishu in China
+
+Use dedicated accounts and a small trusted Feishu audience. Check QR expiry, names, avatars, assistant creation, skill assignment and generated guides. Try an active-turn follow-up, a numbered question, formatted replies and file, image and video delivery. Verify owner history and teammate isolation. Another writer may prevent immediate steering. Check reconnect and deduplication. First-ever offline messages may lack a recovery cursor. Verify [shared page access](browser.md).
+
+## 本地自动化测试 · Automated checks
+
+Python 3.12+ and Node.js 22+. On macOS install requirements-macos.txt in a virtual environment first.
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm test
+python -B -X utf8 -m unittest discover -v
+node --check ego.mjs
+python -B -X utf8 release.py --check
+```

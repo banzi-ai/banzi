@@ -1,0 +1,5 @@
+# Ego 固定空间 · Dedicated browser space
+
+仅供班长的会话使用。以当前 AGENTS.md 里分配的完整名称（含随机尾码）为准。每次接续前通过 ego-browser nodejs 的 listTaskSpaces() 精确匹配唯一同名空间，使用本次查到的编号（包括 0）。编号可能变化或重新分配，不按旧编号、简称或尾码单独认领。名称缺失、重名、当前编号重复或已被占用时，不接管、不另建。使用 claimTaskSpace(id) 接续，先核对返回的 spaceId 和 name 与本次清单一致，再用 await task.tabs() 查看当前空间的标签。仅在本人请求范围操作目标站点，核对登录身份和页面，登录、验证码与平台审批由用户本人完成。无论成功或失败，都在 finally 里 await task.finish({keep:"all"})。
+
+Owner conversations only. Read the assigned full name including its random suffix from this chat's AGENTS.md. Before each claim, use listTaskSpaces() in ego-browser nodejs to find exactly one matching full name. Use its current ID, including 0. IDs can change or be reused. Never claim by an old ID, a partial name or the suffix alone. Do not claim or create a space on a missing, ambiguous or busy match. Call claimTaskSpace(id), verify spaceId and name against this list, then inspect await task.tabs(). Work only on the requested site and confirm the active account. Let the user handle sign-in, one-time codes and platform approval. Always release the task in a finally block with await task.finish({keep:"all"}).

@@ -1,0 +1,521 @@
+"""Application-layer regressions using an isolated store and synthetic Feishu/Codex transports."""
+
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import patch
+
+from bridge import Bridge, principal
+from demo import make_demo
+from deputy import review_line
+from messages import DM_HINT, Dispatcher, feishu_delivery, omit_local_links, private_reply
+from native import Busy, Rejected, Unknown, _Connection
+from site_app import App
+
+
+class Writer:
+    """Use the actual start/steer decision; stub only the local Codex transport."""
+
+    send = _Connection.send
+
+    def __init__(self, api, log):
+        self.api = api
+        self.log = log
+        self.turn = self.completed = None
+        self.error = None
+
+    def resume(self, member, chat):
+        self.thread = self.api.threads[chat["thread"]]
+
+    def read(self, chat):
+        return dict(self.api.read(chat), status={"type": "idle"})
+
+    def call(self, method, **params):
+        self.log.append((method, params))
+        assert params["threadId"] == self.thread["id"]
+        if self.error == "busy":
+            self.error = None
+            raise Busy()
+        if self.error == "unconfirmed":
+            raise Unknown()
+        turns = self.thread["turns"]
+        if method == "turn/start":
+            current = dict(
+                id="turn-" + str(len(turns)),
+                items=[],
+                status="inProgress",
+                startedAt=time.time(),
+            )
+            turns.append(current)
+            result = dict(turn={"id": current["id"]})
+        else:
+            assert method == "turn/steer"
+            current = turns[-1]
+            assert params["expectedTurnId"] == current["id"]
+            result = dict(turnId=current["id"])
+        current["items"].append(
+            dict(
+                type="userMessage",
+                clientId=params["clientUserMessageId"],
+                content=params["input"],
+            )
+        )
+        if self.error == "committed":
+            self.error = None
+            raise Unknown()
+        return result
+
+
+class DispatcherTest(TestCase):
+    def setUp(self):
+        self.enterContext(
+            patch.dict(os.environ, BANZI_LANG="zh", BANZI_ALLOW_GUESTS="1")
+        )
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.team = make_demo(Path(temp).resolve() / "BanziCommunity")
+        self.addCleanup(self.team.s.db.close)
+        self.app = App(self.team, 0)
+        self.log = []
+        self.binding = dict(
+            version="binding",
+            principal="on_owner",
+            app=dict(client_id="cli_test", user_info=dict(open_id="ou_owner")),
+        )
+        t = self.team.get()
+        t["owners"] = [principal("on_owner")]
+        t["apps"]["deputy"] = self.binding
+        self.team.save(t)
+        self.writer = Writer(self.team.mockapi, self.log)
+        self.team.mockapi.send = self.writer.send
+        self.team.mockapi.queued = lambda c, client: None
+        self.loss = None
+        self.start_dispatcher()
+
+    def start_dispatcher(self):
+        self.d = self.app.d = Dispatcher(self.team)
+        self.b = self.app.f = Bridge(self.team, self.d)
+        self.b.pipes["deputy"] = SimpleNamespace(call=self.pipe)
+
+    def pipe(self, op, **params):
+        if op == "access":
+            return {
+                "from": params["from"],
+                "ok": True,
+                "name": "Guest " + params["from"][-1],
+            }
+        self.assertEqual(op, "send")
+        self.log.append((op, params))
+        if self.loss and params.get("text") == self.loss:
+            raise Unknown()
+        return dict(state="飞书已接受", receipt="om_receipt" + str(len(self.log)))
+
+    def receive(self, n=1, text="First", who="A", **extra):
+        x = dict(
+            type="in",
+            union="on_" + who,
+            message="om_" + str(n),
+            chat="oc_" + who,
+            at=2000 + n,
+            files=[],
+            text=text,
+            **{"from": "ou_" + who},
+        )
+        self.b.receive("deputy", self.binding, {**x, **extra})
+        uid = "owner" if who == "owner" else principal("on_" + who)
+        return self.team.get()["chats"][uid + ":deputy"]
+
+    def pump(self, c, n=1):
+        for _ in range(n):
+            self.d.pump(c["cid"])
+
+    def current(self, c):
+        return self.team.mockapi.threads[c["thread"]]["turns"][-1]
+
+    def finish(self, c, text="Done"):
+        turn = self.current(c)
+        turn["items"].append(dict(type="agentMessage", phase="final_answer", text=text))
+        turn.update(status="completed", completedAt=time.time())
+        self.pump(c, 2)
+
+    def sent(self):
+        return [params for op, params in self.log if op == "send"]
+
+    def test_busy_turn_steers_supplements_in_order_with_one_final_reply(self):
+        c = self.receive()
+        self.pump(c)
+        with patch("messages.time.time", return_value=time.time()):
+            self.receive(2, "Second")
+            self.receive(3, "Third")
+            self.receive(2, "Second")
+        self.pump(c)
+        self.assertEqual(
+            [op for op, _ in self.log],
+            ["send", "turn/start", "send", "send", "turn/steer"],
+        )
+        self.assertEqual(
+            [part["text"].splitlines()[0] for part in self.log[-1][1]["input"]],
+            ["【飞书】Second", "【飞书】Third"],
+        )
+        self.assertTrue(
+            all(DM_HINT in part["text"] for part in self.log[-1][1]["input"])
+        )
+        self.assertEqual([j["status"] for j in self.d.batch(c["cid"])].count("插话"), 2)
+        self.finish(c, "**Latest**")
+        rows = self.sent()
+        self.assertEqual(
+            [r["text"] for r in rows], ["收到", "收到", "收到", "**Latest**"]
+        )
+        self.assertEqual([r["message"] for r in rows], ["om_1", "om_2", "om_3", "om_3"])
+        self.assertEqual(len(set(r["token"] for r in rows)), 4)
+        self.assertTrue(all(r["chat"] == "oc_A" and r["to"] == "ou_A" for r in rows))
+
+    def test_lost_ack_and_busy_writer_do_not_duplicate_receipts(self):
+        self.loss = "收到"
+        self.writer.error = "busy"
+        c = self.receive()
+        self.pump(c)
+        [job] = self.d.batch()
+        self.assertEqual((job["status"], job["ack"]), ("排队", "回执不明"))
+        self.start_dispatcher()
+        self.pump(c)
+        self.finish(c)
+        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Done"])
+
+    def test_lost_start_receipt_reconciles_by_client_even_after_restart(self):
+        self.writer.error = "committed"
+        c = self.receive()
+        self.pump(c)
+        self.assertEqual(self.d.batch()[0]["status"], "核实中")
+        self.start_dispatcher()
+        self.finish(c)
+        self.assertEqual(self.d.batch()[0]["status"], "飞书已接受")
+        self.assertEqual([op for op, _ in self.log], ["send", "turn/start", "send"])
+
+    def test_unresolved_submission_does_not_suppress_next_ack_or_replay_work(self):
+        self.writer.error = "unconfirmed"
+        c = self.receive()
+        self.pump(c)
+        self.receive(2, "Follow up")
+        self.pump(c, 3)
+        self.assertEqual([op for op, _ in self.log], ["send", "turn/start", "send"])
+        self.assertEqual([r["text"] for r in self.sent()], ["收到", "收到"])
+        self.assertEqual([r["message"] for r in self.sent()], ["om_1", "om_2"])
+
+    def test_interruption_without_completion_is_pending_then_stops(self):
+        c = self.receive()
+        self.pump(c)
+        turn = self.current(c)
+        turn.update(status="interrupted", completedAt=None)
+        self.pump(c)
+        self.assertEqual(self.d.batch()[0]["status"], "已提交")
+        turn["completedAt"] = time.time()
+        self.pump(c)
+        self.assertEqual(self.d.batch()[0]["status"], "明确失败")
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_interrupted_dispatch_and_lost_delivery_never_resend(self):
+        c = self.receive()
+        self.pump(c)
+        self.loss = "Done"
+        self.finish(c)
+        self.assertEqual(self.d.batch()[0]["status"], "回执不明")
+        self.start_dispatcher()
+        self.pump(c)
+        self.receive(2, "Next")
+        self.pump(c)
+        job = next(b for b in self.d.batch() if b["text"] == "Next")
+        self.d.change(job, "交付中")
+        self.start_dispatcher()
+        self.pump(c)
+        self.assertEqual(self.d.s.get(job["id"])["status"], "回执不明")
+        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Done", "收到"])
+
+    def test_structured_question_goes_back_once_and_answer_steers_the_same_turn(self):
+        c = self.receive()
+        self.pump(c)
+        items = self.current(c)["items"]
+        items.append(dict(type="agentMessage", phase="commentary", text="internal"))
+        items.append(
+            dict(
+                type="agentMessage",
+                phase="final_answer",
+                delivery="async",
+                id="q",
+                questions=[dict(title="Which?", options=["Tea", "Juice"])],
+            )
+        )
+        self.pump(c, 2)
+        self.start_dispatcher()
+        self.pump(c)
+        self.assertEqual(len(self.sent()), 2)
+        question = self.sent()[-1]
+        self.assertIn("Which?\n1. Tea\n2. Juice", question["text"])
+        self.assertEqual(question["message"], "om_1")
+        self.receive(2, "2")
+        self.pump(c)
+        self.assertEqual(self.log[-1][0], "turn/steer")
+        self.finish(c, "Juice")
+        self.assertEqual(
+            [r["text"] for r in self.sent()],
+            ["收到", question["text"], "收到", "Juice"],
+        )
+        history = self.d.history(c, owner_view=True)
+        self.assertEqual(
+            [row["text"] for row in history],
+            ["【飞书】First", question["text"], "【飞书】2", "Juice"],
+        )
+
+    def test_completed_question_has_one_visible_receipt_and_no_blank_fallback(self):
+        c = self.receive()
+        self.pump(c)
+        turn = self.current(c)
+        turn["items"].append(
+            dict(
+                type="agentMessage",
+                phase="final_answer",
+                delivery="async",
+                id="q",
+                questions=[dict(title="Which city?")],
+            )
+        )
+        turn.update(status="completed", completedAt=time.time())
+        self.pump(c, 3)
+        self.assertEqual(len(self.sent()), 2)
+        history = self.d.history(c, owner_view=True)
+        self.assertIn("Which city?", history[-1]["text"])
+        self.assertIn("飞书已接受", history[-1]["state"])
+
+    def test_markdown_link_and_binary_deliveries_keep_names_and_exact_reply_target(
+        self,
+    ):
+        stage = self.team.s.root / "接收" / self.binding["version"]
+        stage.mkdir(parents=True)
+        names = ["photo.png", "video.mp4", "report.csv"]
+        for name in names:
+            (stage / name).write_bytes(b"example")
+        c = self.receive(files=names, fileNames={"report.csv": "原件.csv"})
+        self.pump(c)
+        prompt = self.log[-1][1]["input"][0]["text"]
+        self.assertIn("原件.csv", prompt)
+        self.assertEqual(prompt.count("附件原件 "), 3)
+        output = Path(c["cwd"]) / "交付" / "set"
+        output.mkdir()
+        for name in names:
+            (output / name).write_bytes(b"example")
+        report = "**Report**\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n[Source](https://example.org/report)"
+        citation = json.dumps(str(output / "report.csv"))
+        self.finish(
+            c,
+            report
+            + "\n交付文件：set/photo.png\nOutput file: set/video.mp4\n"
+            + f':codex-file-citation{{purpose="output" path={citation}}}\n交付文件：set/report.csv',
+        )
+        sent = self.sent()
+        self.assertEqual(
+            [row.get("text") for row in sent], ["收到", report, None, None, None]
+        )
+        self.assertEqual(
+            [Path(row["file"]) for row in sent[2:]], [output / name for name in names]
+        )
+        self.assertTrue(
+            all(row["message"] == "om_1" and row["to"] == "ou_A" for row in sent)
+        )
+        self.assertEqual(len(set(row["token"] for row in sent)), 5)
+        source, answer = self.d.history(c, owner_view=True)
+        self.assertEqual(source["files"], ["photo.png", "video.mp4", "原件.csv"])
+        self.assertEqual(answer["files"], names)
+        self.assertNotIn(c["cwd"], str([source, answer]))
+        self.assertNotIn(DM_HINT, str(source))
+
+    def test_guest_local_path_and_private_data_are_not_delivered(self):
+        c = self.receive()
+        self.pump(c)
+        for value in ("C:\\local\\report.txt", "/home/example/a", "password=sample"):
+            self.assertTrue(private_reply(c, value))
+        self.finish(c, "See C:\\local\\report.txt")
+        self.assertNotIn("report.txt", self.sent()[-1]["text"])
+        self.assertIn("隐私", self.sent()[-1]["text"])
+
+    def test_local_source_link_does_not_cancel_explicit_video_delivery(self):
+        c = self.receive()
+        self.pump(c)
+        workspace = Path(c["cwd"])
+        source = workspace / "附件" / "原片 (1).mov"
+        names = ["one.mp4", "two.mp4", "three.mp4"]
+        for name in names:
+            (workspace / "交付" / name).write_bytes(b"example")
+        report = "样片完成\n[本机原片](" + source.as_posix() + ")。旧工程需要核对。"
+        self.finish(c, report + "".join("\n交付文件：" + name for name in names))
+        self.assertEqual(len(self.sent()), 5)
+        self.assertEqual(self.sent()[1]["text"], "样片完成\n（本机链接已省略）。旧工程需要核对。")
+        self.assertEqual([Path(row["file"]).name for row in self.sent()[2:]], names)
+        self.assertTrue(all(row["message"] == "om_1" and row["to"] == "ou_A"
+                            for row in self.sent()))
+        row = self.d.history(c, owner_view=True)[-1]
+        self.assertEqual(row["files"], names)
+        self.assertIn("飞书已接受", row["state"])
+        self.assertNotIn("原片", row["text"])
+        self.assertEqual(omit_local_links(dict(uid="owner"), report), report)
+
+    def test_link_redaction_does_not_promote_files_or_bypass_sensitive_data(self):
+        for root in (r"D:\项目\guest", "/home/guest"):
+            c = dict(uid="guest", cwd=root)
+            link = "[原片](" + root.replace(chr(92), "/") + "/附件/clip.mov)"
+            web = "[公开参考](https://example.org/videos/1)"
+            body, files, blocked = feishu_delivery(c, link + " " + web)
+            self.assertFalse(blocked)
+            self.assertEqual(files, [])
+            self.assertEqual(body, "（本机链接已省略） " + web)
+            for text in ("password=sample", "token: value", "[其他](D:/other/x.mov)",
+                         "[其他](/home/another/x)", link.replace("附件/", "../")):
+                body, files, blocked = feishu_delivery(c, link + "\n" + text)
+                self.assertTrue(blocked)
+                self.assertEqual(files, [])
+                self.assertIn("隐私", body)
+
+    def test_anonymous_teammate_number_is_shared_by_chats_and_summary(self):
+        a = self.receive(1, "Alpha", "A")
+        b = self.receive(2, "Beta", "B")
+        t = self.team.get()
+        t["people"][a["uid"]]["name"] = "同事"
+        t["people"][b["uid"]]["name"] = ""
+        self.team.save(t)
+        rows = self.app.handle("owner", "conversations", dict(mid="deputy"))["items"]
+        users = self.app.handle("owner", "summary", {})["users"]
+        for results in (rows, users):
+            self.assertEqual([u["name"] for u in results if u["name"] != "班长"],
+                             ["班友 01（姓名未同步）", "班友 02（姓名未同步）"])
+
+    def test_view_name_relabels_existing_work_and_chats_without_changing_keys(self):
+        chat = self.receive(1, "Alpha", "A")
+        self.pump(chat)
+        self.finish(chat, "One")
+        review_line(chat, "任务：核对历史记录。")
+
+        def owner(action, **kw):
+            return self.app.handle("owner", action, dict(mid="deputy", **kw))
+
+        original = next(r for r in owner("conversations")["items"] if not r["mine"])
+        conversation = original["key"]
+        before = owner("summary")
+        previous = next(u for u in before["users"] if u["name"] == "Guest A")
+        user = previous["key"]
+        [record] = [r for r in before["items"] if r["user"] == user]
+        history = owner("history", conversation=conversation)["items"]
+
+        def check(label, alias):
+            row = next(r for r in owner("conversations")["items"] if r["key"] == conversation)
+            self.assertEqual((row["name"], row["alias"]), (label, alias))
+            summary = owner("summary")
+            expected = dict(key=user, name=label)
+            if alias:
+                expected["custom"] = True
+            self.assertIn(expected, summary["users"])
+            logged = [r for r in summary["items"] if r["user"] == user]
+            self.assertEqual(logged, [dict(record, userName=label)])
+            self.assertEqual(owner("summary", user=user)["items"], logged)
+            self.assertEqual(owner("history", conversation=conversation)["items"], history)
+
+        owner("view-name", conversation=conversation, name="  林老师  ")
+        check("林老师", "林老师")
+        self.assertEqual(self.team.get()["people"][chat["uid"]]["name"], "Guest A")
+        with patch.object(self.app, "roles", ("owner", "management")):
+            for role in ("management", "guest", None):
+                with self.subTest(role=role), self.assertRaises(Rejected):
+                    self.app.handle(role, "view-name", dict(
+                        mid="deputy", conversation=conversation, name="未经允许的更改"
+                    ))
+        check("林老师", "林老师")
+        owner("view-name", conversation=conversation, name="")
+        check("Guest A", "")
+
+    def test_duplicate_view_names_keep_history_and_summary_filters_separate(self):
+        for i, who in enumerate(("A", "B"), 1):
+            chat = self.receive(i, who, who)
+            self.pump(chat)
+            self.finish(chat, "Reply " + who)
+            review_line(chat, f"任务：核对样本{who}。")
+
+        def owner(action, **kw):
+            return self.app.handle("owner", action, dict(mid="deputy", **kw))
+
+        chats = {r["name"]: r["key"] for r in owner("conversations")["items"]}
+        users = {r["name"]: r["key"] for r in owner("summary")["users"]}
+        for who in ("A", "B"):
+            owner("view-name", conversation=chats["Guest " + who], name="同名")
+        self.assertNotEqual(users["Guest A"], users["Guest B"])
+        labels = {u["key"]: u["name"] for u in owner("summary")["users"]}
+        self.assertNotEqual(labels[users["Guest A"]], labels[users["Guest B"]])
+        for who in ("A", "B"):
+            user = users["Guest " + who]
+            self.assertTrue(labels[user].startswith("同名"))
+            self.assertNotIn("Guest", labels[user])
+            [entry] = owner("summary", user=user)["items"]
+            self.assertEqual((entry["user"], entry["userName"]), (user, labels[user]))
+            self.assertIn("样本" + who, entry["text"])
+            history = owner("history", conversation=chats["Guest " + who])["items"]
+            self.assertEqual([r["text"] for r in history], ["【飞书】" + who, "Reply " + who])
+
+    def test_owner_review_is_read_only_and_scoped_to_member_and_sender(self):
+        a = self.receive(1, "Alpha", "A")
+        b = self.receive(2, "Beta", "B")
+        for c, answer in [(a, "One"), (b, "Two")]:
+            self.pump(c)
+            self.finish(c, answer)
+            review_line(c, "任务：核验示例。")
+
+        def owner(action, **kw):
+            return self.app.handle("owner", action, dict(mid="deputy", **kw))["items"]
+
+        rows = owner("conversations")
+        self.assertEqual([r["name"] for r in rows], ["班长", "Guest A", "Guest B"])
+        keys = [r["key"] for r in rows]
+        self.assertEqual(len(set(keys)), 3)
+        self.assertNotIn(a["uid"], str(rows))
+        for i, expected in [
+            (1, ["【飞书】Alpha", "One"]),
+            (2, ["【飞书】Beta", "Two"]),
+        ]:
+            data = owner("history", conversation=keys[i])
+            self.assertEqual([row["text"] for row in data], expected)
+            self.assertIn("飞书已接受", data[-1]["state"])
+            self.assertRegex(data[-1]["state"], r"\d\d:\d\d:\d\d")
+        self.assertFalse(owner("history"))
+        with self.assertRaises(Rejected):
+            self.d.history(a)
+        with self.assertRaises(Rejected):
+            self.d.history(dict(a, thread=b["thread"]), owner_view=True)
+        with self.assertRaises(Rejected):
+            self.app.handle(None, "history", dict(mid="deputy", conversation=keys[1]))
+        with self.assertRaises(Rejected):
+            owner("history", conversation=a["uid"])
+        with self.assertRaises(Rejected):
+            owner(
+                "post",
+                id="forged",
+                text="Try writing as guest",
+                files=[],
+                conversation=keys[1],
+            )
+        other = self.team.hire(
+            dict(
+                name="Example",
+                role="Helper",
+                kind="牛",
+                avatar="02",
+                duty="Organize notes.",
+                model="demo",
+                effort="medium",
+            )
+        )
+        with self.assertRaises(Rejected):
+            self.app.handle("owner", "history", dict(mid=other, conversation=keys[1]))
+        users = self.app.handle("owner", "summary", {})["users"]
+        selected = next(u for u in users if u["name"] == "Guest B")
+        [entry] = owner("summary", user=selected["key"])
+        self.assertEqual(entry["userName"], "Guest B")
+        self.assertEqual(entry["user"], selected["key"])

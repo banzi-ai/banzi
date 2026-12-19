@@ -1,0 +1,462 @@
+'use strict';
+const {createLarkChannel}=require('@larksuite/channel');
+const {enroll,minimal}=require('./register.cjs');
+const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const {pipeline}=require('node:stream/promises');
+const io=require('node:readline').createInterface({input:process.stdin});
+const emit=o=>process.stdout.write(JSON.stringify(o)+'\n');
+const logger=Object.fromEntries(['log','warn','error','trace','info','debug','fatal'].map(k=>[k,()=>{}]));
+let ch,app,principal,stage,recover;
+const allowGuests=(process.env?.BANZI_ALLOW_GUESTS??'1')==='1';
+const english=process.env?.BANZI_LANG==='en';
+const check=ok=>{if(!ok)throw Error('unverified')};
+function start(b){
+ app=minimal(b);
+ // The channel's name resolver lists group members. These are direct messages.
+ ch=createLarkChannel({appId:app.client_id,appSecret:app.client_secret,logger,resolveSenderNames:false,includeRawEvent:true,
+  policy:{...(allowGuests?{dmMode:'open'}:{dmMode:'allowlist',dmAllowlist:[app.user_info.open_id]}),
+    groupAllowlist:['oc_!disabled']},
+  safety:{chatQueue:{enabled:true,mergeWhileBusy:false},batch:{text:{maxMessages:1,delayMs:0,longDelayMs:0}}}});
+}
+async function proof(){
+ const a=await ch.getAppInfo({userIdType:'open_id'});
+ check(a?.ownerId===app.user_info.open_id);
+ const u=await ch.getAppInfo({userIdType:'union_id'});
+ check(/^on_[\w-]+$/.test(u?.ownerId));
+ return u.ownerId;
+}
+async function visible(who,dm){
+ if(who===app.user_info.open_id)return (await proof())===principal;
+ if(!allowGuests)return false;
+ const r=await ch.rawClient.application.v6.applicationVisibility.checkWhiteBlackList({
+  data:{user_ids:[who]},params:{user_id_type:'open_id'},path:{app_id:app.client_id}});
+ check(r?.code===0);
+ let a=r.data.user_visibility_list.find(x=>x.user_id===who);check(a);
+ if(a.in_black_list===true)return false;
+ if(a.in_white_list===true&&dm?.confirmedRevision===undefined)return true;
+ // The tenant directory doesn't list external personal accounts. A real
+ // inbound DM, not an arbitrary open_id, scopes access to this conversation.
+ if((a.in_white_list===false||a.in_white_list===true)&&a.in_black_list===false&&await verifiedDmSender(who,dm)){
+  dm.verifiedDirect=true;
+  return true;
+ }
+ return null;
+}
+async function verifiedDmSender(who,dm,includeName=false){
+ if(!dm||!guestId(who)||!/^oc_[\w-]+$/.test(dm.chat)||!/^om_[\w-]+$/.test(dm.message)
+    ||!Number.isSafeInteger(dm.at)||dm.at<=0)return null;
+ const params={user_id_type:'open_id'};
+ if(includeName)params.with_sender_name=true;
+ const result=await ch.rawClient.im.v1.message.get({path:{message_id:dm.message},params});
+ const rows=result?.data?.items;
+ if(result?.code!==0||!Array.isArray(rows)||rows.length!==1)return null;
+ const item=rows[0],s=item?.sender;
+ if(item?.message_id!==dm.message||item.chat_id!==dm.chat||Number(item.create_time)!==dm.at
+    ||(item.chat_type&&item.chat_type!=='p2p')||item.deleted!==false
+    ||s?.sender_type!=='user'||s.id_type!=='open_id'||s.id!==who)return null;
+ if(item.updated===false&&dm.confirmedRevision===undefined)return s;
+ // Never dispatch stale text. Only an unsubmitted, text-only inbox entry
+ // may adopt a verified revision. Replies must match the accepted revision.
+ if(item.updated!==true||includeName||item.msg_type!=='text')return null;
+ // message.get can omit chat_type. Only a separately verified binding
+ // for this same app, person, chat and thread can fill that gap.
+ if(item.chat_type!=='p2p'&&!(item.chat_type==null&&dm.boundDirect===true))return null;
+ if(dm.confirmedRevision===undefined&&!(dm.cmd==='access'&&dm.readRevision===true))return null;
+ let text;
+ try{text=JSON.parse(item.body.content).text}catch{return null}
+ if(typeof text!=='string'||!text.trim())return null;
+ if(dm.cmd==='access'&&dm.readRevision===true)dm.verifiedRevision=text;
+ else if(dm.confirmedRevision!==text)return null;
+ return s;
+}
+function guestId(from){
+ return typeof from==='string'&&/^ou_[a-zA-Z0-9_-]+$/.test(from)&&from!==app.user_info.open_id;
+}
+// Call only after this app's visibility check for the same sender.
+async function contactName(from){
+ const r=await ch.rawClient.contact.v3.user.get({path:{user_id:from},params:{user_id_type:'open_id'}});
+ const u=r?.data?.user;
+ check(r?.code===0&&u?.open_id===from&&typeof u.name==='string'&&u.name.trim());
+ return {from,name:u.name.trim()};
+}
+async function displayName(from,dm){
+ try{return await contactName(from)}
+ catch{
+  // Personal accounts may lack a directory entry. Recheck this exact DM
+  // before using the optional sender name, even after a visibility grant.
+  const sender=await verifiedDmSender(from,dm,true);
+  check(typeof sender?.sender_name==='string'&&sender.sender_name.trim());
+  return {from,name:sender.sender_name.trim()};
+ }
+}
+const MB=1024*1024;
+const imageName=/\.(png|jpe?g|gif|webp|bmp|ico|tiff?|heic)$/i,videoName=/\.(mp4|mov|m4v)$/i;
+const documentName=/\.(?:xlsx?|xlsm|xlsb|docx?|docm|pptx?|pptm|ppsx?|pdf|csv|tsv|txt|md|rtf|odt|ods|odp|wps|et|dps|json|xml|html?|srt|vtt|zip|7z|rar|tar|gz)$/i;
+function parse(m){
+ const raw=m?.raw,s=raw?.sender?.sender_id,p=raw?.message;
+ check(m.chatType==='p2p'&&m.senderType==='user'&&!m.senderIsBot&&raw?.sender?.sender_type==='user');
+ check((!raw.app_id||raw.app_id===app.client_id)&&p?.chat_type==='p2p'&&s?.open_id===m.senderId&&m.messageId===p.message_id);
+ check(/^om_[\w-]+$/.test(m.messageId)&&/^ou_[\w-]+$/.test(m.senderId)&&/^oc_[\w-]+$/.test(p.chat_id));
+ check(!m.chatId||m.chatId===p.chat_id);
+ let text='',media=[];
+ function attachment(f){
+  // Keep only a display name. Staging always uses a generated filename.
+  check(f&&f.is_folder!==true&&typeof f.file_name==='string');
+  const image=imageName.test(f.file_name);
+  if(image||videoName.test(f.file_name))media.push(['file',f.file_key,image]);
+  else {
+   const ext=f.file_name.match(documentName)?.[0].slice(1).toLowerCase();
+   check(ext);
+   const name=/[\x00-\x1f\x7f<>:"/\\|?*\u202a-\u202e\u2066-\u2069]/.test(f.file_name)?'':f.file_name;
+   media.push(['file',f.file_key,false,{ext,name}]);
+  }
+ }
+ const data=JSON.parse(p.content);
+ switch(p.message_type){
+  case 'text':text=data.text;break;
+  case 'image':media.push(['image',data.image_key]);break;
+  case 'file':attachment(data);break;
+  case 'video':
+  case 'media':media.push(['file',data.file_key]);break;
+  case 'post':{
+   const locales=Object.keys(data).filter(k=>/^[a-z]{2,3}_[a-z]{2,4}$/i.test(k));
+   const body=[data,data.zh_cn,data.en_us,data.ja_jp,...locales.map(k=>data[k])]
+    .find(b=>b?.content_v2?.length||b?.content?.length||b?.title)??data;
+   text=body.title||'';
+   const lines=body.content_v2?.length?body.content_v2:body.content||[];
+   const files=data.files??body.files??[];
+   check(Array.isArray(files));
+   const byKey=new Map(files.map(f=>[f?.file_key,f]));
+   for(const line of lines){
+    for(const i of line){
+     if(i.tag==='img')media.push(['image',i.image_key]);
+     else if(i.tag==='media'||i.tag==='video')media.push(['file',i.file_key]);
+     else if(i.tag==='file')attachment(i.file_name?i:byKey.get(i.file_key));
+     else {
+      text+=i.text||'';
+      if(i.tag==='md'&&typeof i.text==='string'){
+       for(const match of i.text.matchAll(/!\[[^\]\r\n]*\]\((img_[\w-]+)\)/g))media.push(['image',match[1]]);
+      }
+     }
+    }
+    text+='\n';
+   }
+   for(const f of files)attachment(f);
+   break;
+  }
+  default:throw Error('unsupported');
+ }
+ check(typeof text==='string'&&(text.trim()||media.length));
+ return {type:'in',message:m.messageId,chat:p.chat_id,from:m.senderId,union:s.union_id||'',at:Number(p.create_time||m.createTime||0),name:m.senderName||'',text,media};
+}
+function mediaExtension(fd,image){
+ const h=Buffer.alloc(12);
+ check(fs.readSync(fd,h,0,12,0)===12);
+ if(!image){
+  // A failed API response, thumbnail or arbitrary file must not become an MP4.
+  check(h.toString('latin1',4,8)==='ftyp');
+  const brand=h.toString('latin1',8,12);
+  if(brand==='qt  ')return 'mov';
+  check(/^(iso\w|mp4\w|avc1|M4V |dash|MSNV|F4V )$/i.test(brand));
+  return 'mp4';
+ }
+ if(h.toString('hex',0,8)==='89504e470d0a1a0a')return 'png';
+ if(h.toString('hex',0,3)==='ffd8ff')return 'jpg';
+ if(/^GIF8[79]a/.test(h.toString('ascii',0,6)))return 'gif';
+ if(h.toString('ascii',0,4)==='RIFF'&&h.toString('ascii',8)==='WEBP')return 'webp';
+ if(h.toString('latin1',0,2)==='BM')return 'bmp';
+ if(h.readUInt32LE(0)===65536&&h.readUInt16LE(4)>0)return 'ico';
+ if(['49492a00','4d4d002a'].includes(h.toString('hex',0,4)))return 'tiff';
+ if(/^ftyp(heic|heix|hevc|hevx)$/.test(h.toString('latin1',4,12)))return 'heic';
+ throw Error('unsupported image');
+}
+function discard(dest){try{fs.unlinkSync(dest)}catch{}}
+class MediaError extends Error{}
+// The SDK requests a stream even when the API returns an HTTP error.
+async function resourceError(body,signal){
+ if(body?.[Symbol.asyncIterator]){
+  const chunks=[];let length=0;
+  const stop=()=>body.destroy();
+  signal.addEventListener('abort',stop,{once:true});
+  try{
+   for await(const chunk of body){
+    length+=chunk.length;check(length<=16384);
+    chunks.push(Buffer.from(chunk));
+   }
+   body=JSON.parse(Buffer.concat(chunks).toString());
+  }finally{signal.removeEventListener('abort',stop)}
+ }
+ if(body?.code===99991672)throw new MediaError('mediaDenied');
+ throw Error('resource unavailable');
+}
+function checkDocument(fd,ext){
+ const buf=Buffer.alloc(1024);
+ const n=fs.readSync(fd,buf,0,buf.length,0);
+ check(n>0);
+ const head=buf.subarray(0,n);
+ const hex=head.toString('hex'),text=head.toString('latin1');
+ const zip=/^504b(?:0304|0506|0708)/.test(hex),ole=hex.startsWith('d0cf11e0a1b11ae1');
+ if(/^(?:xlsx|xlsm|xlsb|docx|docm|pptx|pptm|ppsx|odt|ods|odp|zip)$/.test(ext))
+  return check(zip || (ole && !/^(?:zip|odt|ods|odp)$/.test(ext))); // encrypted Office files
+ if(ext==='pdf')return check(text.includes('%PDF-'));
+ if(ext==='7z')return check(hex.startsWith('377abcaf271c'));
+ if(ext==='gz')return check(hex.startsWith('1f8b'));
+ if(ext==='rar')return check(hex.startsWith('526172211a07'));
+ if(ext==='tar')return check(text.slice(257,262)==='ustar'||fs.fstatSync(fd).size%512===0);
+ if(/^(?:xls|doc|ppt|pps|wps|et|dps)$/.test(ext))
+  return check(ole||zip||/^\s*(?:\{\\rtf|<\?xml|<!doctype|<html|<table)/i.test(text));
+ // Text may use Chinese encodings or a UTF-16 BOM. Never interpret it as code.
+ check(!/^(?:7f454c46|89504e47|ffd8ff)/.test(hex));
+ check(!head.includes(0)||/^(?:fffe|feff)/.test(hex));
+}
+async function download(message,type,key,image=type==='image',doc){
+ check(typeof key==='string'&&(type==='image'?/^img_[\w-]+$/:/^file_[\w-]+$/).test(key));
+ const f=crypto.randomUUID(),dest=path.join(stage,f+'.part');
+ const controller=new AbortController(),signal=controller.signal;
+ const timer=setTimeout(()=>controller.abort(),type==='image'?30000:120000);
+ let created=false;
+ try{
+  // The generated SDK method has no signal option. Dispose any stream arriving after the deadline.
+  const request=ch.rawClient.im.v1.messageResource.get({path:{message_id:message,file_key:key},params:{type}})
+   .then(resource=>{
+    if(resource?.code)return resourceError(resource,signal);
+    const stream=resource.getReadableStream();
+    if(signal.aborted){stream.destroy();throw signal.reason}
+    const jsonFile=doc?.ext==='json' && /attachment|filename/i.test(resource.headers?.['content-disposition']||'');
+    if(!jsonFile&&/^application\/json/i.test(resource.headers?.['content-type']))return resourceError(stream,signal);
+    if(Number(resource.headers?.['content-length'])>100*MB){stream.destroy();throw new MediaError('mediaTooLarge')}
+    return stream;
+   },err=>{
+    const body=err?.response?.data??err;
+    if(signal.aborted){body?.destroy?.();throw signal.reason}
+    return resourceError(body,signal);
+   });
+  const timeout=new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason),{once:true}));
+  const stream=await Promise.race([request,timeout]);
+  const out=fs.createWriteStream(dest,{flags:'wx'});
+  const closed=new Promise(resolve=>out.once('close',resolve));
+  out.once('open',()=>{created=true});
+  await pipeline(stream,async function*(source){
+   let size=0;
+   for await(const chunk of source){
+    size+=chunk.length;
+    if(size>100*MB)throw new MediaError('mediaTooLarge');
+    yield chunk;
+   }
+  },out,{signal}).finally(()=>closed);
+  const fd=fs.openSync(dest,'r');let name;
+  try{
+   if(doc){checkDocument(fd,doc.ext);name=f+'.'+doc.ext;}
+   else name=f+'.'+mediaExtension(fd,image);
+  }finally{fs.closeSync(fd)}
+  fs.renameSync(dest,path.join(stage,name));return name;
+ }catch(e){if(created)discard(dest);throw e}
+ finally{clearTimeout(timer)}
+}
+async function incoming(m){
+ // Check before parsing content or fetching any attachment, including replay.
+ if(!allowGuests&&m?.senderId!==app.user_info.open_id)return;
+ const r=parse(m);r.files=[];
+ try{
+  const seen=new Set();
+  for(const [type,key,image,doc] of r.media){
+   if(seen.has(key))continue;
+   const name=await download(r.message,type,key,image,doc);
+   r.files.push(name);seen.add(key);
+   if(doc?.name)(r.fileNames??={})[name]=doc.name;
+  }
+  emit(r);
+ }catch(e){
+  for(const f of r.files)discard(path.join(stage,f));
+  if(e instanceof MediaError){emit({type:'failure',reason:e.message});return}
+  throw e;
+ }
+}
+async function catchup(d){
+ check(await visible(d.from,d)===true);
+ const seen=new Set(d.seen),pages=new Set();
+ let cursor;
+ do{
+  const r=await ch.rawClient.im.v1.message.list({params:{container_id_type:'chat',container_id:d.chat,start_time:String(Math.floor(d.at/1000)),sort_type:'ByCreateTimeAsc',page_size:50,page_token:cursor}});
+  check(r?.code===0);
+  for(const a of r.data?.items||[]){
+   if(a.chat_id!==d.chat||(a.chat_type&&a.chat_type!=='p2p')||a.sender?.id!==d.from||a.sender.id_type!=='open_id'||a.sender.sender_type!=='user'||a.deleted||a.updated||!(Number(a.create_time)>=d.at)||seen.has(a.message_id))continue;
+   if(!['text','post','image','media','video','file'].includes(a.msg_type))continue;
+   try{
+    await incoming({chatType:'p2p',senderType:'user',senderId:d.from,messageId:a.message_id,chatId:d.chat,raw:{app_id:app.client_id,sender:{sender_type:'user',sender_id:{open_id:d.from,union_id:d.union}},message:{...a,content:a.body.content,message_type:a.msg_type,chat_type:'p2p'}}});
+    seen.add(a.message_id);
+   }catch{emit({type:'failure'})}
+  }
+  cursor=r.data?.has_more?r.data.page_token:null;
+  if(r.data?.has_more){
+   check(typeof cursor==='string'&&cursor&&!pages.has(cursor));
+   pages.add(cursor);
+  }
+ }while(cursor);
+}
+async function upload(im,f){
+ check(typeof f==='string'&&path.isAbsolute(f)&&path.resolve(f)===f);
+ const name=path.basename(f),image=imageName.test(name),video=videoName.test(name);
+ check(!/[\x00-\x1f\x7f<>:"/\\|?*]/.test(name)&&(image||video||documentName.test(name)));
+ const local=fs.lstatSync(f);
+ check(local.isFile()&&local.nlink===1&&local.size>0);
+ if(local.size>30*MB)throw new MediaError('mediaTooLarge');
+ const stream=fs.createReadStream(f,{start:0,end:local.size-1});
+ try{
+  await require('node:events').once(stream,'open');
+  const stat=fs.fstatSync(stream.fd);
+  check(stat.isFile()&&stat.nlink===1&&stat.size===local.size&&stat.dev===local.dev&&stat.ino===local.ino);
+  const ext=image||video?mediaExtension(stream.fd,image):null;
+  if(image&&stat.size<=10*MB){
+   const u=await im.image.create({data:{image_type:'message',image:stream}});
+   const image_key=u?.image_key??u?.data?.image_key;
+   check(image_key);
+   return {msg_type:'image',value:{image_key}};
+  }
+  // Standard files, large originals and MOV use the generic file endpoint.
+  const native=ext==='mp4';
+  const u=await im.file.create({data:{file_type:native?'mp4':'stream',file_name:name,file:stream}});
+  if(u?.code===99991672)throw new MediaError('mediaDenied');
+  const file_key=u?.file_key??u?.data?.file_key;
+  check((u?.code==null||u.code===0)&&typeof file_key==='string'&&file_key.trim());
+  return {msg_type:native?'media':'file',value:{file_key}};
+ }finally{stream.destroy()}
+}
+function* messageParts(j,msg_type,value){
+ const base={uuid:j.token};
+ if(!j.message)base.receive_id=j.to;
+ if(msg_type==='text'&&value.text!=='收到'&&value.text!=='Received'){
+  check(typeof value.text==='string'&&value.text.trim());
+  // Only the verified upload path may attach media. Render model-generated
+  // Feishu mentions and image-key references as literal examples.
+  let text=value.text.replace(/<(?=\s*\/?\s*at\b)/gi,'＜')
+   .replace(/!\[([^\]\r\n]*)\]\(\s*img_[\w-]+\s*\)/gi,s=>'！'+s.slice(1));
+  // Measure serialized UTF-8 including escaping. Keep normal posts intact.
+  const post=text=>({...base,msg_type:'post',content:JSON.stringify({[english?'en_us':'zh_cn']:{content:[[{tag:'md',text}]]}})});
+  const fits=data=>Buffer.byteLength(JSON.stringify(data))<=30*1024;
+  for(let index=0;text.length;index++){
+   if(index)base.uuid=crypto.createHash('sha256').update(j.token+'-md-'+index).digest('hex').slice(0,32);
+   const data=post(text.slice(0,30720));
+   if(text.length<=30720&&fits(data)){yield data;return}
+   let lo=1,hi=Math.min(text.length,30720);
+   while(lo<hi){
+    const mid=Math.ceil((lo+hi)/2);
+    if(fits(post(text.slice(0,mid))))lo=mid;else hi=mid-1;
+   }
+   const head=text.slice(0,lo);
+   let end=head.lastIndexOf('\n\n')+2;
+   if(end<lo/2)end=head.lastIndexOf('\n')+1;
+   if(end<lo/2)end=lo;
+   if(/[\uD800-\uDBFF]/.test(text[end-1]))end--;
+   check(end>0);
+   yield post(text.slice(0,end));
+   text=text.slice(end);
+  }
+  return;
+ }
+ yield {...base,msg_type,content:JSON.stringify(value)};
+}
+async function send(j){
+ check(await proof()===principal);
+ check(/^ou_[\w-]+$/.test(j.to)&&await visible(j.to,j)===true);
+ let msg_type='text',value={text:j.text};
+ const im=ch.rawClient.im.v1;
+ if(j.file){
+  try{({msg_type,value}=await upload(im,j.file))}
+  catch(e){
+   // Upload failed before any attempt to create/reply to a message.
+   const denied=(e?.response?.data?.code??e?.code)===99991672;
+   return {state:'明确失败',reason:e instanceof MediaError?e.message:denied?'mediaDenied':'uploadFailed'};
+  }
+  // Sharing may have changed while a large upload was in flight.
+  if(await visible(j.to,j)!==true)return {state:'已停止'};
+ }
+ const reply=!!j.message;
+ let receipt;
+ for(const data of messageParts(j,msg_type,value)){
+  if(receipt&&((await proof())!==principal||await visible(j.to,j)!==true))return {state:'已停止'};
+  let r;
+  try{
+   r=reply?await im.message.reply({path:{message_id:j.message},data}):
+     await im.message.create({params:{receive_id_type:'open_id'},data});
+  }catch{return {state:'回执不明'}}
+  if(typeof r?.code==='number'&&r.code!==0)return {state:'明确失败'};
+  const id=r?.data?.message_id;
+  if(r?.code!==0||!id||reply&&r.data.chat_id&&r.data.chat_id!==j.chat)return {state:'回执不明'};
+  receipt=id;
+ }
+ return {state:'飞书已接受',receipt};
+}
+async function run(j){
+ if(j.cmd==='bind'){
+  const registered=await enroll(j.preset,emit);
+  emit({type:'verifying'});
+  start(registered);
+  for(const delay of [0,1500,3000,6000,10000,15000]){
+   await new Promise(resolve=>setTimeout(resolve,delay));
+   try{principal=await proof();break}catch{}
+  }
+  check(principal);return {app,principal};
+ }
+ if(j.cmd==='connect'){
+  start(j.app);stage=j.stage;principal=await proof();check(principal===j.principal);
+  const queues=new Map();
+  function enqueue(chat,job,type){
+   const next=(queues.get(chat)||Promise.resolve()).then(job).catch(()=>emit({type}));
+   queues.set(chat,next);
+   return next.finally(()=>{if(queues.get(chat)===next)queues.delete(chat)});
+  }
+  recover=dialogs=>{for(const d of dialogs||[])enqueue(d.chat,()=>catchup(d),'incomplete')};
+  ch.on('message',m=>enqueue(m.chatId||m.raw?.message?.chat_id,()=>incoming(m),'failure'));
+  ch.on('error',()=>emit({type:'offline'}));
+  ch.on('reconnecting',()=>emit({type:'offline'}));
+  // The host owns the durable, binding-specific cursors. Obtain fresh ones
+  // after reconnect; the launch snapshot is stale as soon as a new DM arrives.
+  ch.on('reconnected',()=>emit({type:'reconnected'}));
+  await ch.connect();recover(j.dialogues);return {connected:true};
+ }
+ if(j.cmd==='recover'){
+  check(typeof recover==='function'&&Array.isArray(j.dialogues));
+  recover(j.dialogues);
+  return {scheduled:true};
+ }
+ if(j.cmd==='verify'){
+  start(j.app);
+  const owner=await proof();
+  // A verified reply-only client does not subscribe to websocket events.
+  if(j.principal){check(j.principal===owner);principal=owner}
+  return {principal:owner};
+ }
+ if(j.cmd==='access'){
+  const from=j.from,ok=await visible(from,j);
+  const status=ok===true&&j.verifiedDirect?{ok,direct:true}:{ok};
+  if(ok===true&&j.verifiedRevision!==undefined)status.revision=j.verifiedRevision;
+  if(ok!==true||j.includeName!==true||!guestId(from))return status;
+  // Limit the first-message lookup. A slow or unavailable directory must
+  // not turn confirmed access into a rejected or stalled message.
+  let timer;
+  try{
+   const timeout=new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1500)});
+   const person=await Promise.race([displayName(from,j),timeout]);
+   return {...status,...person};
+  }catch{return status}
+  finally{clearTimeout(timer)}
+ }
+ if(j.cmd==='ownerName'){
+  check(principal&&await proof()===principal);
+  return contactName(app.user_info.open_id);
+ }
+ if(j.cmd==='displayName'){
+  const from=j.from;
+  check(guestId(from)&&await visible(from,j)===true);
+  return displayName(from,j);
+ }
+ if(j.cmd==='send')return send(j);
+ throw Error();
+}
+io.on('line',async line=>{
+ let id;
+ try{const j=JSON.parse(line);id=j.id;emit({id,value:await run(j)})}
+ catch(err){emit({id,error:true,...(err?.message==='QR_EXPIRED'?{reason:'QR_EXPIRED'}:{})})}
+});
+io.on('close',async()=>{try{await ch?.disconnect()}finally{process.exit(0)}});
