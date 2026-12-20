@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.19](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.19) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.19.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.19/Banzi-Community-0.2.0-alpha.19.zip) |
-| SHA-256 | `da647afa48093f6f0ae4aaadac860ac0f677b99cb1e5c7f7075f8bea8f3804b9` |
+| 发布版 · Release | [v0.2.0-alpha.20](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.20) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.20.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.20/Banzi-Community-0.2.0-alpha.20.zip) |
+| SHA-256 | `b34c751a95920cf54d2ed85e52041d397597db475bd1487de163d04bb7a689b3` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -69,6 +69,6 @@ Content-Length: 2
 {}
 ```
 
-新装成功应返回 HTTP 200，`version` 为 `0.2.0-alpha.19`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。
+新装成功应返回 HTTP 200，`version` 为 `0.2.0-alpha.20`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。
 
-For a new installation expect HTTP 200, `version` equal to `0.2.0-alpha.19`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder.
+For a new installation expect HTTP 200, `version` equal to `0.2.0-alpha.20`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder.

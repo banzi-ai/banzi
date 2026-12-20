@@ -8,15 +8,13 @@ Choose the bug or idea template in Issues. Include the platform, version, reprod
 
 ## 赞助入口（仅维护者） · Sponsorship for maintainers
 
-普通用户无需配置赞助。维护者需先核实爱发电主页的归属，再分别设置以下入口。
+官方版本的「社区」菜单、README 和 GitHub 赞助按钮都指向[班子爱发电主页](https://afdian.com/a/banziai)。赞助完全自愿，不影响使用。网页只在点击后打开爱发电。
 
-- 本机网页的「社区」菜单读取 `BANZI_SPONSOR`。只有填写有效格式的爱发电主页链接才会显示赞助入口，留空时隐藏。程序只检查网址格式，无法核实账号归属。
-- GitHub 仓库的赞助按钮单独配置。可参考 [FUNDING.yml 示例](https://github.com/banzi-ai/banzi/blob/main/.github/FUNDING.yml.example)，用已核实的链接创建 `.github/FUNDING.yml`。请勿发布占位地址。
+维护分支时，改用其他 BANZI_REPOSITORY 会隐藏网页的默认赞助链接。将 BANZI_SPONSOR 设为空字符串也可隐藏它。要使用自己的链接，请先核实爱发电主页归属，再更新该变量、两份 README 和 [.github/FUNDING.yml](https://github.com/banzi-ai/banzi/blob/main/.github/FUNDING.yml)。
 
-Users do not need to configure sponsorship. Maintainers should verify who owns the Afdian page before setting up either link.
+The official Community menu, READMEs and GitHub Sponsor button link to [Banzi on Afdian](https://afdian.com/a/banziai). Support is optional. The local app contacts Afdian only when you follow the link.
 
-- The local **Community** menu reads `BANZI_SPONSOR`. Leave it empty to hide the link. Banzi checks the URL format only. It cannot verify account ownership.
-- Configure the GitHub **Sponsor** button separately. Use the [funding example](https://github.com/banzi-ai/banzi/blob/main/.github/FUNDING.yml.example) to create `.github/FUNDING.yml` with the verified URL. Never publish the placeholder.
+For forks, changing BANZI_REPOSITORY disables the default in-app sponsor link. Set BANZI_SPONSOR to an empty string to hide it explicitly. To use another Afdian page, verify ownership and update that variable, both READMEs and the repository funding file.
 
 ## 本机检查 · Local checks
 

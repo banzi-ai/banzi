@@ -1,9 +1,9 @@
-# 班子 Banzi
+# <img src="app/banzi.png" alt="" width="44" height="44" align="absmiddle"> 班子 Banzi
 
 **无班子，不工作。**  
 让每个打工人都能赶上这波 AI 红利。
 
-[English](README.en.md) · [MIT 开源协议](LICENSE) · [问题与建议](https://github.com/banzi-ai/banzi/issues/new/choose) · [贡献指南](docs/CONTRIBUTING.md) · [安全与隐私](docs/SECURITY.md)
+[English](README.en.md) · [MIT 开源协议](LICENSE) · [问题与建议](https://github.com/banzi-ai/banzi/issues/new/choose) · [贡献指南](docs/CONTRIBUTING.md) · [安全与隐私](docs/SECURITY.md) · [赞助班子](https://afdian.com/a/banziai)
 
 班子让你在自己的电脑上组建 AI 团队。你当**班长**，副班长**老黄牛**帮你招人。你可以在网页上给每位 AI 助手（**牛马**）派活、发文件、看工作摘要。
 
@@ -86,7 +86,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 <details>
 <summary>自己下载安装或试用离线演示</summary>
 
-### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.19/Banzi-Community-0.2.0-alpha.19.zip)
+### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.20/Banzi-Community-0.2.0-alpha.20.zip)
 
 下载预览版后，在解压目录里打开下表中的启动文件。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。如果下载的是 GitHub 源码，请先进入 `app/`。
 
@@ -165,5 +165,7 @@ python -B -X utf8 launch.py run --lang zh
 ## 一起改进班子
 
 如果班子帮你省了时间，欢迎在 GitHub 上点个 **Star**。还有什么活想交给牛马？来 [提建议或反馈问题](https://github.com/banzi-ai/banzi/issues/new/choose)，也可以[查看版本更新](https://github.com/banzi-ai/banzi/releases)。
+
+班子免费开源。如果它帮你省了时间，欢迎通过[爱发电](https://afdian.com/a/banziai)请我们喝杯咖啡，支持后续开发。
 
 反馈时请用虚构示例，不要上传真实聊天、账号、工作目录或密钥。

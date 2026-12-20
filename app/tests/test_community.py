@@ -252,7 +252,20 @@ class CommunityTest(TestCase):
         row = self.app.upload(dict(mid="deputy", name="测试.csv"), io.BytesIO(b"x"), 1)
         self.assertEqual(file_ok(self.chat, "附件", row["file"]).read_bytes(), b"x")
 
-    def test_external_links_opt_in(self):
+    def test_official_sponsor_and_opt_out(self):
+        with patch.dict(os.environ):
+            os.environ.pop("BANZI_SPONSOR", None)
+            os.environ.pop("BANZI_REPOSITORY", None)
+            self.assertEqual(project_links()["sponsor"], "https://afdian.com/a/banziai")
+            for repo in ("", "example/banzi"):
+                os.environ["BANZI_REPOSITORY"] = repo
+                self.assertFalse(project_links()["sponsor"])
+            os.environ["BANZI_REPOSITORY"] = "banzi-ai/banzi"
+            for value in ("", "https://afdian.com.evil.invalid/a/fake", "http://afdian.com/a/demo"):
+                os.environ["BANZI_SPONSOR"] = value
+                self.assertFalse(project_links()["sponsor"])
+
+    def test_external_link_validation(self):
         with patch.dict(
             os.environ,
             BANZI_SPONSOR="https://untrusted.invalid/a/demo",
@@ -368,6 +381,7 @@ class CommunityTest(TestCase):
                 "/ui.js",
                 "/i18n.js",
                 "/style.css",
+                "/banzi.png",
                 "/chat_format.js",
                 "/avatars/01.png",
             ]:

@@ -7,7 +7,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-VERSION = "0.2.0-alpha.19"
+VERSION = "0.2.0-alpha.20"
 
 
 PORT = 17831
@@ -135,7 +135,8 @@ def is_guest_enabled():
 def project_links():
     """No speculative project URLs or unrelated payment destinations."""
     owner_repo = os.getenv("BANZI_REPOSITORY", "banzi-ai/banzi").strip()
-    sponsor = os.getenv("BANZI_SPONSOR", "").strip()
+    default = "https://afdian.com/a/banziai" if owner_repo == "banzi-ai/banzi" else ""
+    sponsor = os.getenv("BANZI_SPONSOR", default).strip()
     links = dict(sponsor="", feedback="", releases="")
     if re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", owner_repo

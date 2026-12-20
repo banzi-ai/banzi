@@ -23,7 +23,7 @@ Demo-Mac.command Demo-Windows.cmd Start-Mac.command Start-Windows.cmd requiremen
 guides/banzi-common/SKILL.md guides/banzi-common/牛.md guides/banzi-common/马.md
 guides/banzi-skill-management/SKILL.md guides/banzi-team-operations/SKILL.md guides/ego.md
 skills/brief/SKILL.md skills/content-planning/SKILL.md skills/data-analysis/SKILL.md skills/operations/SKILL.md
-avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format.js codex_runtime.py demo.py deputy.py
+banzi.png avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format.js codex_runtime.py demo.py deputy.py
 desktop_steer.ps1 ego.mjs extensions.py feishu.cjs guest_config.py i18n.js index.html install.py isolation.py
 launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json protect.py
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
@@ -34,7 +34,7 @@ MANIFEST.extend(f"app/{name}" for name in APP_FILES)
 
 # Review these sources for publication, but keep them out of the installation.
 REPO_ONLY = """
-.github/FUNDING.yml.example .github/ISSUE_TEMPLATE/bug.yml .github/ISSUE_TEMPLATE/idea.yml .github/workflows/test.yml
+.github/FUNDING.yml .github/ISSUE_TEMPLATE/bug.yml .github/ISSUE_TEMPLATE/idea.yml .github/workflows/test.yml
 tools/release.py INSTALL.md
 """.split()
 TEST_FILES = """
@@ -108,6 +108,9 @@ def source():
             require(not PRIVATE.search(text), rel)
             if rel.endswith(".py"):
                 compile(text, rel, "exec")
+            if rel in ("README.md", "README.en.md"):
+                # The ZIP flattens app/ so the local logo remains available offline.
+                text = text.replace('src="app/banzi.png"', 'src="banzi.png"')
             if rel.endswith(".md"):
                 for link in re.findall(r"\]\(([^)]+)\)", text):
                     if link.startswith("https://"):

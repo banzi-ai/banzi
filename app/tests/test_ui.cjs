@@ -154,6 +154,24 @@ test('demo signs in with hidden code, disables external actions, creates a membe
   assert.ok(!n['#work'].button('Disconnect'));
 });
 
+test('Community opens the official supporter page only on user action',async()=>{
+  const sponsor='https://afdian.com/a/banziai';
+  const {nodes:n,calls}=await fixture({links:{sponsor}});
+  for(const label of ['支持班子 · 爱发电','Support Banzi on Afdian']){
+    await n['#links'].click();
+    const links=n['#dialog'].all().filter(x=>x.tag==='a');
+    assert.equal(links.length,1);
+    const [a]=links;
+    assert.equal(a.textContent,label);
+    assert.equal(a.href,sponsor);
+    assert.equal(a.target,'_blank');
+    assert.equal(a.rel,'noopener noreferrer');
+    n['#dialog'].close();
+    await n['#language'].click();
+  }
+  assert.ok(calls.every(([path])=>path.startsWith('/api/')));
+});
+
 test('an unlinked owner signs in locally, reads history, hires and chats without Feishu',async()=>{
   const {nodes:n,calls}=await fixture({bound:false,links:{sponsor:'https://example.test/a',feedback:'javascript:void(0)'}});
   await n['#links'].click();

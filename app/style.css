@@ -91,6 +91,8 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 
 /* Keep language controls reachable at every screen width. */
 :root{font-family:"Segoe UI",-apple-system,BlinkMacSystemFont,"Microsoft YaHei UI","PingFang SC",sans-serif}
+.wordmark img{display:block;width:41px;height:41px;border-radius:30%}
+@media(max-width:800px){.wordmark img{width:29px;height:29px}}
 :lang(en) .wordmark{letter-spacing:-.6px}
 header{flex:none}
 .tools{display:flex;align-items:center;gap:8px}

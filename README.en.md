@@ -1,9 +1,9 @@
-# Banzi
+# <img src="app/banzi.png" alt="" width="44" height="44" align="absmiddle"> Banzi
 
 **No Banzi, no work.**  
 Let every worker share in the benefits of AI.
 
-[简体中文](README.md) · [MIT License](LICENSE) · [Issues and ideas](https://github.com/banzi-ai/banzi/issues/new/choose) · [Contributing](docs/CONTRIBUTING.md) · [Security](docs/SECURITY.md)
+[简体中文](README.md) · [MIT License](LICENSE) · [Issues and ideas](https://github.com/banzi-ai/banzi/issues/new/choose) · [Contributing](docs/CONTRIBUTING.md) · [Security](docs/SECURITY.md) · [Sponsor Banzi](https://afdian.com/a/banziai)
 
 Run an AI team on your computer. As the **owner**, you lead the team, and **Old Ox** helps you hire AI agents. Assign tasks, exchange files and check the work log in your browser.
 
@@ -78,7 +78,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.19/Banzi-Community-0.2.0-alpha.19.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.20/Banzi-Community-0.2.0-alpha.20.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -163,5 +163,7 @@ The defaults work for everyday use. Set these environment variables only if you 
 ## Help improve Banzi
 
 If Banzi saves you time, give it a **star** on GitHub. What else would you like your agents to do? [Share an idea or report a bug](https://github.com/banzi-ai/banzi/issues/new/choose), or [see what's new](https://github.com/banzi-ai/banzi/releases).
+
+Banzi is free and open source. If it saves you time, you can [buy us a coffee on Afdian](https://afdian.com/a/banziai) to support development.
 
 Use fictional examples in reports. Never post real conversations, account details, workspace data or credentials.

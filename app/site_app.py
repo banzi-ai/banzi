@@ -516,6 +516,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/ui.js": "ui.js",
                 "/i18n.js": "i18n.js",
                 "/style.css": "style.css",
+                "/banzi.png": "banzi.png",
                 "/chat_format.js": "chat_format.js",
             }.get(route)
             if route.startswith("/avatars/"):
