@@ -3,44 +3,31 @@
 **No Banzi, no work.**  
 Let every worker share in the benefits of AI.
 
-[Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.18/Banzi-Community-0.2.0-alpha.18.zip) · [简体中文](README.md) · [Issues and ideas](https://github.com/banzi-ai/banzi/issues) · [MIT](LICENSE) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[简体中文](README.md) · [MIT License](LICENSE) · [Issues and ideas](https://github.com/banzi-ai/banzi/issues/new/choose) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-![Banzi demo in English](docs/en.png)
+Run an AI team on your computer. As the **owner**, you lead the team, and **Old Ox** helps you hire AI agents. Assign tasks, exchange files and check the work log in your browser. You can also connect Feishu so **teammates** can chat with selected agents.
 
-We believe in equal access to technology. Even if you’ve never written code, you can put AI to work in your own words.
+## Install with one prompt
 
-**Run your AI team from a local web page. You don’t need a Feishu account or a QR code.** Give each assistant a role, skills and a dedicated Ego browser space. Assign tasks, send follow-ups and exchange files in chat. Open the work log to see what your team has done.
+Open **Codex** on your computer and send this message.
 
-As the **owner**, you hire **AI agents** and manage access. Your team starts with **Old Ox**, a coordinator who can help you hire the right agents for the job. If your team uses Feishu in China, you can also let **teammates** message selected agents there.
+```text
+Install and open Banzi for me from https://github.com/banzi-ai/banzi
+```
 
-## Choose your starting point
+Codex follows the [installation guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) to check your setup, download Banzi, install dependencies and open the local web app. You may need to approve a system prompt, sign in or match the six digits shown on your computer.
 
-Source preview **0.2.0-alpha.18** supports both new standalone installations and existing desktop installations. Start with the offline demo to explore the interface, or set up Codex and Ego to run real tasks.
+## Give Old Ox a first task
 
-| Your setup | How to start |
-| --- | --- |
-| New user | Extract into an empty folder. Try the offline demo or follow the standalone setup below. New teams start with Old Ox. |
-| Existing standalone installation | Finish pending work, stop the old service and back up its entire data folder. Extract the new code into a separate folder and start it under the same OS account. |
-| Original desktop installation | Keep your existing launcher, workspace, sign-in, Feishu bindings, Codex projects and Ego spaces. The standalone wizard exits when it detects the original installation marker and database. |
+Open **Chats**, select **Old Ox** and try a message like this.
 
-**Never copy a live workspace or database into an extracted release or unpack this archive over an original desktop installation.** Database records can still point to the original files. This package excludes private team data, credentials, custom skills and local business extensions. Review the [upgrade checklist](docs/verification.md) before updating a desktop installation. Use only one active receiver per Feishu app.
+> Help me prioritize three tasks. I have a meeting at 2 pm, a customer is waiting for a quote and my weekly report is due tomorrow.
 
-## Try the offline demo
+You start with Old Ox as your only agent. Here's how to ask for a team. The screenshots show demo data. In your own team, names and roles depend on what you ask for.
 
-Use Python 3.12 or 3.13. No account, npm install or external service is needed.
+### 1. Click Hire an agent
 
-| Platform | Demo | Standalone setup |
-| --- | --- | --- |
-| Windows | `.\Demo-Windows.cmd --lang en` | `.\Start-Windows.cmd --lang en` |
-| macOS | `sh Demo-Mac.command --lang en` | `sh Start-Mac.command --lang en` |
-
-Run the command in the extracted folder. On Windows you can also double-click either script to use your system’s default language. Switch between English and Chinese at any time. Names, messages and records keep their original language.
-
-Demo mode uses simulated replies and disposable local storage. It cannot upload files, import external skills, connect Feishu, use a real model or control the browser. Avoid real data. Press Ctrl+C to exit.
-
-### 1. Open the demo and click Hire an agent
-
-Start the offline demo using the table above. Open **Chats**. You'll see just one agent, Old Ox. Click **Hire an agent** below that name.
+In the **Chats** sidebar, click **Hire an agent** below Old Ox.
 
 ![The Hire an agent button in the Chats sidebar](docs/step-en-1.png)
 
@@ -54,47 +41,13 @@ Click **Ask Old Ox to hire**. You can skip the manual form. In chat, replace the
 
 ### 3. Give a new agent a task
 
-Three sample agents appear in the sidebar. Select **Atlas** and send the message below. You'll get a simulated reply. Open **Work log** to see who worked on what.
+Select one of the new agents in the sidebar and send the message below. The example uses **Atlas**. Open **Work log** to see who worked on what.
 
 > Please prioritize these tasks for today: reply to customers, check inventory and review orders.
 
 ![Select Atlas, enter the task and click Send](docs/step-en-3.png)
 
-## First standalone setup
-
-We recommend Windows for this preview. Scripts are provided for Apple silicon Macs, but we haven’t tested them on a physical Mac. Review provider permissions, costs and data handling before connecting accounts. See the [trial checklist](docs/verification.md) for results by version.
-
-1. Install Python 3.12, Node.js 22 with npm and a Codex CLI that supports app-server. Run the standalone setup command above in a fresh extraction. The Mac script installs keyring and cryptography inside a local `.venv`.
-2. Setup checks for Ego. If its CLI is missing, finish the installer from the [official download page](https://lite.ego.app/download), complete onboarding, reopen the terminal and run setup again.
-3. Setup installs the locked Node dependencies, including the Feishu SDK and QR code library. Sign in to the dedicated Codex environment. Banzi creates a workspace, a conversation and an Ego space for Old Ox. When you sign in to the local web page, check that the six digits in the system prompt match the ones on the page.
-4. Open **Chats**, select **Old Ox** and send a first task. Try “Prioritize these tasks and explain your choices. Reply to a customer today, submit a report tomorrow and organize files next week.” Add a follow-up in the same chat or hire another agent. You can do all of this in your browser.
-
-### Optional messaging with Feishu in China
-
-Skip this section if you only use the web interface. To connect an agent, open its profile in **My team** and select **Connect Feishu**. Scan the QR code with your Feishu account to create an app. Check its avatar and permissions, then wait for the connected status. You can reopen a valid code or request a new one after expiry. Each agent you choose to connect needs its own app. Your organization may require approval.
-
-Send a direct message without sensitive information. Check the acknowledgment, the full answer in Feishu and the conversation history on the web. Keep Banzi running to receive messages. Chats, the work log and the original desktop installation’s Codex sidebar use the teammate alias you set. Without an alias, they use the Feishu name or nickname, or a label such as “Teammate 01” until the name syncs.
-
-### CLI
-
-Pick one command at a time. On macOS use the startup script for initial live setup and .venv/bin/python afterwards.
-
-```sh
-python -B -X utf8 launch.py demo --lang en
-python -B -X utf8 launch.py check
-python -B -X utf8 launch.py setup --lang en
-python -B -X utf8 launch.py run --lang en
-```
-
-`check` inspects local dependencies. `setup` prepares a standalone installation. `run` starts a configured standalone installation. Add `--no-open` to skip opening the local UI. The service listens only on loopback. Use `--lang zh` or `--lang en` for server prompts and initial member setup. The browser remembers its own display language.
-
-### After updating Codex
-
-All members use a verified local Codex installation. On Windows, Banzi prefers the registered app and checks its companion tools, even when an old executable remains on the search path. A missing companion triggers immediate discovery. If the old package is still intact, detection of a replacement can take about twenty seconds. Active tasks stay on their original process. Idle readers and new tasks can switch without changing existing chats, permissions, sign-in or system settings.
-
-Banzi does not download Codex or replay requests whose delivery is uncertain. If a query failed during an upgrade, retry it in the original chat after installation finishes. Run `python -B -X utf8 launch.py check` if Banzi cannot locate a complete installation.
-
-### Building your team
+## Building your team
 
 **We recommend asking Old Ox.** Select **Hire an agent** in the sidebar, then **Ask Old Ox to hire**. Fill in the field, task and outcome in the editable template before sending. Old Ox will choose a role, agent type and skills. If you have an unsent draft, **Insert hiring template** keeps your original text.
 
@@ -110,7 +63,79 @@ Select an agent in Chats to review a teammate’s conversation in read-only mode
 
 If Codex reports that a shared desktop conversation is open in another app, check whether Banzi is still working on that turn. Send follow-ups through your own web chat or the original Feishu chat if connected. Banzi releases the conversation when it confirms the turn has ended. Select **Retry** in Codex to continue in the original thread.
 
-### Standalone data and controls
+### Optional messaging with Feishu in China
+
+Skip this section if you only use the web interface. To connect an agent, open its profile in **My team** and select **Connect Feishu**. Scan the QR code with your Feishu account to create an app. Check its avatar and permissions, then wait for the connected status. You can reopen a valid code or request a new one after expiry. Each agent you choose to connect needs its own app. Your organization may require approval.
+
+Send a direct message without sensitive information. Check the acknowledgment, the full answer in Feishu and the conversation history on the web. Keep Banzi running to receive messages. Chats, the work log and the original desktop installation’s Codex sidebar use the teammate alias you set. Without an alias, they use the Feishu name or nickname, or a label such as “Teammate 01” until the name syncs.
+
+## Other installation options
+
+<details>
+<summary>Manual installation and offline demo</summary>
+
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.18/Banzi-Community-0.2.0-alpha.18.zip)
+
+Extract into an empty folder. Choose **Demo** to explore the interface or **Standalone setup** for real tasks.
+
+### Offline demo
+
+Use Python 3.12 or 3.13. No account, npm install or external service is needed.
+
+| Platform | Demo | Standalone setup |
+| --- | --- | --- |
+| Windows | `.\Demo-Windows.cmd --lang en` | `.\Start-Windows.cmd --lang en` |
+| macOS | `sh Demo-Mac.command --lang en` | `sh Start-Mac.command --lang en` |
+
+Run the command in the extracted folder. On Windows you can also double-click either script to use your system’s default language. Switch between English and Chinese at any time. Names, messages and records keep their original language.
+
+Demo mode uses simulated replies and disposable local storage. It cannot upload files, import external skills, connect Feishu, use a real model or control the browser. Avoid real data. Press Ctrl+C to exit.
+
+![Banzi demo in English](docs/en.png)
+
+### First standalone setup
+
+We recommend Windows for this preview. Scripts are provided for Apple silicon Macs, but we haven’t tested them on a physical Mac. Review provider permissions, costs and data handling before connecting accounts. See the [trial checklist](docs/verification.md) for results by version.
+
+1. Install Python 3.12, Node.js 22 with npm and a Codex CLI that supports app-server. Run the standalone setup command above in a fresh extraction. The Mac script installs keyring and cryptography inside a local `.venv`.
+2. Setup checks for Ego. If its CLI is missing, finish the installer from the [official download page](https://lite.ego.app/download), complete onboarding, reopen the terminal and run setup again.
+3. Setup installs the locked Node dependencies, including the Feishu SDK and QR code library. Sign in to the dedicated Codex environment. Banzi creates a workspace, a conversation and an Ego space for Old Ox. When you sign in to the local web page, check that the six digits in the system prompt match the ones on the page.
+4. Open **Chats**, select **Old Ox** and send a first task. Try “Prioritize these tasks and explain your choices. Reply to a customer today, submit a report tomorrow and organize files next week.” Add a follow-up in the same chat or hire another agent. You can do all of this in your browser.
+
+### CLI
+
+Pick one command at a time. On macOS use the startup script for initial live setup and .venv/bin/python afterwards.
+
+```sh
+python -B -X utf8 launch.py demo --lang en
+python -B -X utf8 launch.py check
+python -B -X utf8 launch.py setup --lang en
+python -B -X utf8 launch.py run --lang en
+```
+
+`check` inspects local dependencies. `setup` prepares a standalone installation. `run` starts a configured standalone installation. Add `--no-open` to skip opening the local UI. The service listens only on loopback. Use `--lang zh` or `--lang en` for server prompts and initial member setup. The browser remembers its own display language.
+
+</details>
+
+<details>
+<summary>Existing installations, upgrades and recovery</summary>
+
+| Your setup | How to start |
+| --- | --- |
+| Existing standalone installation | Finish pending work, stop the old service and back up its entire data folder. Extract the new code into a separate folder and start it under the same OS account. |
+| Original desktop installation | Keep your existing launcher, workspace, sign-in, Feishu bindings, Codex projects and Ego spaces. The standalone wizard exits when it detects the original installation marker and database. |
+
+**Never copy a live workspace or database into an extracted release or unpack this archive over an original desktop installation.** Database records can still point to the original files. This package excludes private team data, credentials, custom skills and local business extensions. Review the [upgrade checklist](docs/verification.md) before updating a desktop installation. Use only one active receiver per Feishu app.
+
+### After updating Codex
+
+All members use a verified local Codex installation. On Windows, Banzi prefers the registered app and checks its companion tools, even when an old executable remains on the search path. A missing companion triggers immediate discovery. If the old package is still intact, detection of a replacement can take about twenty seconds. Active tasks stay on their original process. Idle readers and new tasks can switch without changing existing chats, permissions, sign-in or system settings.
+
+Banzi does not download Codex or replay requests whose delivery is uncertain. If a query failed during an upgrade, retry it in the original chat after installation finishes. Run `python -B -X utf8 launch.py check` if Banzi cannot locate a complete installation.
+
+</details>
+
+## Standalone data and controls
 
 The standalone installer creates a SQLite database in the current OS user’s local `BanziCommunity` application data directory. The dedicated Codex home is `.codex-community`. Existing desktop chats and sidebar preferences stay intact. Tool permissions and browser availability depend on local settings.
 
