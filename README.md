@@ -157,14 +157,17 @@ python -B -X utf8 launch.py run --lang zh
 
 ## 独立安装的可选设置
 
-在 GitHub [提建议或反馈问题](https://github.com/banzi-ai/banzi/issues/new/choose)，也可以[查看版本更新](https://github.com/banzi-ai/banzi/releases)。请用虚构数据描述问题，不要上传真实聊天、账号、工作目录或密钥。以下环境变量可以按需配置。
+日常使用可以保留默认设置。需要自定义时，再配置下列环境变量。
 
 | 变量 | 用途 |
 | --- | --- |
 | BANZI_REPOSITORY | 默认使用 `banzi-ai/banzi`。如果自行维护分支，可以指定其他 `所有者/仓库名`，设为空字符串可隐藏链接 |
-| BANZI_SPONSOR | 班子自己的爱发电主页，格式为 `https://afdian.com/a/创作者标识` |
 | BANZI_FEISHU_AVATAR_BASE_URL | 可选的自有 HTTPS 头像目录，含 01.png 到 64.png。留空时自动使用 64 个内置头像的公开图片链接，新建老黄牛使用黄色工帽牛 |
 | BANZI_MODEL | 首次建班时从可用列表选择指定模型。留空采用 Codex 返回的默认选项 |
 | BANZI_DISCOVER_DESKTOP_SKILLS | 设为 `1` 可额外列出本机 `.codex/skills` 和 `.agents/skills` 下的已安装技能。绑定时复制，原件保持不变 |
 
-**请班子里的牛马吃顿好的。** 愿意支持维护的用户可以自愿赞助。免费用户拥有相同的社区功能。维护者核实爱发电账号后，可按 `.github/FUNDING.yml.example` 启用 GitHub 赞助按钮。
+## 一起改进班子
+
+如果班子帮你省了时间，欢迎在 GitHub 上点个 **Star**。还有什么活想交给牛马？来 [提建议或反馈问题](https://github.com/banzi-ai/banzi/issues/new/choose)，也可以[查看版本更新](https://github.com/banzi-ai/banzi/releases)。
+
+反馈时请用虚构示例，不要上传真实聊天、账号、工作目录或密钥。

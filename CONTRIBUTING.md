@@ -6,6 +6,18 @@
 
 Choose the bug or idea template in Issues. Include the platform, version, reproduction steps and impact with fictional examples. Keep pull requests focused. Update both languages, add regression tests and submit only material you have the right to license under MIT. Document dependency changes.
 
+## 赞助入口（仅维护者） · Sponsorship for maintainers
+
+普通用户无需配置赞助。维护者需先核实爱发电主页的归属，再分别设置以下入口。
+
+- 本机网页的「社区」菜单读取 `BANZI_SPONSOR`。只有填写有效格式的爱发电主页链接才会显示赞助入口，留空时隐藏。程序只检查网址格式，无法核实账号归属。
+- GitHub 仓库的赞助按钮单独配置。可参考 [FUNDING.yml 示例](.github/FUNDING.yml.example)，用已核实的链接创建 `.github/FUNDING.yml`。请勿发布占位地址。
+
+Users do not need to configure sponsorship. Maintainers should verify who owns the Afdian page before setting up either link.
+
+- The local **Community** menu reads `BANZI_SPONSOR`. Leave it empty to hide the link. Banzi checks the URL format only. It cannot verify account ownership.
+- Configure the GitHub **Sponsor** button separately. Use the [funding example](.github/FUNDING.yml.example) to create `.github/FUNDING.yml` with the verified URL. Never publish the placeholder.
+
 ## 本机检查 · Local checks
 
 在全新目录运行。Use a fresh checkout. The tests use synthetic data and a local HTTP loopback connection. No account or model request is required.

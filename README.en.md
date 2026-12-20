@@ -153,14 +153,17 @@ Review the [trial checklist](docs/verification.md) for tested behavior and remai
 
 ### Optional settings for standalone installations
 
-[Share ideas or report bugs](https://github.com/banzi-ai/banzi/issues/new/choose) and [check for releases](https://github.com/banzi-ai/banzi/releases). Use fictional examples. Never post real conversations, account details, workspace data or credentials.
+The defaults work for everyday use. Set these environment variables only if you want to customize your installation.
 
 | Variable | Purpose |
 | --- | --- |
 | BANZI_REPOSITORY | Defaults to `banzi-ai/banzi`. Forks can supply another `owner/repository` or set an empty string to hide the links |
-| BANZI_SPONSOR | Verified Banzi creator URL on afdian.com under /a/ |
 | BANZI_FEISHU_AVATAR_BASE_URL | Optional HTTPS directory with 01.png through 64.png. By default new Feishu apps use the public images for the 64 bundled portraits. Old Ox wears a yellow hard hat |
 | BANZI_MODEL | An available Codex model for initial setup. Defaults to a model returned by Codex |
 | BANZI_DISCOVER_DESKTOP_SKILLS | Set to `1` to list installed skills from `.codex/skills` and `.agents/skills`. Binding uses a copy. |
 
-**Treat the team to a snack.** Supporting Banzi on Afdian is completely optional. Everyone gets the same community features. The sponsor link stays hidden until a verified creator account is configured.
+## Help improve Banzi
+
+If Banzi saves you time, give it a **star** on GitHub. What else would you like your agents to do? [Share an idea or report a bug](https://github.com/banzi-ai/banzi/issues/new/choose), or [see what's new](https://github.com/banzi-ai/banzi/releases).
+
+Use fictional examples in reports. Never post real conversations, account details, workspace data or credentials.
