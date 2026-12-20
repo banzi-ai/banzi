@@ -2,7 +2,9 @@
 // Only generated delivery files and a local stand-in for Feishu's IM client.
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),vm=require('node:vm');
-const source=fs.readFileSync(path.join(__dirname,'feishu.cjs'),'utf8');
+const channelPath=require.resolve('../feishu.cjs');
+const source=fs.readFileSync(channelPath,'utf8');
+const channelRequire=require('node:module').createRequire(channelPath);
 const MB=1024*1024;
 async function fixture(t,{upload,reply}={}){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'banzi-doc-'));
@@ -34,7 +36,7 @@ async function fixture(t,{upload,reply}={}){
  const channel={connect:async()=>{},on:()=>{},rawClient:{im:{v1:im}},
   getAppInfo:async({userIdType})=>({ownerId:userIdType==='open_id'?'ou_test':'on_test'})};
  const mocks={'@larksuite/channel':{createLarkChannel:()=>channel},'node:readline':{createInterface:()=>({on(){}})}};
- const run=vm.compileFunction(source+'\nreturn run;',['require','process'])(n=>mocks[n]||require(n),{stdin:null});
+ const run=vm.compileFunction(source+'\nreturn run;',['require','process'])(n=>mocks[n]||channelRequire(n),{stdin:null});
  await run({cmd:'connect',app:{client_id:'cli_test',client_secret:'test',user_info:{open_id:'ou_test'}},principal:'on_test'});
  const send=(file,token='stable')=>run({cmd:'send',to:'ou_test',message:'om_source',chat:'oc_dm',file,token});
  return {dir,write,send,uploads,sent};

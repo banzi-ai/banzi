@@ -71,6 +71,8 @@ Use dedicated accounts and a small trusted Feishu audience. Check QR expiry, nam
 
 ## 本地自动化测试 · Automated checks
 
+从 GitHub 源码根目录运行以下命令。Run these commands from a source checkout containing `tests/`.
+
 Python 3.12+ and Node.js 22+. On macOS install requirements-macos.txt in a virtual environment first.
 
 ```sh

@@ -99,7 +99,7 @@ Demo mode uses simulated replies and disposable local storage. It cannot upload 
 
 ### First standalone setup
 
-We recommend Windows for this preview. Scripts are provided for Apple silicon Macs, but we haven’t tested them on a physical Mac. Review provider permissions, costs and data handling before connecting accounts. See the [trial checklist](docs/verification.md) for results by version.
+We recommend Windows for this preview. Scripts are provided for Apple silicon Macs, but we haven’t tested them on a physical Mac. Review provider permissions, costs and data handling before connecting accounts.
 
 1. Install Python 3.12, Node.js 22 with npm and a Codex CLI that supports app-server. Run the standalone setup command above in a fresh extraction. The Mac script installs keyring and cryptography inside a local `.venv`.
 2. Setup checks for Ego. If its CLI is missing, finish the installer from the [official download page](https://lite.ego.app/download), complete onboarding, reopen the terminal and run setup again.
@@ -129,7 +129,7 @@ python -B -X utf8 launch.py run --lang en
 | Existing standalone installation | Finish pending work, stop the old service and back up its entire data folder. Extract the new code into a separate folder and start it under the same OS account. |
 | Original desktop installation | Keep your existing launcher, workspace, sign-in, Feishu bindings, Codex projects and Ego spaces. The standalone wizard exits when it detects the original installation marker and database. |
 
-**Never copy a live workspace or database into an extracted release or unpack this archive over an original desktop installation.** Database records can still point to the original files. This package excludes private team data, credentials, custom skills and local business extensions. Review the [upgrade checklist](docs/verification.md) before updating a desktop installation. Use only one active receiver per Feishu app.
+**Never copy a live workspace or database into an extracted release or unpack this archive over an original desktop installation.** Database records can still point to the original files. This package excludes private team data, credentials, custom skills and local business extensions. Before upgrading a desktop installation, check dependencies and extensions, back up your data and keep the previous version for recovery. Use only one active receiver per Feishu app.
 
 ### After updating Codex
 
@@ -148,8 +148,6 @@ Banzi includes brief, operations, content-planning and data-analysis. It discove
 **When you connect Feishu, teammate access is enabled by default.** Each teammate has a separate conversation with each connected agent. The owner can review their history and work logs. Inform participants and check app visibility before binding. Set `BANZI_ALLOW_GUESTS=0` before startup for owner-only use. See [security notes](SECURITY.md) and [shared page setup](docs/browser.md).
 
 Stop Banzi before upgrades. Back up the full data directory and retain access to the same OS user and keys. Unpack into a new folder. Restore matching code and data together if rollback is needed. Never commit local state.
-
-Review the [trial checklist](docs/verification.md) for tested behavior and remaining live checks.
 
 ### Optional settings for standalone installations
 

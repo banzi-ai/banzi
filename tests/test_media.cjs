@@ -4,7 +4,9 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),vm=require('node:vm');
 const {Readable}=require('node:stream');
 const {setTimeout:wait}=require('node:timers/promises');
-const source=fs.readFileSync(path.join(__dirname,'feishu.cjs'),'utf8');
+const channelPath=require.resolve('../feishu.cjs');
+const source=fs.readFileSync(channelPath,'utf8');
+const channelRequire=require('node:module').createRequire(channelPath);
 const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/qZkAAAAASUVORK5CYII=','base64');
 const mp4=Buffer.from('000000186674797069736f6d0000020069736f6d6d703431','hex');
 const mov=Buffer.from('0000001466747970717420200000000071742020','hex');
@@ -39,7 +41,7 @@ async function setup(t,{get,list,dialogues=[],reply,upload,visible=()=>true,deta
    checkWhiteBlackList:async({data})=>({code:0,data:{user_visibility_list:data.user_ids.map(user_id=>({user_id,in_white_list:visible(user_id),in_black_list:black}))}})
   }}}}};
  const modules={'@larksuite/channel':{createLarkChannel:()=>channel},'node:readline':{createInterface:()=>({on(){}})}};
- const run=vm.compileFunction(source+'\nreturn run;',['require','process'])(n=>modules[n]||require(n),
+ const run=vm.compileFunction(source+'\nreturn run;',['require','process'])(n=>modules[n]||channelRequire(n),
   {env:{BANZI_ALLOW_GUESTS:'1'},stdin:null,stdout:{write:s=>events.push(JSON.parse(s))}});
  await run({cmd:'connect',principal:'on_self',app:{client_id:'cli_app',client_secret:'demo',user_info:{open_id:'ou_self'}},stage,dialogues});
  const push=(message_type,data,id='om_test')=>handlers.message({

@@ -20,7 +20,9 @@ Users do not need to configure sponsorship. Maintainers should verify who owns t
 
 ## 本机检查 · Local checks
 
-在全新目录运行。Use a fresh checkout. The tests use synthetic data and a local HTTP loopback connection. No account or model request is required.
+请在 GitHub 源码根目录运行。公开测试集中在 `tests/`，只用虚构数据和本机连接。真实账号、聊天导出、业务样本和现场排障脚本请留在仓库外。
+
+Run these commands from a fresh source checkout. The tests in `tests/` use synthetic data and local loopback connections. Keep real accounts, chat exports, business data and one-off diagnostic scripts outside the repository.
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund
@@ -33,6 +35,14 @@ python -B -X utf8 release.py --check
 macOS 先在独立 Python 环境安装 requirements-macos.txt。On macOS install requirements-macos.txt in a virtual environment first.
 
 ## 发布前 · Before release
+
+先看[发布检查清单](docs/verification.md)，确认各版本已验证的功能和仍需实机核对的项目。
+
+Review the [release checklist](docs/verification.md) for verified features and outstanding device checks.
+
+打包工具会检查源码和测试，安装包只包含 `MANIFEST` 中的文件。测试、GitHub 工作流和构建脚本留在源码仓库。
+
+The builder checks both the application and its tests. The installation ZIP contains only files in `MANIFEST`. Tests, GitHub workflows and the build script stay in the source repository.
 
 只维护这个源码目录。新用户安装和既有桌面升级共用同一份源文件与测试。用 `python -B -X utf8 release.py` 从干净的源码目录构建到 `dist/`。新文件需要先审查再加入 `MANIFEST`。已运行的安装目录、业务扩展、数据库和工作区均不用于构建。打包检查不能替代人工审查。
 

@@ -3,7 +3,9 @@ const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),vm=require('node:vm');
 const {Readable,PassThrough}=require('node:stream');
 const {setTimeout:wait}=require('node:timers/promises');
-const source=fs.readFileSync(path.join(__dirname,'feishu.cjs'),'utf8');
+const channelPath=require.resolve('../feishu.cjs');
+const source=fs.readFileSync(channelPath,'utf8');
+const channelRequire=require('node:module').createRequire(channelPath);
 const image=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/qZkAAAAASUVORK5CYII=','base64');
 const picture={tag:'img',image_key:'img_demo'};
 const file=(bytes=image)=>({getReadableStream:()=>Readable.from([bytes])});
@@ -22,7 +24,7 @@ async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadl
  let policy;
  const modules={'@larksuite/channel':{createLarkChannel:opts=>{policy=opts.policy;return channel}},'node:readline':{createInterface:()=>({on(){}})}};
  const load=vm.compileFunction(source+'\nreturn run;',['require','process','setTimeout']);
- const run=load(n=>modules[n]||require(n),{env,stdin:null,stdout:{write:s=>events.push(JSON.parse(s))}},
+ const run=load(n=>modules[n]||channelRequire(n),{env,stdin:null,stdout:{write:s=>events.push(JSON.parse(s))}},
   (fn,ms,...args)=>{timers?.push(ms);return setTimeout(fn,deadline??ms,...args)});
  await run({cmd:'connect',app:{client_id:'cli_test',client_secret:'test',user_info:{open_id:'ou_test'}},
   principal:'on_test',stage,dialogues});

@@ -7,7 +7,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const crypto = require('node:crypto').webcrypto;
 const path = require('node:path');
-const source = name => fs.readFileSync(path.join(__dirname,name),'utf8');
+const source = name => fs.readFileSync(path.join(__dirname,'..',name),'utf8');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
 class Node {

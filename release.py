@@ -9,7 +9,6 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent
 MANIFEST = """
-.github/FUNDING.yml.example .github/ISSUE_TEMPLATE/bug.yml .github/ISSUE_TEMPLATE/idea.yml .github/workflows/test.yml
 .gitignore CONTRIBUTING.md LICENSE README.en.md README.md SECURITY.md THIRD_PARTY.md
 Demo-Mac.command Demo-Windows.cmd Start-Mac.command Start-Windows.cmd requirements-macos.txt
 docs/browser.md docs/verification.md docs/en.png docs/zh.png
@@ -19,17 +18,27 @@ skills/brief/SKILL.md skills/content-planning/SKILL.md skills/data-analysis/SKIL
 avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format.js codex_runtime.py demo.py deputy.py
 desktop_steer.ps1 ego.mjs extensions.py feishu.cjs guest_config.py i18n.js index.html install.py isolation.py
 launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json protect.py
-register.cjs release.py reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
-skill_api.py skill_api_tool.py test_skill_api.py test_skill_api_tool.py
-test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
-test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py test_outgoing.cjs test_pair_window.py
-test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py
-test_unified_runtime.py test_unified_team.py test_unified_web.cjs test_unified_web.py
+register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
+skill_api.py skill_api_tool.py
 """.split()
 MANIFEST.extend(f"avatars/{i:02d}.png" for i in range(1, 65))
 MANIFEST.extend(
     f"docs/step-{language}-{i}.png" for language in ("zh", "en") for i in range(1, 4)
 )
+
+# Review these sources for publication, but keep them out of the installation.
+REPO_ONLY = """
+.github/FUNDING.yml.example .github/ISSUE_TEMPLATE/bug.yml .github/ISSUE_TEMPLATE/idea.yml .github/workflows/test.yml
+release.py INSTALL.md
+""".split()
+TEST_FILES = """
+__init__.py test_skill_api.py test_skill_api_tool.py
+test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
+test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py test_outgoing.cjs test_pair_window.py
+test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py
+test_unified_runtime.py test_unified_team.py test_unified_web.cjs test_unified_web.py
+""".split()
+REPO_ONLY.extend(f"tests/{name}" for name in TEST_FILES)
 PRIVATE = re.compile(
     r"(?i)(?:[A-Z]:[/\\](?:users|codex)[/\\]|[/]Users[/][^/]+/|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|cli_[A-Za-z0-9]{12,}|(?:ou|on|om|oc)_[0-9a-f]{18,}|sk-[a-z0-9_-]{25,}|gh[pousr]_[A-Za-z0-9]{28,}|BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
@@ -44,28 +53,32 @@ def source():
     require(
         not any(
             (ROOT / f).exists()
-            for f in (
-                ".安装标记",
-                "工作区",
-                ".private",
-                "desktop-rules.txt",
-                "shared_read.py",
-                "scoped_browser.py",
-                "metric_tool.py",
-                "skill_clients.py",
-                *(
-                    p.name
-                    for pattern in ("*_api.py", "*_worker.py")
-                    for p in ROOT.glob(pattern)
-                    if p.name not in MANIFEST
-                ),
-                "guest_browser.mjs",
-            )
+            for f in (".安装标记", "工作区", ".private", "desktop-rules.txt")
         ),
         "use a clean source checkout",
     )
+    reviewed = set(MANIFEST + REPO_ONLY)
+    require(
+        all(
+            p.name in reviewed
+            for p in ROOT.iterdir()
+            if p.suffix.lower() in {".py", ".js", ".mjs", ".cjs", ".ps1", ".cmd", ".command"}
+        ),
+        "unreviewed script in source",
+    )
+    require(
+        all(
+            path.name in TEST_FILES or path.name == "__pycache__"
+            for path in (ROOT / "tests").iterdir()
+        ),
+        "unreviewed file in tests",
+    )
+    require(
+        not any(rel.startswith(("tests/", "test_", ".github/")) for rel in MANIFEST),
+        "development files in installation",
+    )
     payload = {}
-    for rel in sorted(MANIFEST):
+    for rel in sorted(MANIFEST + REPO_ONLY):
         p = ROOT / rel
         require(
             p.is_file()
@@ -118,7 +131,7 @@ def source():
                 and item["integrity"].startswith("sha512-"),
                 "dependencies",
             )
-    return "Banzi-Community-" + version, payload
+    return "Banzi-Community-" + version, {k: payload[k] for k in sorted(MANIFEST)}
 
 
 def main():

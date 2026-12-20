@@ -3,7 +3,7 @@
 // run unchanged. No OS clipboard, web server, or real conversation is accessed.
 const {test}=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const src=['i18n.js','ui.js'].map(f=>fs.readFileSync(path.join(__dirname,f),'utf8')).join('\n');
+const src=['i18n.js','ui.js'].map(f=>fs.readFileSync(path.join(__dirname,'..',f),'utf8')).join('\n');
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const image={name:'',type:'image/png',size:100};
 const pdf={name:'文档.pdf',type:'application/pdf',size:30};

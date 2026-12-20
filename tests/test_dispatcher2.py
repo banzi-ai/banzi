@@ -348,10 +348,10 @@ class DispatcherTest(TestCase):
         names = ["one.mp4", "two.mp4", "three.mp4"]
         for name in names:
             (workspace / "交付" / name).write_bytes(b"example")
-        report = "样片完成\n[本机原片](" + source.as_posix() + ")。旧工程需要核对。"
+        report = "示例文件已生成\n[本机原片](" + source.as_posix() + ")。请核对附件。"
         self.finish(c, report + "".join("\n交付文件：" + name for name in names))
         self.assertEqual(len(self.sent()), 5)
-        self.assertEqual(self.sent()[1]["text"], "样片完成\n（本机链接已省略）。旧工程需要核对。")
+        self.assertEqual(self.sent()[1]["text"], "示例文件已生成\n（本机链接已省略）。请核对附件。")
         self.assertEqual([Path(row["file"]).name for row in self.sent()[2:]], names)
         self.assertTrue(all(row["message"] == "om_1" and row["to"] == "ou_A"
                             for row in self.sent()))
@@ -420,8 +420,8 @@ class DispatcherTest(TestCase):
             self.assertEqual(owner("summary", user=user)["items"], logged)
             self.assertEqual(owner("history", conversation=conversation)["items"], history)
 
-        owner("view-name", conversation=conversation, name="  林老师  ")
-        check("林老师", "林老师")
+        owner("view-name", conversation=conversation, name="  示例备注  ")
+        check("示例备注", "示例备注")
         self.assertEqual(self.team.get()["people"][chat["uid"]]["name"], "Guest A")
         with patch.object(self.app, "roles", ("owner", "management")):
             for role in ("management", "guest", None):
@@ -429,7 +429,7 @@ class DispatcherTest(TestCase):
                     self.app.handle(role, "view-name", dict(
                         mid="deputy", conversation=conversation, name="未经允许的更改"
                     ))
-        check("林老师", "林老师")
+        check("示例备注", "示例备注")
         owner("view-name", conversation=conversation, name="")
         check("Guest A", "")
 

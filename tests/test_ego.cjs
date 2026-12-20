@@ -7,7 +7,7 @@ const id = 7;
 const read = {url:'https://reports.example.org/team', selector:'#orders'};
 const entry = {id, name, ownership:'user'};
 const request = {name, id, read};
-const run = async (...args) => (await import('./ego.mjs')).run(...args);
+const run = async (...args) => (await import('../ego.mjs')).run(...args);
 
 function fixture(options={}) {
   let spaces = options.spaces || [entry];

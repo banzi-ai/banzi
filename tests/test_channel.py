@@ -20,7 +20,7 @@ class AvatarTest(TestCase):
     def test_published_presets_cover_every_portrait(self):
         import json
         from pathlib import Path
-        base = Path(__file__).resolve().parent
+        base = Path(__file__).resolve().parents[1]
         portraits = json.loads((base / "avatars.json").read_text("utf8"))
         self.assertEqual(len(portraits), 64)
         self.assertEqual(sum(a["kind"] == "牛" for a in portraits), 32)

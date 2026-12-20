@@ -233,7 +233,7 @@ class UnifiedBridgeTest(TestCase):
             self.assertEqual(call.kwargs["confirmedRevision"], "new text")
 
     def test_every_desktop_avatar_resolves_to_its_original_artwork(self):
-        base = Path(__file__).resolve().parent
+        base = Path(__file__).resolve().parents[1]
         urls = json.loads((base / "feishu-avatars.json").read_text("utf8"))
         self.assertEqual(len(settings.DESKTOP_AVATARS), 64)
         self.assertEqual(set(settings.DESKTOP_AVATARS.values()), set(urls))

@@ -2,7 +2,9 @@
 // Real send path with the SDK, stdin and all delivery endpoints stubbed.
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const source=fs.readFileSync(path.join(__dirname,'feishu.cjs'),'utf8');
+const channelPath=require.resolve('../feishu.cjs');
+const source=fs.readFileSync(channelPath,'utf8');
+const channelRequire=require('node:module').createRequire(channelPath);
 
 async function fixture(outcome,env={}){
  const calls=[];
@@ -17,7 +19,7 @@ async function fixture(outcome,env={}){
     code:0,data:{user_visibility_list:data.user_ids.map(user_id=>({user_id,in_black_list:true}))}
    })}}}}};
  const modules={'@larksuite/channel':{createLarkChannel:()=>channel},'node:readline':{createInterface:()=>({on(){}})}};
- const run=vm.compileFunction(source+'\nreturn run;',['require','process'])(n=>modules[n]||require(n),{env,stdin:null});
+ const run=vm.compileFunction(source+'\nreturn run;',['require','process'])(n=>modules[n]||channelRequire(n),{env,stdin:null});
  await run({cmd:'connect',principal:'on_self',app:{client_id:'cli_demo',client_secret:'test',user_info:{open_id:'ou_self'}}});
  const send=(text,overrides={})=>run({cmd:'send',text,to:'ou_self',message:'om_origin',chat:'oc_dm',token:'stable',...overrides});
  return {send,calls};

@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 const name = 'Helper · a1b2c3';
 const entry = {name, id: 7, ownership: 'user'};
-const run = async (...args) => (await import('./ego.mjs')).run(...args);
+const run = async (...args) => (await import('../ego.mjs')).run(...args);
 
 test('desktop spaces follow the unique full binding, never allow a community read', async () => {
   let spaces = [entry];
@@ -36,7 +36,7 @@ test('desktop spaces follow the unique full binding, never allow a community rea
 });
 
 test('management claims live ID 0 and never inspects tabs when the binding changed during claim', async () => {
-  const source = fs.readFileSync(path.join(__dirname, 'manager.mjs'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname,'..', 'manager.mjs'), 'utf8');
   const runManager = vm.compileFunction('return (async()=>{' + source + '})()', ['info','listTaskSpaces','claimTaskSpace']);
   const info = [name,0,'test',1234];
   const returned = [];
@@ -74,7 +74,7 @@ test('new desktop space is checked before and after returning every tab', async 
 });
 
 test('both registration modes keep create-only and SDK expiry', async () => {
-  const source = fs.readFileSync(path.join(__dirname, 'register.cjs'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname,'..', 'register.cjs'), 'utf8');
   const load = vm.compileFunction(source + '\nreturn register;', ['module','process']);
   for (const [desktop, expected] of [['0', 'banzi'], ['1', 'studio-dm']]) {
     const register = load({}, {env:{BANZI_DESKTOP:desktop}});
