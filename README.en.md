@@ -5,7 +5,9 @@ Let every worker share in the benefits of AI.
 
 [简体中文](README.md) · [MIT License](LICENSE) · [Issues and ideas](https://github.com/banzi-ai/banzi/issues/new/choose) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
-Run an AI team on your computer. As the **owner**, you lead the team, and **Old Ox** helps you hire AI agents. Assign tasks, exchange files and check the work log in your browser. You can also connect Feishu so **teammates** can chat with selected agents.
+Run an AI team on your computer. As the **owner**, you lead the team, and **Old Ox** helps you hire AI agents. Assign tasks, exchange files and check the work log in your browser.
+
+**Connect Feishu to assign tasks and get reports on your phone.** Keep Banzi running on your computer so you and your **teammates** can message your agents directly in Feishu. When the work is done, the agent reports back in the same chat.
 
 ## Install with one prompt
 
