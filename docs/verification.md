@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.19 | 使用合成数据检查中英文协作指引、已有成员升级、新成员首次建会话和重复启动。检查班友资料隔离，协作名单排除自己、已撤权和离岗成员。 |
 | 班子 Banzi 0.2.0-alpha.18 | Windows 上 157 项 Python 测试、110 项 Node.js 测试通过。中英文演示都完成了找老黄牛招聘和给新成员发送任务。在独立的测试目录中，不接入飞书，使用真实 Codex app-server、Ego 空间和本地模拟模型，验证了网页收发、附件、改岗及重启后恢复原会话和文件。本次没有实测 Mac 安装或飞书收发。 |
 | 班子 Banzi 0.2.0-alpha.17 | 在 Windows 上全新解压，156 项 Python 测试和 109 项 Node.js 测试共 265 项通过。中英文演示均核对了初始成员、头像和改岗。重新打包的 SHA-256 与原包相同。另在原 Windows 桌面环境完成备份和空闲升级，核对了网页、已有飞书连接、会话和工具。 |
 | 班子 Banzi 0.2.0-alpha.4 | 中英文离线演示检查了招聘模板、桌面和手机布局及多选技能。桌面模拟测试核验了首次对话指引、空选、重复与失效技能。未在真实团队试招。 |
@@ -40,6 +41,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.19** uses synthetic fixtures to check both languages, existing agents, new hires and repeated startup. Tests check teammate isolation and exclude the agent itself, revoked chats and retired members from the collaboration directory.
 
 **Banzi 0.2.0-alpha.18** passed 157 Python tests and 110 Node.js tests on Windows. Both language demos covered hiring through Old Ox and sending a task to a new agent. In an isolated Windows profile without Feishu, we tested the web app with Codex app-server, a dedicated Ego space and a simulated local model. Checks covered messages, attachments, changing a role and recovering the conversation and files after restart. We did not test on a physical Mac or exchange live Feishu messages in this round.
 

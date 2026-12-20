@@ -49,6 +49,8 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 
 ## 招聘牛马
 
+**班内协作默认开启。** 现有成员和新招的牛马都可以按分工直接找其他成员帮忙。例如，写周报的成员可以请数据分析师复核数字，再把结果整理好回复你。联系成员无需逐次确认。只传递本次任务需要的信息，沿用发起人的权限和原有会话隔离。
+
 ### 找老黄牛招（推荐）
 
 在侧栏点击「招聘牛马」→「找老黄牛招」，在对话框里把模板中的业务、具体工作和成果换成自己的需求，再发送。老黄牛会帮你定岗位、选类型、配技能。已有草稿时，可点「插入招聘模板」，原文会保留。
@@ -82,7 +84,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 <details>
 <summary>自己下载安装或试用离线演示</summary>
 
-### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.18/Banzi-Community-0.2.0-alpha.18.zip)
+### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.19/Banzi-Community-0.2.0-alpha.19.zip)
 
 解压到新目录。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。
 

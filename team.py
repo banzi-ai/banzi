@@ -20,6 +20,14 @@ from settings import is_guest_enabled, skill_home, tr
 BASE = Path(__file__).resolve().parent
 GUIDES = BASE / "guides"
 
+TEAM_HELP = (
+    "班内协作已获长期授权。执行当前任务时，可直接请其他成员协助，无需另行授权。"
+    "只转交必要信息，沿用发起人的权限和任务范围。接单成员负责跟进、核实并在原会话回复。",
+    "For the current task, ask other members directly for help without additional approval. "
+    "Share only what is needed and keep the requester's scope and permissions. "
+    "The receiving agent follows up, checks the result and replies in the original chat.",
+)
+
 
 def sender_name(value):
     if (
@@ -789,6 +797,29 @@ class Team:
         )
         return path
 
+    def refresh_collaboration(self):
+        """Migrate the old desktop directory line without regenerating user instructions."""
+        replacements = {
+            "需要协作时先获得用户授权。": TEAM_HELP[0],
+            "本项目协作原对话，仅经本人授权联系。": TEAM_HELP[0],
+            "Only contact another member with user authorization.": TEAM_HELP[1],
+        }
+        with self.lock:
+            t = self.get()
+            for c in t["chats"].values():
+                if (c["uid"] != "owner" or c["cid"] in t["revoked"]
+                        or t["members"][c["member"]].get("retired")):
+                    continue
+                cwd = self.check_path(c)
+                path = cwd / "AGENTS.md"
+                if not path.is_file():
+                    continue
+                content = allowed(cwd, path).read_text("utf8")
+                lines = content.split("\n")
+                updated = "\n".join(replacements.get(line, line) for line in lines)
+                if updated != content:
+                    atomic(path, updated)
+
     def guide(self, m, c):
         cwd = self.check_path(c)
         files = [s for s in m["business"].values() if Path(s).is_file()]
@@ -839,8 +870,8 @@ class Team:
             ),
             str(personal),
             tr(
-                "按提问语言回答。仅在当前会话范围处理用户明确要求的任务。",
-                "Reply in the user’s language. Work only on the requested task within this conversation.",
+                "按提问语言回答。只处理当前发起人委托的任务。",
+                "Reply in the user’s language. Work only on the current requester's task.",
             ),
             tr(
                 "仅按需读取本成员绑定的技能。",
@@ -885,18 +916,15 @@ class Team:
                         + str(BASE / "维护.md")
                         + "。收到带有管理计划请求的消息时，只返回计划，禁止通过命令或网页重复执行。"
                     )
-            body.append(
-                tr(
-                    "需要协作时先获得用户授权。",
-                    "Only contact another member with user authorization.",
-                )
-            )
+            body.append(tr(*TEAM_HELP))
             for x in team["chats"].values():
                 if (
                     x["uid"] == "owner"
                     and x.get("thread")
                     and x["member"] != m["id"]
                     and x["cid"] not in team["revoked"]
+                    and not team["members"][x["member"]].get("retired")
+                    and team["members"][x["member"]].get("ready")
                 ):
                     body.append(
                         team["members"][x["member"]]["name"]
@@ -908,6 +936,14 @@ class Team:
                 tr(
                     "仅使用本会话的资料和已分配工具，禁止查看其他会话、凭据或更改团队配置。",
                     "Use only this workspace and assigned tools. Never inspect other chats or credentials or change team settings.",
+                )
+            )
+            body.append(
+                tr(
+                    "可通过本会话已分配的协作工具直接请求班内帮助，无需另行授权。"
+                    "只传递任务所需信息，保持原发起人和权限范围不变。",
+                    "Use the collaboration tools assigned to this chat to request help from the team "
+                    "without additional approval. Share only what is needed within the original requester's scope.",
                 )
             )
             if c.get("pages"):

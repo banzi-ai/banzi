@@ -49,6 +49,8 @@ Select one of the new agents in the sidebar and send the message below. The exam
 
 ## Building your team
 
+**Team members can ask each other for help by default.** For example, an agent drafting your weekly report can ask an analyst to check the figures and then reply to you. Existing and new agents can coordinate without asking for permission each time. They share only what the task needs and keep the original requester's permissions and chat boundaries.
+
 **We recommend asking Old Ox.** Select **Hire an agent** in the sidebar, then **Ask Old Ox to hire**. Fill in the field, task and outcome in the editable template before sending. Old Ox will choose a role, agent type and skills. If you have an unsent draft, **Insert hiring template** keeps your original text.
 
 **Hire manually.** In the same dialog, enter the name, role and responsibilities. Choose Ox for execution or Horse for planning. Pick the avatar, model and reasoning effort. Select any installed skills before clicking **Confirm hire** to make them available in the first conversation. You can change the selection later in the profile.
@@ -74,7 +76,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.18/Banzi-Community-0.2.0-alpha.18.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.19/Banzi-Community-0.2.0-alpha.19.zip)
 
 Extract into an empty folder. Choose **Demo** to explore the interface or **Standalone setup** for real tasks.
 

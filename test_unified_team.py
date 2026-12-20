@@ -124,6 +124,136 @@ class Upgrade(TestCase):
             self.assertIn(str(team.GUIDES / name / "SKILL.md"), note)
         self.assertNotIn("\n", note.strip())
 
+    def _hire_editor(self, name):
+        card = dict(
+            name=name, role="Editor", kind="牛", avatar="56", duty="Review notes",
+            model="demo", effort="medium",
+        )
+        return self.t.hire(card)
+
+    def _guide(self, chat):
+        return (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
+
+    def test_owner_guides_allow_direct_help_on_upgrade_and_first_hire(self):
+        _, original = self.existing()
+        owners = [original]
+        create = self.api.create
+        first_guides = {}
+
+        def capture(member, chat):
+            # Read the initial guide before the post-hire sync can rewrite it.
+            first_guides[chat["cid"]] = self._guide(chat)
+            return create(member, chat)
+
+        for lang, name, direct, approval, obsolete in (
+            ("zh", "Finch", "可直接请其他成员协助", "无需另行授权", "需要协作时先获得用户授权"),
+            ("en", "Pine", "ask other members directly", "without additional approval",
+             "only contact another member with user authorization"),
+        ):
+            with self.subTest(lang=lang), patch.dict(os.environ, BANZI_LANG=lang):
+                def check_guide(chat, guide):
+                    self.assertIn(direct, guide.lower())
+                    self.assertIn(approval, guide.lower())
+                    self.assertNotIn(obsolete, guide.lower())
+                    others = [c for c in owners if c["cid"] != chat["cid"]]
+                    self.assertEqual(guide.count("codex://threads/"), len(others))
+                    for other in others:
+                        self.assertIn("codex://threads/" + other["thread"], guide)
+
+                with patch.object(self.api, "create", side_effect=capture) as start:
+                    mid = self._hire_editor(name)
+                    start.assert_called_once()
+                new = self.t.get()["chats"]["owner:" + mid]
+                owners.append(new)
+                check_guide(new, first_guides[new["cid"]])
+                for chat in owners:
+                    check_guide(chat, self._guide(chat))
+                # An existing workspace must pick up the policy again on startup.
+                team.atomic(Path(original["cwd"]) / "AGENTS.md", obsolete)
+                self.t.setup()
+                check_guide(original, self._guide(original))
+                self.assertEqual(self.t.get()["chats"][original["cid"]], original)
+
+    def test_owner_help_excludes_revoked_retired_and_teammate_threads(self):
+        _, original = self.existing()
+        active, revoked, retired = [self._hire_editor(n) for n in ("Finch", "Pine", "Lark")]
+        t = self.t.get()
+        uid = "a" * 64
+        t["people"][uid] = dict(name="Guest")
+        guest = self.t.chat(t, t["members"][active], uid)
+        t["revoked"].append("owner:" + revoked)
+        t["members"][retired]["retired"] = True
+        self.t.save(t)
+        other = t["chats"]["owner:" + active]
+        for lang in ("zh", "en"):
+            with self.subTest(lang=lang), patch.dict(os.environ, BANZI_LANG=lang):
+                self.t.sync()
+                for owner, peer in ((original, other), (other, original)):
+                    guide = self._guide(owner)
+                    self.assertEqual(guide.count("codex://threads/"), 1)
+                    self.assertIn("codex://threads/" + peer["thread"], guide)
+                    self.assertNotIn(guest["thread"], guide)
+
+    def test_teammate_guide_keeps_owner_collaboration_private(self):
+        self.existing()
+        mid = self._hire_editor("Finch")
+        t = self.t.get()
+        uid = "a" * 64
+        t["people"][uid] = dict(name="Guest")
+        guest = self.t.chat(t, t["members"][mid], uid)
+        for lang, warning in (("zh", "禁止查看其他会话"), ("en", "Never inspect other chats")):
+            with self.subTest(lang=lang), patch.dict(os.environ, BANZI_LANG=lang):
+                self.t.sync()
+                isolated = self._guide(guest)
+                self.assertIn(warning, isolated)
+                self.assertIn(
+                    "无需另行授权" if lang == "zh" else "without additional approval", isolated
+                )
+                self.assertNotIn("codex://threads/", isolated)
+                self.assertNotIn("可直接请其他成员协助", isolated)
+                self.assertNotIn("ask other members directly", isolated.lower())
+                for chat in t["chats"].values():
+                    if chat["uid"] == "owner":
+                        self.assertNotIn(chat["thread"], isolated)
+                        self.assertNotIn(chat["cwd"], isolated)
+
+    def test_refresh_collaboration_migrates_only_old_owner_lines_once(self):
+        _, original = self.existing()
+        current, english, revoked, retired = [
+            self._hire_editor(name) for name in ("Finch", "Pine", "Lark", "Maple")
+        ]
+        t = self.t.get()
+        uid = "a" * 64
+        t["people"][uid] = dict(name="Guest")
+        guest = self.t.chat(t, t["members"][current], uid)
+        t["revoked"].append("owner:" + revoked)
+        t["members"][retired]["retired"] = True
+        self.t.save(t)
+        chats = t["chats"]
+        old = "需要协作时先获得用户授权。"
+        expected = {}
+        for chat, previous, replacement in (
+            (original, "本项目协作原对话，仅经本人授权联系。", team.TEAM_HELP[0]),
+            (chats["owner:" + current], old, team.TEAM_HELP[0]),
+            (chats["owner:" + english], "Only contact another member with user authorization.",
+             team.TEAM_HELP[1]),
+            (chats["owner:" + revoked], old, old),
+            (chats["owner:" + retired], old, old),
+            (guest, old, old),
+        ):
+            path = Path(chat["cwd"]) / "AGENTS.md"
+            # User-authored paragraphs can quote an old rule. Preserve them verbatim.
+            header = f"# 保留自定义说明\n\nQuoted: {previous}\n"
+            footer = "\n\n- Keep my workflow.  \n"
+            team.atomic(path, header + previous + footer)
+            expected[path] = header + replacement + footer
+        self.t.refresh_collaboration()
+        for path, content in expected.items():
+            self.assertEqual(path.read_text("utf8"), content)
+        with patch.object(team, "atomic", side_effect=AssertionError("redundant write")):
+            self.t.refresh_collaboration()
+        self.assertEqual(self.t.get(), t)
+
     def test_management_uses_current_space_including_zero_without_changing_saved_grants(self):
         before, _ = self.existing()
         self.ego.side_effect = None

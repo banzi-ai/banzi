@@ -649,6 +649,7 @@ def main():
         ensure(team.get()["members"], "尚未初始化")
         team.verify_workspace(team.get())
         with listen(team, settings.DESKTOP_PORT) as http:
+            team.refresh_collaboration()
             server = http.app
             for func in (server.d.service, server.f.listener, team.watch_records):
                 threading.Thread(target=func, daemon=True).start()

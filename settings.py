@@ -7,7 +7,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-VERSION = "0.2.0-alpha.18"
+VERSION = "0.2.0-alpha.19"
 
 
 PORT = 17831
