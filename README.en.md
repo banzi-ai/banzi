@@ -9,6 +9,10 @@ Run an AI team on your computer. As the **owner**, you lead the team, and **Old 
 
 **Connect Feishu to assign tasks and get reports on your phone.** Keep Banzi running on your computer so you and your **teammates** can message your agents directly in Feishu. When the work is done, the agent reports back in the same chat.
 
+> **Banzi currently supports only Codex, Ego Browser and Feishu.** Agents run tasks in Codex and use Ego Browser to interact with websites. Feishu is optional. You can assign tasks and read reports directly in the Banzi web app.
+>
+> We plan to support more AI agents, browsers and messaging apps in future releases.
+
 ## Install with one prompt
 
 Open **Codex** on your computer and send this message.
