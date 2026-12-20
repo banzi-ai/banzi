@@ -1,6 +1,6 @@
 # 第三方组件 · Third-party components
 
-本包提供班子源码、原创示例头像和合成测试。第三方客户端、运行时、依赖包、用户资料与私有业务技能均未随附。MIT 许可只覆盖本项目有权授权的内容。重新分发依赖或制作内置运行时的安装包前，请核实对应版本的许可和通知要求。
+班子提供程序源码和原创示例头像，合成测试保留在 GitHub 源码中。第三方客户端、运行时、依赖包、用户资料与私有业务技能均未随附。MIT 许可只覆盖本项目有权授权的内容。重新分发依赖或制作内置运行时的安装包前，请核实对应版本的许可和通知要求。
 
 This source archive does not bundle clients, runtimes, third-party dependency trees, personal data or private skills. Review the licenses and notices for each exact version before distributing binaries that include dependencies.
 

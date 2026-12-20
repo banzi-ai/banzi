@@ -36,10 +36,10 @@ auth.json
 *.zip
 *.tar.gz
 # Keep local samples and diagnostics out of published test sources.
-/tests/*
-!/tests/__init__.py
-!/tests/test_*.py
-!/tests/test_*.cjs
+/app/tests/*
+!/app/tests/__init__.py
+!/app/tests/test_*.py
+!/app/tests/test_*.cjs
 .安装标记
 desktop-rules.txt
 shared_read.py
@@ -49,15 +49,18 @@ skill_clients.py
 # Optional adapters and local automation
 *_api.py
 !/skill_api.py
-!/tests/test_skill_api.py
+!/app/skill_api.py
+!/app/tests/test_skill_api.py
 *_projects.py
 *_upload.mjs
 *_bridge.mjs
 *_bridge.py
-!/tests/test_unified_bridge.py
+!/app/tests/test_unified_bridge.py
 *_worker.py
 guest_browser.mjs
 readonly_python/
 /skills/member-*/
 /skills/banzi-*/
+/app/skills/member-*/
+/app/skills/banzi-*/
 维护.md

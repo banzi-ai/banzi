@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        请移除密钥、账号、聊天、二维码和个人路径。安全问题请按 SECURITY.md 私下报告。
-        Omit credentials, account IDs, messages, QR codes and personal paths. Follow SECURITY.md for private reports.
+        请移除密钥、账号、聊天、二维码和个人路径。安全问题请按 docs/SECURITY.md 私下报告。
+        Omit credentials, account IDs, messages, QR codes and personal paths. Follow docs/SECURITY.md for private reports.
   - type: input
     id: version
     attributes:

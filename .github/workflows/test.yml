@@ -22,9 +22,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: python -m pip install -r requirements-macos.txt
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: python -B -X utf8 -m unittest discover -v
-      - run: npm test
-      - run: node --check ego.mjs
-      - run: python -B -X utf8 release.py --check
+      - run: python -m pip install -r app/requirements-macos.txt
+      - run: npm --prefix app ci --ignore-scripts --no-audit --no-fund
+      - run: python -B -X utf8 -m unittest discover -s app -v
+      - run: npm --prefix app test
+      - run: node --check app/ego.mjs
+      - run: python -B -X utf8 tools/release.py --check

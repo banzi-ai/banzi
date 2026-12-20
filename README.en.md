@@ -3,7 +3,7 @@
 **No Banzi, no work.**  
 Let every worker share in the benefits of AI.
 
-[简体中文](README.md) · [MIT License](LICENSE) · [Issues and ideas](https://github.com/banzi-ai/banzi/issues/new/choose) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[简体中文](README.md) · [MIT License](LICENSE) · [Issues and ideas](https://github.com/banzi-ai/banzi/issues/new/choose) · [Contributing](docs/CONTRIBUTING.md) · [Security](docs/SECURITY.md)
 
 Run an AI team on your computer. As the **owner**, you lead the team, and **Old Ox** helps you hire AI agents. Assign tasks, exchange files and check the work log in your browser.
 
@@ -80,7 +80,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 
 ### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.19/Banzi-Community-0.2.0-alpha.19.zip)
 
-Extract into an empty folder. Choose **Demo** to explore the interface or **Standalone setup** for real tasks.
+Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
 ### Offline demo
 
@@ -145,7 +145,7 @@ The standalone installer creates a SQLite database in the current OS user’s lo
 
 Banzi includes brief, operations, content-planning and data-analysis. It discovers skills under `.codex-community/skills` and copies chosen skills to `imported-skills`. Import only reviewed, trusted folders without secrets.
 
-**When you connect Feishu, teammate access is enabled by default.** Each teammate has a separate conversation with each connected agent. The owner can review their history and work logs. Inform participants and check app visibility before binding. Set `BANZI_ALLOW_GUESTS=0` before startup for owner-only use. See [security notes](SECURITY.md) and [shared page setup](docs/browser.md).
+**When you connect Feishu, teammate access is enabled by default.** Each teammate has a separate conversation with each connected agent. The owner can review their history and work logs. Inform participants and check app visibility before binding. Set `BANZI_ALLOW_GUESTS=0` before startup for owner-only use. See [security notes](docs/SECURITY.md) and [shared page setup](docs/browser.md).
 
 Stop Banzi before upgrades. Back up the full data directory and retain access to the same OS user and keys. Unpack into a new folder. Restore matching code and data together if rollback is needed. Never commit local state.
 

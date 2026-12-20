@@ -4,14 +4,22 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import posixpath
 import re
 from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = """
-.gitignore CONTRIBUTING.md LICENSE README.en.md README.md SECURITY.md THIRD_PARTY.md
-Demo-Mac.command Demo-Windows.cmd Start-Mac.command Start-Windows.cmd requirements-macos.txt
+.gitignore LICENSE README.en.md README.md docs/CONTRIBUTING.md docs/SECURITY.md
 docs/browser.md docs/verification.md docs/en.png docs/zh.png
+""".split()
+MANIFEST.extend(
+    f"docs/step-{language}-{i}.png" for language in ("zh", "en") for i in range(1, 4)
+)
+
+# Application files keep their relative paths in both source and installed copies.
+APP_FILES = """
+Demo-Mac.command Demo-Windows.cmd Start-Mac.command Start-Windows.cmd requirements-macos.txt THIRD_PARTY.md
 guides/banzi-common/SKILL.md guides/banzi-common/牛.md guides/banzi-common/马.md
 guides/banzi-skill-management/SKILL.md guides/banzi-team-operations/SKILL.md guides/ego.md
 skills/brief/SKILL.md skills/content-planning/SKILL.md skills/data-analysis/SKILL.md skills/operations/SKILL.md
@@ -21,15 +29,13 @@ launch.py login.py manager.mjs messages.py native.py operations.py package-lock.
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
 skill_api.py skill_api_tool.py
 """.split()
-MANIFEST.extend(f"avatars/{i:02d}.png" for i in range(1, 65))
-MANIFEST.extend(
-    f"docs/step-{language}-{i}.png" for language in ("zh", "en") for i in range(1, 4)
-)
+APP_FILES.extend(f"avatars/{i:02d}.png" for i in range(1, 65))
+MANIFEST.extend(f"app/{name}" for name in APP_FILES)
 
 # Review these sources for publication, but keep them out of the installation.
 REPO_ONLY = """
 .github/FUNDING.yml.example .github/ISSUE_TEMPLATE/bug.yml .github/ISSUE_TEMPLATE/idea.yml .github/workflows/test.yml
-release.py INSTALL.md
+tools/release.py INSTALL.md
 """.split()
 TEST_FILES = """
 __init__.py test_skill_api.py test_skill_api_tool.py
@@ -38,7 +44,7 @@ test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py te
 test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py
 test_unified_runtime.py test_unified_team.py test_unified_web.cjs test_unified_web.py
 """.split()
-REPO_ONLY.extend(f"tests/{name}" for name in TEST_FILES)
+REPO_ONLY.extend(f"app/tests/{name}" for name in TEST_FILES)
 PRIVATE = re.compile(
     r"(?i)(?:[A-Z]:[/\\](?:users|codex)[/\\]|[/]Users[/][^/]+/|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}|cli_[A-Za-z0-9]{12,}|(?:ou|on|om|oc)_[0-9a-f]{18,}|sk-[a-z0-9_-]{25,}|gh[pousr]_[A-Za-z0-9]{28,}|BEGIN [A-Z ]*PRIVATE KEY-----)"
 )
@@ -52,7 +58,8 @@ def require(ok, name):
 def source():
     require(
         not any(
-            (ROOT / f).exists()
+            (directory / f).exists()
+            for directory in (ROOT, ROOT / "app")
             for f in (".安装标记", "工作区", ".private", "desktop-rules.txt")
         ),
         "use a clean source checkout",
@@ -60,8 +67,9 @@ def source():
     reviewed = set(MANIFEST + REPO_ONLY)
     require(
         all(
-            p.name in reviewed
-            for p in ROOT.iterdir()
+            p.relative_to(ROOT).as_posix() in reviewed
+            for directory in (ROOT, ROOT / "app", ROOT / "tools")
+            for p in directory.iterdir()
             if p.suffix.lower() in {".py", ".js", ".mjs", ".cjs", ".ps1", ".cmd", ".command"}
         ),
         "unreviewed script in source",
@@ -69,24 +77,23 @@ def source():
     require(
         all(
             path.name in TEST_FILES or path.name == "__pycache__"
-            for path in (ROOT / "tests").iterdir()
+            for path in (ROOT / "app" / "tests").iterdir()
         ),
         "unreviewed file in tests",
     )
+    require(len(reviewed) == len(MANIFEST) + len(REPO_ONLY), "duplicate source")
+    # The ZIP still opens directly on the launchers, even from a source checkout.
+    targets = {rel: rel.removeprefix("app/") for rel in MANIFEST}
+    installed = set(targets.values())
+    require(len(installed) == len(targets), "duplicate installation path")
     require(
-        not any(rel.startswith(("tests/", "test_", ".github/")) for rel in MANIFEST),
+        not any(path.startswith(("tests/", "test_", ".github/", "tools/")) for path in installed),
         "development files in installation",
     )
     payload = {}
     for rel in sorted(MANIFEST + REPO_ONLY):
         p = ROOT / rel
-        require(
-            p.is_file()
-            and p.resolve() == p
-            and p.stat().st_nlink == 1
-            and rel not in payload,
-            rel,
-        )
+        require(p.is_file() and p.resolve() == p and p.stat().st_nlink == 1, rel)
         raw = p.read_bytes()
         if rel.endswith(".png"):
             require(
@@ -103,15 +110,19 @@ def source():
                 compile(text, rel, "exec")
             if rel.endswith(".md"):
                 for link in re.findall(r"\]\(([^)]+)\)", text):
-                    require(
-                        link.startswith("https://") or (p.parent / link).is_file(), rel
-                    )
+                    if link.startswith("https://"):
+                        continue
+                    require((p.parent / link).is_file(), rel)
+                    if rel in targets:
+                        folder = posixpath.dirname(targets[rel])
+                        require(posixpath.normpath(posixpath.join(folder, link)) in installed, rel)
             if rel.endswith(".json"):
                 json.loads(text)
             raw = (text.replace("\n", "\r\n") if rel.endswith(".cmd") else text).encode(
                 "utf8"
             )
-        payload[rel] = raw
+        if rel in targets:
+            payload[targets[rel]] = raw
     version = json.loads(payload["package.json"])["version"]
     lock = json.loads(payload["package-lock.json"])
     require(re.fullmatch(r"\d+\.\d+\.\d+(?:-[a-z]+\.\d+)?", version), "version")
@@ -131,7 +142,7 @@ def source():
                 and item["integrity"].startswith("sha512-"),
                 "dependencies",
             )
-    return "Banzi-Community-" + version, {k: payload[k] for k in sorted(MANIFEST)}
+    return "Banzi-Community-" + version, dict(sorted(payload.items()))
 
 
 def main():

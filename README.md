@@ -3,7 +3,7 @@
 **无班子，不工作。**  
 让每个打工人都能赶上这波 AI 红利。
 
-[English](README.en.md) · [MIT 开源协议](LICENSE) · [问题与建议](https://github.com/banzi-ai/banzi/issues/new/choose) · [贡献指南](CONTRIBUTING.md) · [安全与隐私](SECURITY.md)
+[English](README.en.md) · [MIT 开源协议](LICENSE) · [问题与建议](https://github.com/banzi-ai/banzi/issues/new/choose) · [贡献指南](docs/CONTRIBUTING.md) · [安全与隐私](docs/SECURITY.md)
 
 班子让你在自己的电脑上组建 AI 团队。你当**班长**，副班长**老黄牛**帮你招人。你可以在网页上给每位 AI 助手（**牛马**）派活、发文件、看工作摘要。
 
@@ -88,7 +88,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 
 ### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.19/Banzi-Community-0.2.0-alpha.19.zip)
 
-解压到新目录。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。
+下载预览版后，在解压目录里打开下表中的启动文件。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。如果下载的是 GitHub 源码，请先进入 `app/`。
 
 **演示**使用临时 SQLite 和模拟回复。只需 Python 3.12 或 3.13，无需安装依赖或绑定账号。演示没有真实 AI、飞书收发、外部技能导入和文件上传。不要输入真实资料。正常退出后临时工作区会清除。
 
@@ -148,7 +148,7 @@ python -B -X utf8 launch.py run --lang zh
 - 数据保存在系统用户的本地应用数据目录下，文件夹名为 `BanziCommunity`。首次运行自动创建 SQLite 数据库，无需安装数据库服务器。
 - Codex 使用独立的 `.codex-community`。不改桌面侧边栏，不接管已有对话，也不自动批准系统权限。运行中的任务可通过 app-server 追加输入。浏览器和系统操作取决于本机权限及工具配置。
 - 内置资料整理、运营、内容策划、数据分析四份通用技能。可发现专用 Codex 环境里已安装的技能，绑定时复制到 `imported-skills`。其他位置可用「绑定外部 Skill」导入。仅导入可信且不含凭据的目录。
-- **接入飞书后，班友访问默认开启。** 通过当前应用核验的班友会使用各自的隔离会话，班长可以查看历史和摘要。绑定前请核对应用可见范围并告知成员。只供本人使用时，在启动前设置 `BANZI_ALLOW_GUESTS=0`。详见[安全说明](SECURITY.md)和[共享网页设置](docs/browser.md)。
+- **接入飞书后，班友访问默认开启。** 通过当前应用核验的班友会使用各自的隔离会话，班长可以查看历史和摘要。绑定前请核对应用可见范围并告知成员。只供本人使用时，在启动前设置 `BANZI_ALLOW_GUESTS=0`。详见[安全说明](docs/SECURITY.md)和[共享网页设置](docs/browser.md)。
 - 升级前停止进程，完整备份数据目录并保留旧源码。在另一个干净目录解压新版，沿用同一系统用户和本地密钥。出错时恢复配套的旧代码与数据。切勿将数据目录提交到 GitHub。
 
 ## 独立安装的可选设置
