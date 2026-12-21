@@ -18,7 +18,9 @@ async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadl
  const stage=fs.mkdtempSync(path.join(os.tmpdir(),'banzi-test-in-'));
  t.after(()=>{for(const f of fs.readdirSync(stage))fs.unlinkSync(path.join(stage,f));fs.rmdirSync(stage)});
  const events=[],requests=[],handlers={};
- const channel={connect:async()=>{},on:(name,cb)=>{handlers[name]=cb},
+ let state='idle';
+ const channel={connect:async()=>{state='connected'},disconnect:async()=>{state='idle'},
+  getConnectionStatus:()=>({state}),on:(name,cb)=>{handlers[name]=cb},
   getAppInfo:async({userIdType})=>({ownerId:userIdType==='open_id'?'ou_test':'on_test'}),
   rawClient:{...rawClient,im:{v1:{messageResource:{get:async q=>{requests.push(q);return get(q)}},message:{list,get:messageGet}}}}};
  let policy;
@@ -29,8 +31,60 @@ async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadl
  await run({cmd:'connect',app:{client_id:'cli_test',client_secret:'test',user_info:{open_id:'ou_test'}},
   principal:'on_test',stage,dialogues});
  const until=async ready=>{for(let i=0;i<200;i++){if(ready())return;await wait(5)}assert.fail('expected a receive event')};
- return {stage,events,requests,until,run,policy,push:m=>handlers.message(m),reconnect:()=>handlers.reconnected()};
+ return {stage,events,requests,until,run,policy,channel,push:m=>handlers.message(m),reconnect:()=>handlers.reconnected()};
 }
+test('a cancelled update reconnects once and asks for fresh history cursors',async t=>{
+ const f=await fixture(t);
+ assert.equal((await f.run({cmd:'pauseInbound'})).paused,true);
+ assert.equal(f.channel.getConnectionStatus().state,'idle');
+ for(let i=0;i<2;i++)assert.equal((await f.run({cmd:'resumeInbound'})).resumed,true);
+ assert.equal(f.channel.getConnectionStatus().state,'connected');
+ assert.deepEqual(f.events,[{type:'reconnected'}]);
+ await f.push(event('om_after','text',{text:'ok'}));
+ assert.equal(f.events[1].message,'om_after');
+});
+test('an ongoing download prevents disconnect',async t=>{
+ let release;
+ const blocked=new Promise(r=>release=r);
+ const f=await fixture(t,{get:async()=>{await blocked;return file()}});
+ const received=f.push(event('om_busy'));
+ await f.until(()=>f.requests.length===1);
+ assert.equal((await f.run({cmd:'pauseInbound'})).paused,false);
+ assert.equal(f.channel.getConnectionStatus().state,'connected');
+ release();await received;
+ assert.deepEqual(f.events.map(e=>e.message),['om_busy']);
+});
+test('a flush invalidates the update immediately and delivers the file before the fence',async t=>{
+ let release,settled=false;
+ const blocked=new Promise(r=>release=r);
+ const f=await fixture(t,{get:async()=>{await blocked;return file()}});
+ const disconnect=f.channel.disconnect;
+ f.channel.disconnect=async()=>{f.push(event('om_flush'));await disconnect()};
+ const pause=f.run({cmd:'pauseInbound'}).then(v=>{settled=true;return v});
+ await f.until(()=>f.requests.length===1);
+ assert.equal(settled,false);
+ assert.deepEqual(f.events,[{type:'updateActivity'}]);
+ release();
+ assert.equal((await pause).paused,true);
+ assert.deepEqual(f.events.map(e=>e.message||e.type),['updateActivity','om_flush']);
+});
+test('a timeout resume cannot overtake a delayed disconnect',async t=>{
+ let release;
+ const blocked=new Promise(r=>release=r);
+ const f=await fixture(t);
+ const disconnect=f.channel.disconnect;
+ f.channel.disconnect=async()=>{await blocked;await disconnect()};
+ const pause=f.run({cmd:'pauseInbound'}),resume=f.run({cmd:'resumeInbound'});
+ release();
+ await Promise.all([pause,resume]);
+ assert.equal(f.channel.getConnectionStatus().state,'connected');
+ assert.deepEqual(f.events,[{type:'reconnected'}]);
+});
+test('desktop cannot pause the channel for an update',async t=>{
+ const f=await fixture(t,{env:{BANZI_DESKTOP:'1'}});
+ await assert.rejects(f.run({cmd:'pauseInbound'}));
+ assert.equal(f.channel.getConnectionStatus().state,'connected');
+});
 test('the default channel accepts human DMs and ignores group or mismatched events', async t=>{
  const f=await fixture(t);
  assert.equal(f.policy.dmMode,'open');

@@ -1,6 +1,7 @@
 'use strict';
 const $=s=>document.querySelector(s),nav=$('nav'),work=$('#work'),people=$('#people'),dialog=$('#dialog');
 let tokenKey,token='',data,tab=0,mid,version=0,toastTimer;
+let pageVersion,lastUpdate;
 let pasteToChat=null,applyRoster=null,rosterRequest=null,disposeView=null;
 let resumeChat=null;
 function resumeView(){
@@ -17,6 +18,25 @@ const safe=f=>async(...args)=>{try{await f(...args)}catch(e){toast(errorLabel(e)
 function button(t,click,cls){let b=el('button',t,cls);b.onclick=safe(click);return b}
 function box(cls,...items){let d=el('div',null,cls);d.append(...items);return d}
 function toast(t){let o=$('output');o.hidden=false;display(o,t);clearTimeout(toastTimer);toastTimer=setTimeout(()=>o.hidden=true,4800)}
+function showUpdate(){
+ const notice=data.update;
+ if(!notice||data.role!=='owner'||data.desktop||data.demo||document.hidden||dialog.open)return;
+ const {id,state,version:release}=notice;
+ if(!['installed','rollback'].includes(state)||typeof id!=='string'||!id||
+    typeof release!=='string'||!release)return;
+ // Do not interrupt an action's own feedback. The next member poll can retry.
+ if(toastTimer&&!$('output').hidden)return;
+ const key='banzi.community.update',receipt=state+':'+id;
+ if(lastUpdate===receipt)return;
+ try{
+  if(localStorage.getItem(key)===receipt)return;
+  localStorage.setItem(key,receipt)
+ }catch{/* Keep the in-page receipt even when storage is unavailable. */}
+ lastUpdate=receipt;
+ if(state==='rollback')toast(msg('班子已回退至 v{0}。',release));
+ else if(release===pageVersion)toast(msg('班子已更新至 v{0}。',release));
+ else toast(msg('班子已更新至 v{0}。刷新页面即可使用新版界面。',release))
+}
 const error=async r=>{if(!r.ok)throw Object.assign(Error((await r.json()).error||'未能完成操作'),{status:r.status});return r};
 async function api(name,x={}){
  let r=await error(await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Banzi':token},body:JSON.stringify(x)}));
@@ -82,6 +102,7 @@ async function login(){
   // Read the correct credential only after identifying this installation.
   // Existing desktop owners keep their original local login on upgrade.
   if(!tokenKey){
+   pageVersion=r.version;
    tokenKey=r.desktop?'banzi':'banzi.community.token';
    token=(r.desktop&&sessionStorage.manager)||localStorage.getItem(tokenKey)||'';
    if(token)r=await api('check')
@@ -115,6 +136,7 @@ async function login(){
   if(r.role!=='owner'){tab=1;nav.children[0].disabled=true}
   await refresh();
   $('#login').hidden=true;$('#body').hidden=nav.hidden=false;
+  showUpdate()
  }catch(e){
   display(loginError,errorLabel(e));loginError.hidden=false;display(sign,msg('重试'));sign.onclick=login;sign.disabled=false
  }
@@ -138,7 +160,8 @@ async function syncMembers(){
   const changed=signature(next.rows)!==signature(data.rows);
   data=next;
   if(changed)drawMembers();
-  applyRoster?.(current(),changed)
+  applyRoster?.(current(),changed);
+  showUpdate()
  }catch{/* Background updates retry without interrupting a draft. */}
  finally{if(rosterRequest===v)rosterRequest=null}
 }

@@ -1,6 +1,6 @@
 {
   "name": "banzi-community",
-  "version": "0.2.0-alpha.21",
+  "version": "0.2.0-alpha.22",
   "private": true,
   "description": "Feishu channel and local QR rendering for Banzi",
   "license": "MIT",

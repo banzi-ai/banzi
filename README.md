@@ -25,6 +25,12 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 
 **已经用 API 跑 Codex？** 在同一个终端环境启动班子即可。首次启动会识别本机的 OpenAI API Key 或兼容 Responses 接口的网关。使用订阅的用户仍可按提示登录。请勿把密钥发到聊天里。[配置与排查](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#codex-api)
 
+**已经装过独立版？** 官方 ZIP 版从 alpha.22 起会在空闲时自动更新。使用 alpha.21 或更早版本，只需再请 Codex 升级一次。
+
+```text
+请按 https://github.com/banzi-ai/banzi/blob/main/INSTALL.md 升级我的班子独立版。等任务完成，先备份再切换，保留原团队和对话。
+```
+
 ## 给老黄牛派第一件事
 
 打开「牛马会话」，选「老黄牛」，直接说你想做什么。
@@ -92,7 +98,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 <details>
 <summary>自己下载安装或试用离线演示</summary>
 
-### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.21/Banzi-Community-0.2.0-alpha.21.zip)
+### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.22/Banzi-Community-0.2.0-alpha.22.zip)
 
 下载预览版后，在解压目录里打开下表中的启动文件。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。如果下载的是 GitHub 源码，请先进入 `app/`。
 
@@ -136,10 +142,18 @@ python -B -X utf8 launch.py run --lang zh
 
 | 你的情况 | 应该怎么做 |
 | --- | --- |
-| 已有独立安装 | 等任务完成，停止旧服务，备份整个数据目录。解压新版到另一个空目录，在原系统用户下启动。 |
+| 官方独立 ZIP 版，alpha.22 起 | 保留解压目录，继续用其中的启动文件打开班子。 |
+| 独立版，alpha.21 及以前 | 请 Codex 按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md)升级一次，此后用新目录里的启动文件。 |
+| 源码运行或离线演示 | 不自动更新。 |
 | 已有原桌面安装 | 保留原启动入口、工作区、登录、飞书绑定、Codex 项目和 Ego 空间。此类安装靠原安装标记与数据库识别。独立向导检测到它们会退出。 |
 
 **不要把正在使用的工作区或数据库复制到解压目录，也不要用源码包覆盖原桌面安装。** 数据库可能仍指向原目录。新版本不包含既有团队的数据、凭据、专属技能或本机业务扩展。桌面版升级前请核对依赖和扩展，备份数据并保留旧版本，以便恢复。同一个飞书应用只交给一个实例接收消息。
+
+### 班子怎样自动更新
+
+官方独立版启动后检查 [GitHub 发布页](https://github.com/banzi-ai/banzi/releases)，运行期间每 6 小时再查一次，包含 alpha 预览版。下载并核对 SHA-256 后，班子会等到连续空闲约 30 秒、飞书消息处理完毕，再备份数据并切换版本。启动器所在的目录保持原样。
+
+新版未通过启动检查时会自动回退。新版已经接单后，不会再用旧备份覆盖新数据。升级成功或回退后，班长在网页上会看到一次版本提示。
 
 ### Codex 升级后怎样接续
 
@@ -155,7 +169,7 @@ python -B -X utf8 launch.py run --lang zh
 - Codex 使用独立的 `.codex-community`。不改桌面侧边栏，不接管已有对话，也不自动批准系统权限。运行中的任务可通过 app-server 追加输入。浏览器和系统操作取决于本机权限及工具配置。
 - 内置资料整理、运营、内容策划、数据分析四份通用技能。可发现专用 Codex 环境里已安装的技能，绑定时复制到 `imported-skills`。其他位置可用「绑定外部 Skill」导入。仅导入可信且不含凭据的目录。
 - **接入飞书后，班友访问默认开启。** 通过当前应用核验的班友会使用各自的隔离会话，班长可以查看历史和摘要。绑定前请核对应用可见范围并告知成员。只供本人使用时，在启动前设置 `BANZI_ALLOW_GUESTS=0`。详见[安全说明](docs/SECURITY.md)和[共享网页设置](docs/browser.md)。
-- 升级前停止进程，完整备份数据目录并保留旧源码。在另一个干净目录解压新版，沿用同一系统用户和本地密钥。出错时恢复配套的旧代码与数据。切勿将数据目录提交到 GitHub。
+- 自动更新会把 `BanziCommunity` 备份到同级的 `BanziUpdates`。两个目录都可能含有私人数据，请勿上传到 GitHub。
 
 ## 独立安装的可选设置
 
@@ -163,6 +177,7 @@ python -B -X utf8 launch.py run --lang zh
 
 | 变量 | 用途 |
 | --- | --- |
+| BANZI_AUTO_UPDATE | 启动前设为 `0` 可关闭后续自动更新，保留已经生效的版本。 |
 | BANZI_REPOSITORY | 默认使用 `banzi-ai/banzi`。如果自行维护分支，可以指定其他 `所有者/仓库名`，设为空字符串可隐藏链接 |
 | BANZI_FEISHU_AVATAR_BASE_URL | 可选的自有 HTTPS 头像目录，含 01.png 到 64.png。留空时自动使用 64 个内置头像的公开图片链接，新建老黄牛使用黄色工帽牛 |
 | BANZI_MODEL | 首次建班时从可用列表选择指定模型。留空采用 Codex 返回的默认选项 |

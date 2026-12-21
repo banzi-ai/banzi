@@ -165,13 +165,24 @@ def serve(team, port, launch_browser):
 
     with listen(team, port) as http:
         app = http.app
+        gate = None
         jobs = [app.d.service, team.watch_records]
         if not getattr(team, "demo", False):
             jobs.append(app.f.listener)
             jobs.append(lambda: review_service(team))
-        workers = [threading.Thread(target=fn, daemon=True) for fn in jobs]
-        for th in workers:
-            th.start()
+        admitted = threading.Event()
+
+        def run(job):
+            admitted.wait()
+            job()
+
+        for job in jobs:
+            threading.Thread(target=run, args=(job,), daemon=True).start()
+        if getattr(team, "update_worker", None):
+            import updater
+
+            gate = updater.ready(http, team.update_worker)
+        admitted.set()
         url = f"http://127.0.0.1:{http.server_port}/"
         print(url, flush=True)
         if launch_browser:
@@ -184,6 +195,8 @@ def serve(team, port, launch_browser):
             team.api.close()
             for api in team.visitors.values():
                 api.close()
+        if gate and gate.closed:
+            return updater.SWITCH
 
 
 def main(argv=None):
@@ -222,6 +235,15 @@ def main(argv=None):
     if a.mode == "check":
         return 0 if check() else 1
 
+    worker = None
+    if __name__ == "__main__":
+        import updater
+
+        worker = os.environ.pop(updater.WORKER, None)
+        if not worker and updater.packaged(BASE):
+            restart = ["run", "--lang", a.lang, "--auth", a.auth, "--no-open"]
+            return updater.supervise(BASE, sys.argv[1:], restart, single_writer)
+
     import provider_config
 
     source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
@@ -243,10 +265,14 @@ def main(argv=None):
         team = Team(root)
         try:
             team.setup()
-            serve(team, PORT, not a.no_open)
+            team.update_worker = worker
+            result = serve(team, PORT, not a.no_open)
+            if result:
+                return result
         finally:
             team.api.close()
-            team.s.db.close()
+            with team.lock:
+                team.s.db.close()
     return 0
 
 

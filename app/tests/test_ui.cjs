@@ -41,14 +41,13 @@ const catalog=Array.from({length:64},(_,i)=>{
   const no=String(i+1).padStart(2,'0');
   return {no,kind:i%2?'马':'牛',name:'头像'+no,nameEn:'Portrait '+no,file:'avatars/'+no+'.png'}
 });
-async function fixture({demo=false,bound=true,guests=false,links={},language='zh',history,conversations,summary,qr,skills={},skillHints={},avatars=defaultAvatars,models={local:['medium']}}={}) {
+async function fixture({demo=false,bound=true,guests=false,links={},language='zh',history,conversations,summary,qr,skills={},skillHints={},avatars=defaultAvatars,models={local:['medium']},memory=new Map(),version,members}={}) {
   const markup=source('index.html');
   const nodes={'nav':new Node('nav'),'output':new Node('output'),'.verify h2':new Node('h2'),'.verify p':new Node('p')};
   for(const [,id] of markup.matchAll(/\bid="([^"]+)"/g))nodes['#'+id]=new Node('div');
   for(const key of ['牛马会话','我的牛马','工作摘要']){
     const button=new Node('button');button.textContent=key;button.setAttribute('data-key','');nodes.nav.append(button)
   }
-  const memory=new Map();
   const calls=[],events={},timers=new Map();
   let signedIn=false;
   const document={
@@ -72,9 +71,9 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
     const role=signedIn?'owner':null;
     const result=(()=>{
       switch(url){
-        case '/api/check':return {role,demo,links,language};
+        case '/api/check':return {role,demo,links,language,version};
         case '/api/login':signedIn=true;return {token:'fake-token'};
-        case '/api/members':return {role,demo,links,rows,guests,skills,skillHints,models,avatars};
+        case '/api/members':return {role,demo,links,rows,guests,skills,skillHints,models,avatars,...members?.()};
         case '/api/conversations':return {items:conversations||[{key:'',mine:true,name:'班长',state:''}]};
         case '/api/history':return {items:history?history(args):[{mine:true,text:'保存',state:'排队',files:[]}]};
         case '/api/summary':return summary?summary(args):{users:[{name:'班长',key:'owner'}],items:[{date:'2026-01-01',kind:'任务',member:'deputy',text:'保存'}]};
@@ -111,6 +110,81 @@ test('static headings have translations and template data remains literal',async
   for(const [,key] of source('ui.js').matchAll(/msg\('([^']+)'/g))labels.push(key);
   for(const label of labels)assert.ok(vm.runInContext('Object.hasOwn(enText,'+JSON.stringify(label)+')',c),label);
   assert.equal(vm.runInContext("msg('给{0}发消息…','{1}$&')()",c),'给{1}$&发消息…');
+});
+
+test('an update receipt is shown only once, even after reopening the same version',async()=>{
+  const version='0.2.0-alpha.23',memory=new Map();
+  const update={state:'installed',version,id:'first'};
+  const options={version,memory,members:()=>({update})};
+  const {nodes:n,tick}=await fixture(options);
+  assert.equal(n.output.textContent,'');
+  await n['#sign'].click();
+  assert.equal(n.output.textContent,'班子已更新至 v0.2.0-alpha.23。');
+  await n['#language'].click();
+  assert.equal(n.output.textContent,'Banzi has been updated to v0.2.0-alpha.23.');
+  await tick(4800);
+  await tick(15000);
+  assert.ok(n.output.hidden);
+  const another=await fixture(options);
+  await another.nodes['#sign'].click();
+  assert.equal(another.nodes.output.textContent,'');
+  update.state='rollback';
+  update.version='0.2.0-alpha.22';
+  await another.tick(15000);
+  assert.equal(another.nodes.output.textContent,'Banzi has rolled back to v0.2.0-alpha.22.');
+});
+
+test('polling resumes after a restart, notifies without replacing the chat or its draft',async()=>{
+  let update,offline=false;
+  const online=()=>{if(offline)throw new TypeError('network offline')};
+  const history=[];
+  const {nodes:n,tick,c,events}=await fixture({
+    version:'0.2.0-alpha.22',
+    members:()=>{online();return {update}},
+    history:()=>{online();return history}
+  });
+  await n['#sign'].click();
+  const work=n['#work'],area=work.all().find(x=>x.tag==='textarea');
+  area.value='draft before restart';
+  offline=true;
+  await tick(15000);
+  await tick(2800);
+  assert.equal(n.output.textContent,'');
+  offline=false;
+  update={state:'installed',version:'0.2.0-alpha.23',id:'upgrade'};
+  c.document.hidden=true;
+  await tick(15000);
+  assert.equal(n.output.textContent,'');
+  c.document.hidden=false;
+  history.push({mine:false,text:'After restart',files:[]});
+  events.visibilitychange();await flush();
+  assert.equal(n.output.textContent,'班子已更新至 v0.2.0-alpha.23。刷新页面即可使用新版界面。');
+  assert.ok(work.all().some(x=>x.textContent==='After restart'));
+  assert.equal(work.all().find(x=>x.tag==='textarea'),area);
+  assert.equal(area.value,'draft before restart');
+  await tick(4800);
+  await tick(15000);
+  assert.ok(n.output.hidden);
+});
+
+test('update notices are optional, owner-only, and work without persistent storage',async()=>{
+  const update={id:'test',state:'rollback',version:'0.2.0-alpha.22'};
+  for(const overrides of [{demo:true},{desktop:true},{role:'management'},{update:null},
+   {update:{...update,id:''}},{update:{...update,state:'pending'}}]){
+    const {nodes:n}=await fixture({members:()=>({update,...overrides})});
+    await n['#sign'].click();
+    assert.equal(n.output.textContent,'');
+  }
+  let result;
+  const {nodes:n,tick,c}=await fixture({members:()=>({update:result})});
+  await n['#sign'].click();
+  c.localStorage.getItem=()=>{throw Error('unavailable')};
+  result=update;
+  await tick(15000);
+  assert.equal(n.output.textContent,'班子已回退至 v0.2.0-alpha.22。');
+  await tick(4800);
+  await tick(15000);
+  assert.ok(n.output.hidden);
 });
 
 test('language preference preserves drafts, server data and summary filters',async()=>{

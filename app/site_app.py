@@ -351,6 +351,11 @@ class App:
                 guests=is_guest_enabled() and not self.demo,
                 skills=catalog,
                 skillHints={slug: hints[path] for path, slug in catalog.items() if hints[path]},
+                **(
+                    {"update": team.update_notice}
+                    if role == "owner" and not self.desktop and not self.demo
+                    and getattr(team, "update_notice", None) else {}
+                ),
                 links=project_links(),
                 language=language(),
                 demo=self.demo,
@@ -613,6 +618,11 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, result)
 
     def safe(self, write):
+        gate = getattr(self.server.app, "update_gate", None)
+        if gate and not gate.enter():
+            self.close_connection = True
+            self.reply(503, dict(error=tr("正在更新，请稍后重试。", "Updating. Please retry shortly.")))
+            return
         try:
             self.handle_call(write)
         except (BrokenPipeError, ConnectionResetError):
@@ -621,6 +631,9 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(403, dict(error=str(e)))
         except Exception:
             self.reply(400, dict(error="操作未完成，请核对文件、连接及配置。"))
+        finally:
+            if gate:
+                gate.leave()
 
     def do_POST(self):
         self.safe(True)

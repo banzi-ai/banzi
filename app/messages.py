@@ -238,6 +238,8 @@ def feishu_delivery(c, answer):
 
 
 class Dispatcher:
+    IN_FLIGHT = frozenset(("排队", "提交中", "核实中", "已提交", "插话", "交付中"))
+
     def __init__(self, team):
         self.team = team
         self.s = team.s
@@ -736,8 +738,7 @@ class Dispatcher:
             todo = {
                 b["cid"]
                 for b in self.batch()
-                if b["status"]
-                in ("排队", "提交中", "核实中", "已提交", "插话", "交付中")
+                if b["status"] in self.IN_FLIGHT
             }
             for cid in todo:
                 if not self.gates[cid].locked():

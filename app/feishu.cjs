@@ -6,7 +6,7 @@ const {pipeline}=require('node:stream/promises');
 const io=require('node:readline').createInterface({input:process.stdin});
 const emit=o=>process.stdout.write(JSON.stringify(o)+'\n');
 const logger=Object.fromEntries(['log','warn','error','trace','info','debug','fatal'].map(k=>[k,()=>{}]));
-let ch,app,principal,stage,recover;
+let ch,app,principal,stage,recover,updateInbound;
 const allowGuests=(process.env?.BANZI_ALLOW_GUESTS??'1')==='1';
 const english=process.env?.BANZI_LANG==='en';
 const check=ok=>{if(!ok)throw Error('unverified')};
@@ -401,19 +401,53 @@ async function run(j){
  if(j.cmd==='connect'){
   start(j.app);stage=j.stage;principal=await proof();check(principal===j.principal);
   const queues=new Map();
+  let paused=false,disconnecting;
   function enqueue(chat,job,type){
+   // A late SDK callback must still reach the host. Invalidate the update
+   // immediately, before the attachment download or history replay starts.
+   if(paused)emit({type:'updateActivity'});
    const next=(queues.get(chat)||Promise.resolve()).then(job).catch(()=>emit({type}));
    queues.set(chat,next);
    return next.finally(()=>{if(queues.get(chat)===next)queues.delete(chat)});
   }
+  updateInbound=async pause=>{
+   if(pause){
+    // Do not interrupt a running media transfer. disconnect() also flushes
+    // messages still batched by the SDK, before the final stdout fence.
+    if(paused||queues.size||ch.getConnectionStatus()?.state!=='connected')return {paused:false};
+    paused=true;
+    disconnecting=ch.disconnect();
+    await disconnecting;
+    while(paused&&queues.size)await Promise.all([...queues.values()]);
+    return {paused:paused&&ch.getConnectionStatus()?.state==='idle'};
+   }
+   if(paused){
+    // A host timeout can put resume on the wire before pause has replied.
+    await disconnecting;
+    await ch.connect();
+    check(ch.getConnectionStatus()?.state==='connected');
+    paused=false;
+    emit({type:'reconnected'});
+   }
+   return {resumed:true};
+  };
   recover=dialogs=>{for(const d of dialogs||[])enqueue(d.chat,()=>catchup(d),'incomplete')};
-  ch.on('message',m=>enqueue(m.chatId||m.raw?.message?.chat_id,()=>incoming(m),'failure'));
+  ch.on('message',m=>{
+   const job=enqueue(m.chatId||m.raw?.message?.chat_id,()=>incoming(m),'failure');
+   // Let disconnect finish even if flushing a download takes longer than
+   // the update window. The same chat queue still owns and drains the job.
+   if(!paused)return job;
+  });
   ch.on('error',()=>emit({type:'offline'}));
   ch.on('reconnecting',()=>emit({type:'offline'}));
   // The host owns the durable, binding-specific cursors. Obtain fresh ones
   // after reconnect; the launch snapshot is stale as soon as a new DM arrives.
   ch.on('reconnected',()=>emit({type:'reconnected'}));
   await ch.connect();recover(j.dialogues);return {connected:true};
+ }
+ if(j.cmd==='pauseInbound'||j.cmd==='resumeInbound'){
+  check(process.env?.BANZI_DESKTOP!=='1'&&typeof updateInbound==='function');
+  return updateInbound(j.cmd==='pauseInbound');
  }
  if(j.cmd==='recover'){
   check(typeof recover==='function'&&Array.isArray(j.dialogues));

@@ -12,28 +12,56 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.21](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.21) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.21.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.21/Banzi-Community-0.2.0-alpha.21.zip) |
-| SHA-256 | `5d1bc68500db8301724fc7dc80dad0452a2096e38782ab9f85632216256f4725` |
+| 发布版 · Release | [v0.2.0-alpha.22](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.22) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.22.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.22/Banzi-Community-0.2.0-alpha.22.zip) |
+| SHA-256 | `c1857ed850f25cc3f4627685abc0022d3ff968fb275e4a494f35d7a4f072f3eb` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
 
 ## 中文
 
-1. **先检查是否装过。** 按下方方法检查本机网页。已有班子在运行就直接打开，保留原来的团队和任务。端口被其他服务占用时不要结束它。若已有数据，先找原来的启动入口。换一个代码目录仍会使用同一份数据。普通安装不覆盖旧目录、不自动升级或迁移。
+1. **先检查是否装过。** 按下方方法检查本机网页。只要求安装或打开时，优先打开已运行的班子或使用原启动入口。不要另起重复服务、覆盖旧目录或结束占用端口的其他进程。用户要求升级旧独立版时，按下面的「一次性升级」操作。
 2. **准备程序。** 新装时下载上表的 ZIP 并核对 SHA-256。校验失败就停止。解压到用户有写入权限的独立空目录，进入包含 `launch.py` 的文件夹。保留这个目录供下次启动。不要把真实工作区、密钥或数据库复制进去。
 3. **补齐环境。** 检查 Python 3.12 或 3.13、Node.js 22 或更高版本、npm、支持 app-server 的 Codex 和 `ego-browser`。优先复用已安装的版本。缺项时通过系统包管理器或官方安装包补齐，保留其他项目的环境。缺少 Ego 时使用 [Ego 官方下载页](https://lite.ego.app/download)。需要本人操作时说明当前一步，完成后重新检测并继续。首次安装前 `launch.py check` 可能只缺飞书 SDK 和二维码组件，继续执行 setup 即可自动安装。
 4. **按下方命令启动。** 选择对应系统的一条命令，保持服务进程运行。按需让用户在官方窗口登录班子专用的 Codex 环境，亲自完成系统授权、Ego 初始化和本机数字核对。不要代为确认或复制登录凭据。
 5. **验收再交付。** 按下方方法检查服务，确认成功后打开本机网页，告诉用户下次如何启动。若只到登录页，说明还需要本人登录。安装过程无需代发消息、创建额外成员或绑定飞书。
 
+### 一次性升级（独立版 alpha.21 及以前）
+
+1. **核对旧版。** 确认是当前系统用户的独立安装，记下运行版本、启动目录、启动方式和数据位置。原桌面安装、源码开发目录和演示环境不走这个流程。已在目标版本或更高版本时沿用现有入口，避免降级。
+2. **先准备新目录。** 按上表下载官方 ZIP 并验证 SHA-256，解压到另一个空目录，检查依赖。保留旧启动目录和程序。此时不要启动第二个实例。
+3. **等空闲再备份。** 等队列和正在执行的任务完成，确认飞书没有正在处理或等待回传的消息。无法确认时继续等待，切勿强制结束任务。确认空闲后，从原启动入口正常停止旧服务，核实已退出。完整备份 `BanziCommunity` 到程序和数据目录之外的私有位置，检查备份可读后再切换。
+4. **按原身份启动。** 在新目录执行下方启动命令。沿用同一系统用户、原数据目录、凭据和 API 环境。不要重建团队或移动数据。每个飞书应用只保留一个接收实例。
+5. **检查再交付。** 按下方方法核对版本和模式，确认原团队和聊天记录可见，告知用户新的启动位置和备份位置。启动失败时保留现场，先核对新进程是否已接单。只有确认新版已退出且未写入新业务数据，才可按需用配套备份恢复旧版。已接单或状态不明时，不得用旧备份覆盖现有数据。
+
+### 后续自动更新
+
+保留新解压的官方 ZIP 启动目录，以后继续从这里启动。启动器在启动后及运行期间每 6 小时检查官方 GitHub 发布，包含 alpha 预览版。验证新版 ZIP 的 SHA-256 后，等待连续空闲约 30 秒且飞书处理完成，将 `BanziCommunity` 备份到同级的 `BanziUpdates` 再切换。启动器目录不会被覆盖。
+
+新版未通过启动检查时自动回退。新版已经接单后，不再用旧备份覆盖新数据。升级成功或回退后，班长会在网页上看到一次版本提示。启动前设置环境变量 `BANZI_AUTO_UPDATE=0` 可关闭后续自动更新，保留已生效的版本。
+
 ## English
 
-1. **Check for an existing installation.** Probe the local app as described below. If Banzi is running, open it and keep existing work intact. Leave unrelated processes alone. If there is existing data, look for the original launcher first. A different code folder still shares the same user data. Keep upgrades and migrations separate from installation.
+1. **Check for an existing installation.** Probe the local app as described below. For an install or open request, open a running instance or reuse the existing launcher. Avoid duplicate services and keep existing folders intact. Leave unrelated processes alone. For an explicit upgrade request, follow the one-time upgrade steps below.
 2. **Get the app.** For a new installation, download the ZIP linked above and verify its SHA-256 before extraction. Stop on a mismatch. Extract into a new, empty folder writable by the user. Work in the folder containing `launch.py` and keep it for future launches. Keep workspaces, databases and credentials out of the code folder.
 3. **Prepare dependencies.** Check for Python 3.12 or 3.13, Node.js 22 or newer, npm, Codex with app-server and `ego-browser`. Reuse compatible versions. Install missing tools from the system package manager or official installers without replacing another project's setup. Get Ego from its [official download page](https://lite.ego.app/download). Recheck after any required interaction. If the initial `launch.py check` only reports missing Feishu SDK or QR packages, continue with setup. It installs those dependencies automatically.
 4. **Start the service.** Run the appropriate command below and keep the service running. Let the user handle system permissions, Ego onboarding, sign-in to Banzi's dedicated Codex environment and the local number check. Never copy credentials or approve an identity prompt on the user's behalf.
 5. **Verify and open.** Check the service as described below, open the local app and tell the user how to launch it again. If sign-in is pending, say so. Installation does not require sending a message, hiring extra agents or connecting Feishu.
+
+### One-time upgrade for standalone alpha.21 and earlier
+
+1. **Identify the old installation.** Confirm it belongs to the current OS user. Record the version, launcher location, startup method and data folder. This procedure excludes original desktop installations, source checkouts and demos. If the installed version matches or exceeds the target, keep using it.
+2. **Stage the new version.** Download the official ZIP above and verify its SHA-256. Extract it into another empty folder and check dependencies. Keep the old launcher and files. Do not start a second instance.
+3. **Wait for idle time and back up.** Wait for queued and active tasks, incoming Feishu messages and outbound replies to finish. If unsure, keep waiting. Never force-quit active work. Stop the old service normally through its launcher and verify that it has exited. Back up the entire `BanziCommunity` folder to a private location outside both the application and data folders. Check that the backup is readable.
+4. **Start under the same account.** Run the appropriate command below from the new folder. Keep the original data location, OS account, credentials and API environment. Leave the team and workspace in place. Keep only one active receiver per Feishu app.
+5. **Verify the result.** Check the version and mode as described below and confirm the original team and chats remain visible. Tell the user where to find the new launcher and backup. If startup fails, preserve the current data. Restore the matching old backup only if needed and only after confirming that the new process has exited and accepted no work or new data. If work has started or the state is uncertain, do not overwrite current data.
+
+### Future automatic updates
+
+Keep launching Banzi from the new official ZIP folder. The launcher checks official GitHub releases at startup and every six hours while running, including alpha previews. After verifying the new ZIP’s SHA-256, it waits for about 30 seconds of idle time and for Feishu messages to finish processing. It backs up `BanziCommunity` to the adjacent `BanziUpdates` folder before switching versions. The launcher folder stays intact.
+
+If the new version fails startup checks, Banzi rolls back automatically. Once it accepts work, Banzi preserves the current data. The owner sees a one-time version notice in the web app after an update or rollback. Set `BANZI_AUTO_UPDATE=0` in the launch environment to disable future automatic updates and keep the active version.
 
 ## 启动与检查 · Start and verify
 
@@ -73,6 +101,6 @@ Content-Length: 2
 {}
 ```
 
-新装成功应返回 HTTP 200，`version` 为 `0.2.0-alpha.21`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.22`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For a new installation expect HTTP 200, `version` equal to `0.2.0-alpha.21`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.22`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

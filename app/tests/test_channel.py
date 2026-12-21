@@ -123,6 +123,146 @@ class ChannelTest(TestCase):
     def receive(self, **changes):
         self.b.receive("deputy", self.binding, {**self.event, **changes})
 
+    def update_channel(self):
+        self.b.status["deputy"] = dict(state="已连接")
+        self.pipe.pending = {}
+        self.pipe.p = SimpleNamespace(poll=lambda: None)
+        self.pipe.close = Mock()
+        self.pipe.call.side_effect = lambda cmd, **kw: {
+            "pauseInbound": {"paused": True}, "resumeInbound": {"resumed": True}
+        }[cmd]
+        self.addCleanup(self.b.resume_after_update)
+        self.assertFalse(self.b.busy_for_update())
+
+    def join_resumes(self):
+        for worker in self.b._resuming:
+            worker.join(1)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual([c.args[0] for c in self.pipe.call.call_args_list],
+                         ["pauseInbound", "resumeInbound"])
+
+    def test_update_fence_then_idempotent_cancel(self):
+        self.update_channel()
+        worker = threading.Thread(target=self.b._consume, daemon=True)
+        worker.start()
+        self.assertTrue(self.b.pause_for_update())
+        worker.join(1)
+        self.assertFalse(self.b.busy_for_update())
+        self.assertFalse(self.b.pause_for_update())
+        self.b.resume_after_update()
+        self.b.resume_after_update()
+        self.join_resumes()
+        self.assertFalse(self.b.busy_for_update())
+
+    def test_update_cancel_recovers_even_if_ack_is_late(self):
+        self.update_channel()
+        release = threading.Event()
+        self.b.UPDATE_TIMEOUT = 0.05
+
+        def slow(cmd, **kw):
+            if cmd == "pauseInbound":
+                release.wait(2)
+                return {"paused": True}
+            return {"resumed": True}
+
+        self.pipe.call.side_effect = slow
+        self.assertFalse(self.b.pause_for_update())
+        self.assertTrue(self.b.busy_for_update())
+        release.set()
+        self.join_resumes()
+        self.assertFalse(self.b.busy_for_update())
+
+    def test_update_one_bad_reply_releases_every_paused_channel(self):
+        self.update_channel()
+        t = self.team.get()
+        t["apps"]["second"] = dict(self.binding, version="binding2")
+        self.team.save(t)
+        second = SimpleNamespace(pending={}, p=self.pipe.p,
+                                 call=Mock(side_effect=[{}, {"resumed": True}]))
+        self.b.pipes["second"] = second
+        self.b.status["second"] = dict(state="已连接")
+        self.assertFalse(self.b.pause_for_update())
+        self.join_resumes()
+        self.assertEqual([c.args[0] for c in second.call.call_args_list],
+                         ["pauseInbound", "resumeInbound"])
+        self.assertFalse(self.b.busy_for_update())
+
+    def test_update_missing_fence_aborts_and_restarts_failed_connection(self):
+        self.update_channel()
+        self.b.UPDATE_TIMEOUT = 0.05
+        self.pipe.call.side_effect = [{"paused": True}, Unknown("unavailable")]
+        self.assertFalse(self.b.pause_for_update())
+        self.join_resumes()
+        self.pipe.close.assert_called_once()
+        self.assertTrue(self.b.busy_for_update())
+
+    def test_update_does_not_miss_a_dequeued_message_or_lookup(self):
+        self.update_channel()
+        entered, release = threading.Event(), threading.Event()
+        self.b.receive = Mock(side_effect=lambda *args: (entered.set(), release.wait(2)))
+        self.b.inbox.put(("deputy", self.binding, self.event))
+        worker = threading.Thread(target=self.b._consume, daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(1))
+        self.assertTrue(self.b.inbox.empty())
+        self.assertFalse(self.b.pause_for_update())
+        release.set()
+        worker.join(1)
+        self.assertFalse(self.b.busy_for_update())
+        self.b.name_queue.put("pending")
+        self.b.name_queue.get()
+        self.assertTrue(self.b.busy_for_update())
+        self.b.name_queue.task_done()
+        self.assertFalse(self.b.busy_for_update())
+        self.pipe.call.assert_not_called()
+
+    def test_update_flushes_a_racing_message_once_and_aborts(self):
+        self.update_channel()
+
+        def flush(cmd, **kw):
+            if cmd == "pauseInbound":
+                self.b.inbox.put(("deputy", self.binding, self.event))
+                return {"paused": True}
+            return {"resumed": True}
+
+        self.pipe.call.side_effect = flush
+        self.b.receive = Mock()
+        worker = threading.Thread(target=lambda: (self.b._consume(), self.b._consume()), daemon=True)
+        worker.start()
+        self.assertFalse(self.b.pause_for_update())
+        worker.join(1)
+        self.assertFalse(worker.is_alive())
+        self.b.receive.assert_called_once_with("deputy", self.binding, self.event)
+        self.join_resumes()
+
+    def test_update_blocks_on_desktop_incomplete_binding_pipe_or_team_write(self):
+        self.update_channel()
+        with patch("bridge.settings.desktop", return_value=True):
+            self.assertFalse(self.b.pause_for_update())
+        self.pipe.pending["send"] = True
+        self.assertTrue(self.b.busy_for_update())
+        self.pipe.pending.clear()
+        self.b.tickets["deputy"] = True
+        self.assertTrue(self.b.busy_for_update())
+        self.b.tickets.clear()
+        entered, release = threading.Event(), threading.Event()
+
+        def writer():
+            with self.team.s.lock:
+                entered.set()
+                release.wait(2)
+
+        worker = threading.Thread(target=writer, daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(1))
+        self.assertTrue(self.b.busy_for_update())
+        release.set()
+        worker.join(1)
+        self.assertFalse(self.b.busy_for_update())
+        self.b.pipes.clear()
+        self.assertTrue(self.b.busy_for_update())
+        self.pipe.call.assert_not_called()
+
     def test_personal_dm_has_isolated_history_and_bound_ack_and_reply(self):
         self.assertTrue(is_guest_enabled())
         self.receive()

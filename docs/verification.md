@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.22 | 在 Windows 临时目录里模拟发布，启动独立子进程核对忙时延后、空闲切换、原入口重启、启动失败回退和最新记录保留。模拟飞书收发、附件和连接恢复，未连接真实飞书。 |
 | 班子 Banzi 0.2.0-alpha.21 | 在 Windows 临时环境中，用本机 Codex 和模拟 Responses 接口核对自定义模型、环境变量密钥和文件密钥。首次对话收到回复，重启后恢复原会话。Ego 使用模拟空间，未调用外部付费模型。 |
 | 班子 Banzi 0.2.0-alpha.20 | 检查页眉和标签页图标、中英文社区赞助链接、隐藏选项和自定义仓库配置。 |
 | 班子 Banzi 0.2.0-alpha.19 | 使用合成数据检查中英文协作指引、已有成员升级、新成员首次建会话和重复启动。检查班友资料隔离，协作名单排除自己、已撤权和离岗成员。 |
@@ -43,6 +44,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.22** was exercised with temporary data and separate Windows processes. Simulated releases covered busy workers, idle upgrades, relaunching from the original folder, rollback before accepting work and preservation of the most recent records. Feishu transfers and reconnects were simulated.
 
 **Banzi 0.2.0-alpha.21** was tested in isolated Windows directories with a local Codex runtime and a simulated Responses endpoint. Tests covered custom models, API keys from the environment and file authentication, first replies and history after restarting. The checks used a simulated Ego space and no paid model calls.
 

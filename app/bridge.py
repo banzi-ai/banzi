@@ -330,6 +330,8 @@ def discard_duplicates(stage, files):
 
 
 class Bridge:
+    UPDATE_TIMEOUT = 2.0
+
     def __init__(self, team, d, pipe=Pipe):
         self.team = team
         self.d = d
@@ -345,6 +347,97 @@ class Bridge:
         self.d.sender = self.send
         self.d.check = self.access
         self.d.ack = self.ack
+        self._paused = None
+        self._resuming = []
+        self._update_dirty = threading.Event()
+
+    def busy_for_update(self):
+        # Never wait on a current change of binding, thread or profile.
+        if settings.desktop() or not self.s.lock.acquire(blocking=False):
+            return True
+        try:
+            t = self.team.get()
+            pipes = self.pipes.copy()
+            # unfinished_tasks includes the interval from get() through the
+            # directory lookup and durable insertion of either msg: or hold:.
+            return bool(
+                self.inbox.unfinished_tasks or self.name_queue.unfinished_tasks
+                or self.tickets or t["pending"] or set(t["apps"]) != set(pipes)
+                or any(th.is_alive() for th in self._resuming)
+                or (self._paused and (
+                    self._update_dirty.is_set() or self._paused[0] != pipes
+                ))
+                or any(
+                    p.pending or p.p.poll() is not None
+                    or self.status.get(mid, {}).get("state") != "已连接"
+                    for mid, p in pipes.items()
+                )
+            )
+        except Exception:
+            return True
+        finally:
+            self.s.lock.release()
+
+    def _pause_pipe(self, mid, pipe, ready, release):
+        # Use the same worker to cancel a pause whose acknowledgement was
+        # lost or delayed. A resume must never overtake its own pause.
+        try:
+            held = pipe.call("pauseInbound", timeout=self.UPDATE_TIMEOUT)
+            ready.put(held.get("paused") is True)
+        except Exception:
+            ready.put(False)
+        release.wait()
+        if self.pipes.get(mid) is not pipe:
+            return
+        try:
+            ensure(pipe.call("resumeInbound", timeout=20).get("resumed") is True)
+        except Exception:
+            # The existing connection runner will re-open this exact binding
+            # and recover with fresh cursors if the SDK failed to reconnect.
+            if self.pipes.get(mid) is pipe:
+                self.status[mid] = dict(state="连接中断，离线消息可能不全")
+                pipe.close()
+
+    def pause_for_update(self):
+        """Called by the standalone updater after it has gated new web writes."""
+        if self._paused or self.busy_for_update():
+            return False
+        pipes = self.pipes.copy()
+        ready, release, workers = Queue(), threading.Event(), []
+        self._update_dirty.clear()
+        self._paused = (pipes, release, workers)
+        deadline = time.monotonic() + self.UPDATE_TIMEOUT
+        ok = False
+        try:
+            for mid, pipe in pipes.items():
+                th = threading.Thread(
+                    target=self._pause_pipe, args=(mid, pipe, ready, release), daemon=True
+                )
+                th.start()
+                workers.append(th)
+            for _ in workers:
+                if not ready.get(timeout=max(0, deadline - time.monotonic())):
+                    return False
+            if pipes:
+                # Each pipe's stdout reader queued all preceding events before
+                # resolving pauseInbound. Wait for the consumer, not empty().
+                barrier = threading.Event()
+                self.inbox.put(barrier)
+                if not barrier.wait(max(0, deadline - time.monotonic())):
+                    return False
+            ok = not release.is_set() and not self.busy_for_update()
+            return ok
+        except (Empty, RuntimeError):
+            return False
+        finally:
+            if not ok:
+                self.resume_after_update()
+
+    def resume_after_update(self):
+        if self._paused:
+            _, release, self._resuming = self._paused
+            self._paused = None
+            release.set()
 
     def request_names(self, mid, a):
         # Coalesce owner page polls. Only this worker does directory I/O.
@@ -372,6 +465,8 @@ class Bridge:
             except Exception:
                 # Optional metadata must never block a reply or clear a saved name.
                 continue
+            finally:
+                self.name_queue.task_done()
 
     def sync_owner_name(self, mid, version):
         t = self.team.get()
@@ -685,6 +780,10 @@ class Bridge:
                 def event(x):
                     if self.pipes.get(mid) != p:
                         return
+                    if self._paused:
+                        self._update_dirty.set()
+                    if x["type"] == "updateActivity":
+                        return
                     if x["type"] == "in":
                         self.inbox.put((mid, a, x))
                     elif x["type"] == "reconnected":
@@ -738,10 +837,19 @@ class Bridge:
         for mid, a in self.team.get()["apps"].items():
             self.connect(mid, a)
         while True:
-            mid, a, x = self.inbox.get()
+            self._consume()
+
+    def _consume(self):
+        item = self.inbox.get()
+        try:
+            if isinstance(item, threading.Event):
+                return
+            if self._paused:
+                self._update_dirty.set()
+            mid, a, x = item
             if x["type"] == "reconnected":
                 self.reconnected(mid, a, x["pipe"])
-                continue
+                return
             try:
                 self.receive(mid, a, x)
             except Exception:
@@ -750,6 +858,10 @@ class Bridge:
                     dict(mid=mid, event=x, version=a["version"]),
                 )
                 self.status[mid] = dict(state="消息待核验，请检查飞书连接")
+        finally:
+            self.inbox.task_done()
+            if isinstance(item, threading.Event):
+                item.set()
 
     def recover_direct(self, mid, handle):
         # Management can select a stored event, never supply a new recipient or body.

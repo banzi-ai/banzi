@@ -27,7 +27,7 @@ banzi.png avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format
 desktop_steer.ps1 ego.mjs extensions.py feishu.cjs guest_config.py i18n.js index.html install.py isolation.py
 launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json protect.py
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
-skill_api.py skill_api_tool.py provider_config.py
+skill_api.py skill_api_tool.py provider_config.py updater.py update_source.py
 """.split()
 APP_FILES.extend(f"avatars/{i:02d}.png" for i in range(1, 65))
 MANIFEST.extend(f"app/{name}" for name in APP_FILES)
@@ -35,10 +35,10 @@ MANIFEST.extend(f"app/{name}" for name in APP_FILES)
 # Review these sources for publication, but keep them out of the installation.
 REPO_ONLY = """
 .github/FUNDING.yml .github/ISSUE_TEMPLATE/bug.yml .github/ISSUE_TEMPLATE/idea.yml .github/workflows/test.yml
-tools/release.py INSTALL.md
+tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
-__init__.py test_skill_api.py test_skill_api_tool.py test_provider_config.py
+__init__.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_updater.py test_update_source.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
 test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py test_outgoing.cjs test_pair_window.py
 test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py
@@ -154,6 +154,11 @@ def main():
     args = parser.parse_args()
     release, data = source()
     if args.check:
+        mirror = json.loads((ROOT / "tools/latest.json").read_text("utf8"))
+        require(mirror["version"] == release.removeprefix("Banzi-Community-")
+                and re.fullmatch("[0-9a-f]{64}", mirror["digest"])
+                and mirror["digest"] in (ROOT / "INSTALL.md").read_text("utf8")
+                and type(mirror["size"]) is int and mirror["size"] > 0, "update metadata")
         print(release, len(data), "checked")
         return
     directory = ROOT / "dist"
@@ -175,7 +180,13 @@ def main():
             and all(z.read(release + "/" + rel) == raw for rel, raw in data.items()),
             "readback",
         )
-    print(out.name, len(data), sha256(out.read_bytes()).hexdigest())
+    digest = sha256(out.read_bytes()).hexdigest()
+    metadata = dict(version=release.removeprefix("Banzi-Community-"),
+                    digest=digest, size=out.stat().st_size)
+    (directory / "latest.json").write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf8", newline="\n"
+    )
+    print(out.name, len(data), digest)
 
 
 if __name__ == "__main__":

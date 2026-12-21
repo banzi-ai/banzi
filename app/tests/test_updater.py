@@ -1,0 +1,279 @@
+"""Offline upgrade tests with temporary data and simulated workers."""
+
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import tempfile
+import threading
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import Mock, patch
+
+import launch
+from messages import Dispatcher
+import updater as u
+
+NEXT = "3.0.0-alpha.9"
+SLOT = dict(id="a" * 32, version=NEXT)
+
+
+def application():
+    def client():
+        return NS(writers={}, reader=NS(wait={}))
+
+    team = NS(
+        lock=threading.RLock(),
+        api=client(),
+        visitors={"guest": client()},
+        get=Mock(return_value={"pending": {}}),
+    )
+    dispatcher = NS(
+        gates={},
+        running=set(),
+        batch=Mock(return_value=[]),
+        last_arrival=0,
+        IN_FLIGHT=Dispatcher.IN_FLIGHT,
+    )
+    bridge = NS(
+        busy_for_update=Mock(return_value=False),
+        pause_for_update=Mock(return_value=True),
+        resume_after_update=Mock(),
+    )
+    return NS(t=team, d=dispatcher, f=bridge)
+
+
+class IdleTests(unittest.TestCase):
+    def test_all_workers_and_deliveries_must_be_idle(self):
+        app = application()
+        self.assertFalse(u.busy(app))
+        for status in ("排队", "提交中", "核实中", "已提交", "插话", "交付中"):
+            app.d.batch.return_value = [{"status": status}]
+            self.assertTrue(u.busy(app))
+        app.d.batch.return_value = [{"status": "回执不明"}, {"status": "飞书已接受"}]
+        self.assertFalse(u.busy(app))
+        for field in (
+            app.t.get()["pending"],
+            app.t.api.writers,
+            app.t.api.reader.wait,
+            app.t.visitors["guest"].writers,
+        ):
+            field["work"] = True
+            self.assertTrue(u.busy(app))
+            field.clear()
+        app.d.gates["a"] = threading.Lock()
+        with app.d.gates["a"]:
+            self.assertTrue(u.busy(app))
+        app.f.busy_for_update.return_value = True
+        self.assertTrue(u.busy(app))
+
+    def test_upload_and_new_arrival_cancel_shutdown(self):
+        app, gate = application(), u.Gate()
+        self.assertTrue(gate.enter())
+        self.assertFalse(gate.drain(app, 0))
+        app.f.pause_for_update.assert_not_called()
+        gate.leave()
+
+        def racing_message():
+            self.assertFalse(gate.enter())
+            app.d.last_arrival += 1
+            return True
+
+        app.f.pause_for_update.side_effect = racing_message
+        self.assertFalse(gate.drain(app, 0))
+        app.f.resume_after_update.assert_called_once()
+        self.assertTrue(gate.enter())
+        gate.leave()
+        app.f.pause_for_update.side_effect = None
+        self.assertTrue(gate.drain(app, 1))
+        self.assertFalse(gate.enter())
+
+    def test_drain_failure_does_not_freeze_the_site(self):
+        app, gate = application(), u.Gate()
+        app.f.pause_for_update.side_effect = RuntimeError
+        with self.assertRaises(RuntimeError):
+            gate.drain(app, 0)
+        self.assertTrue(gate.enter())
+
+    def test_idle_window_restarts_for_new_work(self):
+        http = NS(app=application(), shutdown=Mock())
+        http.app.update_gate = u.Gate()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "request").touch()
+            with patch.object(u.time, "sleep"), patch.object(
+                u.time, "monotonic", side_effect=[0, 20, 29, 50, 60]
+            ) as clock:
+                http.app.d.batch.side_effect = [
+                    [],
+                    [],
+                    [{"status": "交付中"}],
+                    [],
+                    [],
+                    [],
+                    [],
+                    [],
+                ]
+                u.monitor(http, Path(tmp))
+                self.assertEqual(clock.call_count, 5)
+        http.shutdown.assert_called_once()
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        base = Path(temp.name).resolve()
+        self.root = u.private(base / "BanziCommunity")
+        self.home = u.private(base / "BanziUpdates")
+        self.store = u.private(self.root / ".private")
+        self.base = u.private(base / "original")
+        self.app = u.private(u.bundle(self.home, SLOT))
+        for folder in (self.base, self.app):
+            for name in ("LICENSE", "README.md", "launch.py", "Start-Mac.command"):
+                (folder / name).touch()
+        self.log = u.private(self.root / "项目") / "work.md"
+        self.log.write_text("before")
+        conn = sqlite3.connect(self.store / "state.sqlite")
+        try:
+            conn.execute("create table queue (id text)")
+            conn.execute("insert into queue values ('original')")
+            conn.commit()
+        finally:
+            conn.close()
+        self.enterContext(patch.object(u.settings, "data_root", return_value=self.root))
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {"BANZI_AUTO_UPDATE": "1", "BANZI_REPOSITORY": "banzi-ai/banzi"},
+            )
+        )
+
+    def transaction(self):
+        with launch.single_writer(self.root):
+            backup = u.snapshot(self.root, self.home, SLOT)
+        self.assertFalse((backup / ".private" / "instance.lock").exists())
+        data = dict(pending=dict(SLOT, previous=u.settings.VERSION))
+        u.save(self.home / "state.json", data)
+        self.log.write_text("during")
+        (self.store / "state.sqlite").write_bytes(b"invalid")
+        (self.store / "extra").touch()
+        return data
+
+    def run_controller(self, codes):
+        def advance(*args):
+            item = codes.pop(0)
+            return item(*args) if callable(item) else item
+
+        with patch.object(u, "spawn") as spawn, patch.object(
+            u, "wait_worker", side_effect=advance
+        ):
+            result = u.supervise(self.base, ["setup"], ["run"], launch.single_writer)
+        self.assertEqual(result, 0)
+        return [c.args[:2] for c in spawn.call_args_list]
+
+    def test_pre_admission_failure_restores_and_blocks_bad_release(self):
+        def failed(*args):
+            self.log.write_text("during")
+            return 1, None
+
+        launches = self.run_controller([(u.SWITCH, SLOT), failed, (0, None)])
+        self.assertEqual(
+            launches,
+            [(self.base, ["setup"]), (self.app, ["run"]), (self.base, ["run"])],
+        )
+        self.assertEqual(self.log.read_text(), "before")
+        state = u.state(self.home)
+        self.assertEqual(state["blocked"], NEXT)
+        self.assertEqual(state["notice"]["state"], "rollback")
+
+    def test_interrupted_trial_restored_on_next_launch(self):
+        self.transaction()
+        self.assertEqual(self.run_controller([(0, None)]), [(self.base, ["setup"])])
+        self.assertEqual(self.log.read_text(), "before")
+        self.assertFalse((self.store / "extra").exists())
+        conn = sqlite3.connect(self.store / "state.sqlite")
+        try:
+            self.assertEqual(
+                conn.execute("select * from queue").fetchall(), [("original",)]
+            )
+        finally:
+            conn.close()
+        self.assertNotIn("pending", u.state(self.home))
+
+    def test_accepted_work_never_overwritten_and_opt_out_keeps_active(self):
+        def trial(child, home, control, version, *args):
+            with patch.object(u.settings, "BASE", self.app), patch.object(
+                u.settings, "VERSION", NEXT
+            ), patch.object(u.threading, "Thread"):
+                http = NS(app=application())
+                u.ready(http, control.name[4:])
+                self.assertEqual(http.app.t.update_notice["state"], "installed")
+            self.log.write_text("new")
+            return 0, None
+
+        self.run_controller([(u.SWITCH, SLOT), trial])
+        self.assertEqual(self.log.read_text(), "new")
+        self.assertEqual(
+            (self.home / ("backup-" + SLOT["id"]) / "项目" / "work.md").read_text(),
+            "before",
+        )
+        with patch.dict(os.environ, BANZI_AUTO_UPDATE="0"), patch.object(
+            u, "spawn"
+        ) as spawn, patch.object(u.source, "latest") as latest:
+            spawn.return_value.returncode = 0
+            u.supervise(self.base, ["run"], ["run"], launch.single_writer)
+            self.assertEqual(spawn.call_args.args[0], self.app)
+            latest.assert_not_called()
+
+    def test_insufficient_disk_space_defers_before_shutdown(self):
+        with patch.object(u.shutil, "disk_usage", return_value=NS(free=1024)):
+            self.assertFalse(u.room_for_backup(self.root, self.home))
+
+    def test_corrupt_database_never_switches(self):
+        (self.store / "state.sqlite").write_bytes(b"invalid")
+        self.assertEqual(
+            self.run_controller([(u.SWITCH, SLOT), (0, None)]),
+            [(self.base, ["setup"]), (self.base, ["run"])],
+        )
+        self.assertEqual(u.state(self.home), {})
+
+    def test_unavailable_metadata_keeps_worker(self):
+        child = Mock(returncode=0)
+        child.poll.side_effect = [None, 0]
+        (self.home / "ready").touch()
+        with patch.object(u.source, "latest", side_effect=OSError):
+            self.assertEqual(
+                u.wait_worker(child, self.home, self.home, "1.0.0", True, None),
+                (0, None),
+            )
+        self.assertFalse((self.home / "request").exists())
+        child.kill.assert_not_called()
+
+    def test_desktop_forks_sources_and_duplicate_launch_excluded(self):
+        self.assertTrue(u.packaged(self.base))
+        with patch.object(u.settings, "desktop", return_value=True):
+            self.assertFalse(u.packaged(self.base))
+        with patch.dict(os.environ, BANZI_REPOSITORY="example/fork"):
+            self.assertFalse(u.packaged(self.base))
+        (self.base / ".git").mkdir()
+        self.assertFalse(u.packaged(self.base))
+        with launch.single_writer(self.root), self.assertRaises(RuntimeError):
+            u.supervise(self.base, [], [], launch.single_writer)
+
+    def test_dependency_install_never_receives_provider_secrets(self):
+        def fake_fetch(release, path):
+            path.mkdir()
+            for name in ("updater.py", "update_source.py"):
+                (path / name).touch()
+
+        with patch.object(u.source, "fetch", side_effect=fake_fetch), patch.object(
+            u.shutil, "which", return_value="npm"
+        ), patch.object(subprocess, "run") as run, patch.dict(
+            os.environ, FAKE_PROVIDER_SECRET="test"
+        ):
+            row = u.stage(self.home, NS(version=NEXT))
+            self.assertTrue(u.bundle(self.home, row).is_dir())
+        self.assertEqual(run.call_count, 2)
+        self.assertIn("--ignore-scripts", run.call_args_list[0].args[0])
+        for call in run.call_args_list:
+            self.assertNotIn("FAKE_PROVIDER_SECRET", call.kwargs["env"])

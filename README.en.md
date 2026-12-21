@@ -25,6 +25,12 @@ Codex follows the [installation guide](https://github.com/banzi-ai/banzi/blob/ma
 
 **Already using Codex with an API key?** Start Banzi in the same environment. On first launch it detects your OpenAI API key or a compatible Responses gateway. Subscription users can still sign in when prompted. Keep keys out of chat. [Setup and troubleshooting](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#using-codex-with-an-api-key)
 
+**Already using the standalone edition?** Starting with alpha.22, the official ZIP updates automatically when Banzi is idle. For alpha.21 or earlier, ask Codex to upgrade it once.
+
+```text
+Upgrade my standalone Banzi installation using https://github.com/banzi-ai/banzi/blob/main/INSTALL.md. Wait for tasks to finish, back up my data and keep my team and chats.
+```
+
 ## Give Old Ox a first task
 
 Open **Chats**, select **Old Ox** and try a message like this.
@@ -84,7 +90,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.21/Banzi-Community-0.2.0-alpha.21.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.22/Banzi-Community-0.2.0-alpha.22.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -132,10 +138,18 @@ python -B -X utf8 launch.py run --lang en
 
 | Your setup | How to start |
 | --- | --- |
-| Existing standalone installation | Finish pending work, stop the old service and back up its entire data folder. Extract the new code into a separate folder and start it under the same OS account. |
+| Official standalone ZIP, alpha.22 or later | Keep the extracted folder and continue using its launcher. |
+| Standalone, alpha.21 or earlier | Ask Codex to follow the [upgrade instructions](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) once. Use the launcher in the new folder from then on. |
+| Source checkout or offline demo | Automatic updates are off. |
 | Original desktop installation | Keep your existing launcher, workspace, sign-in, Feishu bindings, Codex projects and Ego spaces. The standalone wizard exits when it detects the original installation marker and database. |
 
 **Never copy a live workspace or database into an extracted release or unpack this archive over an original desktop installation.** Database records can still point to the original files. This package excludes private team data, credentials, custom skills and local business extensions. Before upgrading a desktop installation, check dependencies and extensions, back up your data and keep the previous version for recovery. Use only one active receiver per Feishu app.
+
+### How Banzi updates itself
+
+The official standalone launcher checks [GitHub releases](https://github.com/banzi-ai/banzi/releases) at startup and every six hours while running, including alpha previews. After verifying the download’s SHA-256, Banzi waits for about 30 seconds of idle time and for Feishu messages to finish processing. It then backs up your data and switches versions. The launcher folder stays intact.
+
+If the new version fails its startup checks, Banzi rolls back automatically. Once the new version accepts work, Banzi keeps the current data and skips restoring the old backup. The owner sees a one-time version notice in the web app after an update or rollback.
 
 ### After updating Codex
 
@@ -153,7 +167,7 @@ Banzi includes brief, operations, content-planning and data-analysis. It discove
 
 **When you connect Feishu, teammate access is enabled by default.** Each teammate has a separate conversation with each connected agent. The owner can review their history and work logs. Inform participants and check app visibility before binding. Set `BANZI_ALLOW_GUESTS=0` before startup for owner-only use. See [security notes](docs/SECURITY.md) and [shared page setup](docs/browser.md).
 
-Stop Banzi before upgrades. Back up the full data directory and retain access to the same OS user and keys. Unpack into a new folder. Restore matching code and data together if rollback is needed. Never commit local state.
+Automatic updates back up `BanziCommunity` to a folder beside it called `BanziUpdates`. Both folders can contain private data. Keep them out of GitHub.
 
 ### Optional settings for standalone installations
 
@@ -161,6 +175,7 @@ The defaults work for everyday use. Set these environment variables only if you 
 
 | Variable | Purpose |
 | --- | --- |
+| BANZI_AUTO_UPDATE | Set to `0` before launch to turn off future updates and keep the active version. |
 | BANZI_REPOSITORY | Defaults to `banzi-ai/banzi`. Forks can supply another `owner/repository` or set an empty string to hide the links |
 | BANZI_FEISHU_AVATAR_BASE_URL | Optional HTTPS directory with 01.png through 64.png. By default new Feishu apps use the public images for the 64 bundled portraits. Old Ox wears a yellow hard hat |
 | BANZI_MODEL | An available Codex model for initial setup. Defaults to a model returned by Codex |
