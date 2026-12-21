@@ -92,6 +92,7 @@ const enText = Object.freeze({
   "职责": "Responsibilities",
   "模型": "Model",
   "推理强度": "Reasoning effort",
+  "跟随模型默认设置": "Use model default",
   "名片已保存": "Changes saved",
   "保存修改": "Save changes",
   "工作环境": "Workspace",

@@ -196,7 +196,8 @@ class Protocol(DataRoot):
             ]
         )
         valid = self.local.models()
-        self.assertEqual(list(valid), ["main", "other"])
+        self.assertEqual(list(valid), ["main", "other", "empty"])
+        self.assertEqual(valid["empty"], [""])
         self.assertEqual(valid["main"], ["medium", "low"])
         self.local.rows.assert_called_once_with("model/list", includeHidden=False)
 

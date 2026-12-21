@@ -445,6 +445,54 @@ test('replacing a retired model keeps an already compatible effort',async()=>{
   assert.deepEqual(calls.find(([url])=>url==='/api/edit')[1],{mid:'deputy',model:'local'});
 });
 
+test('a model without an effort selector can be the first agent and hire another',async()=>{
+  const {nodes:n,rows,calls}=await fixture({models:{custom:[''],local:['medium']}});
+  Object.assign(rows[0],{model:'custom',effort:''});
+  await n['#sign'].click();
+  await n['#people'].button('招聘牛马').click();
+  const dialog=n['#dialog'];
+  const [,model,effort]=dialog.all().filter(x=>x.tag==='select');
+  assert.equal(model.value,'custom');
+  assert.equal(effort.children[0].textContent,'跟随模型默认设置');
+  await n['#language'].click();
+  assert.equal(effort.children[0].textContent,'Use model default');
+  const inputs=dialog.all().filter(x=>['input','textarea'].includes(x.tag));
+  inputs.forEach((input,i)=>input.value=['Star','Writer','Review drafts'][i]);
+  await dialog.button('Confirm hire').click();
+  const hired=calls.find(([url])=>url==='/api/hire')[1];
+  assert.equal(hired.effort,'');
+  assert.equal(hired.model,'custom');
+  const work=n['#work'];
+  const selects=()=>work.querySelector('.config').all().filter(x=>x.tag==='select');
+  assert.equal(selects()[1].children[0].textContent,'Use model default');
+  await work.button('Save changes').click();
+  assert.ok(!calls.some(([url])=>url==='/api/edit'));
+  const [next,level]=selects();
+  next.value='local';
+  next.onchange();
+  assert.equal(level.value,'medium');
+  await work.button('Save changes').click();
+  assert.deepEqual(calls.find(([url])=>url==='/api/edit')[1],
+    {mid:'new-agent',model:'local',effort:'medium'});
+});
+
+test('switching a normal or retired model to model default clears its old effort',async()=>{
+  for(const previous of ['local','retired']){
+    const {nodes:n,rows,calls}=await fixture({models:{local:['medium'],custom:['']}});
+    rows[0].model=previous;
+    await n['#sign'].click();
+    await n.nav.children[1].click();
+    const [model,effort]=n['#work'].querySelector('.config').all().filter(x=>x.tag==='select');
+    model.value='custom';
+    model.onchange();
+    assert.equal(effort.value,'');
+    assert.equal(effort.children[0].textContent,'跟随模型默认设置');
+    await n['#work'].button('保存修改').click();
+    assert.deepEqual(calls.find(([url])=>url==='/api/edit')[1],
+      {mid:'deputy',model:'custom',effort:''});
+  }
+});
+
 test('member edits submit only deliberate changes, including dependent effort changes',async()=>{
   const {nodes:n,calls}=await fixture({models:{local:['medium','high'],other:['low']}});
   await n['#sign'].click();

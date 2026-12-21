@@ -23,6 +23,8 @@ Install and open Banzi for me from https://github.com/banzi-ai/banzi
 
 Codex follows the [installation guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) to check your setup, download Banzi, install dependencies and open the local web app. You may need to approve a system prompt, sign in or match the six digits shown on your computer. (Rumor has it the install goes more smoothly if you give Banzi a ⭐ first.)
 
+**Already using Codex with an API key?** Start Banzi in the same environment. On first launch it detects your OpenAI API key or a compatible Responses gateway. Subscription users can still sign in when prompted. Keep keys out of chat. [Setup and troubleshooting](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#using-codex-with-an-api-key)
+
 ## Give Old Ox a first task
 
 Open **Chats**, select **Old Ox** and try a message like this.
@@ -82,7 +84,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.20/Banzi-Community-0.2.0-alpha.20.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.21/Banzi-Community-0.2.0-alpha.21.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -107,7 +109,7 @@ We recommend Windows for this preview. Scripts are provided for Apple silicon Ma
 
 1. Install Python 3.12, Node.js 22 with npm and a Codex CLI that supports app-server. Run the standalone setup command above in a fresh extraction. The Mac script installs keyring and cryptography inside a local `.venv`.
 2. Setup checks for Ego. If its CLI is missing, finish the installer from the [official download page](https://lite.ego.app/download), complete onboarding, reopen the terminal and run setup again.
-3. Setup installs the locked Node dependencies, including the Feishu SDK and QR code library. Sign in to the dedicated Codex environment. Banzi creates a workspace, a conversation and an Ego space for Old Ox. When you sign in to the local web page, check that the six digits in the system prompt match the ones on the page.
+3. Setup installs the locked Node dependencies, including the Feishu SDK and QR code library. Setup checks your Codex API configuration. Sign in if prompted. Banzi creates a workspace, a conversation and an Ego space for Old Ox. When you sign in to the local web page, check that the six digits in the system prompt match the ones on the page.
 4. Open **Chats**, select **Old Ox** and send a first task. Try “Prioritize these tasks and explain your choices. Reply to a customer today, submit a report tomorrow and organize files next week.” Add a follow-up in the same chat or hire another agent. You can do all of this in your browser.
 
 ### CLI

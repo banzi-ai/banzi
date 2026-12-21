@@ -416,6 +416,18 @@ class Team:
             self.models = {k: v for k, v in self.api.models().items() if k and v}
         return self.models
 
+    def with_default_effort(self, values):
+        # Model-only edits must not carry the previous model's effort over
+        # to a provider that accepts no explicit reasoning level.
+        if (
+            "model" in values
+            and "effort" not in values
+            and not settings.desktop()
+            and self.model_options().get(values["model"]) == [""]
+        ):
+            return dict(values, effort="")
+        return values
+
     def member(self, t, mid):
         m = t["members"].get(mid)
         ensure(m and not m.get("retired"), "成员不存在")
@@ -482,12 +494,20 @@ class Team:
                         "No Codex models available. Check sign-in.",
                     ),
                 )
-                model = os.getenv("BANZI_MODEL") or next(iter(options))
+                provider = None
+                if not settings.desktop() and not getattr(self, "demo", False):
+                    import provider_config
+
+                    provider = provider_config.active()
+                model = os.getenv("BANZI_MODEL") or (provider and provider.model) or next(iter(options))
                 ensure(
                     model in options,
                     tr("未找到指定模型", "Configured model unavailable."),
                 )
                 efforts = options[model]
+                effort = "medium" if "medium" in efforts else efforts[0]
+                if provider and provider.model in ("", model) and provider.effort in efforts:
+                    effort = provider.effort
                 self.hire(
                     dict(
                         name=tr("老黄牛", "Old Ox"),
@@ -499,7 +519,7 @@ class Team:
                         kind="牛",
                         avatar="56" if settings.desktop() else "01",
                         model=model,
-                        effort="medium" if "medium" in efforts else efforts[0],
+                        effort=effort,
                     ),
                     first=True,
                 )
@@ -560,6 +580,8 @@ class Team:
             t = self.get()
             ensure(first == (not t["members"]))
             mid = "deputy" if first else uuid.uuid4().hex
+            cfg = self.with_default_effort(cfg)
+            ensure("effort" in cfg, "模型或推理强度不可用")
             m = {
                 k: cfg[k]
                 for k in ("name", "role", "duty", "kind", "avatar", "model", "effort")
@@ -999,6 +1021,8 @@ class Team:
             m = self.member(t, mid)
             old = m.copy()
             fields = {"name", "avatar", "role", "duty", "model", "effort"}
+            if "model" in values and values["model"] != old["model"]:
+                values = self.with_default_effort(values)
             changed = {k for k in fields if k in values and values[k] != old.get(k)}
             if not changed:
                 return

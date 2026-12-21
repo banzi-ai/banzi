@@ -86,6 +86,25 @@ def codex_executable():
         ) from exc
 
 
+def session_member(m):
+    """A custom endpoint can pin one model without rewriting existing profiles."""
+    if not settings.desktop():
+        from provider_config import active
+
+        provider = active()
+        if provider and provider.model and provider.custom:
+            return dict(m, model=provider.model, effort=provider.effort)
+    return m
+
+
+def _model_args(m):
+    m = session_member(m)
+    args = {"model": m["model"]}
+    if m["effort"]:
+        args["effort"] = m["effort"]
+    return args
+
+
 def thread_permissions(c, guest):
     # Automatic review is not an instruction to approve. Shared workspaces
     # must not be able to elevate out of the verified per-user sandbox.
@@ -539,6 +558,10 @@ class _Connection:
                     }
                     env = {k: v for k, v in env.items() if k.upper() in keep}
                 env["CODEX_HOME"] = str(home)
+                from provider_config import active
+
+                if provider := active():
+                    provider.apply(args, env)
 
             # An update can finish between discovery and CreateProcess. Only
             # retry a missing binary before a process or RPC has been created.
@@ -665,6 +688,14 @@ class _Connection:
         # first so first-run setup does not depend on a specific subscription.
         result = {}
         desktop = settings.desktop()
+        provider = None
+        if not desktop:
+            from provider_config import active
+
+            provider = active()
+            if provider and provider.model and provider.custom:
+                # A proxy's configured model need not occur in Codex's built-in catalog.
+                return {provider.model: [provider.effort]}
         rows = self.rows("model/list", includeHidden=desktop)
         for model in sorted(rows, key=lambda m: not m.get("isDefault")):
             name = model.get("model") or model.get("id")
@@ -673,7 +704,7 @@ class _Connection:
             choices = list(
                 dict.fromkeys(
                     item["reasoningEffort"]
-                    for item in model.get("supportedReasoningEfforts", [])
+                    for item in (model.get("supportedReasoningEfforts") or [])
                     if item.get("reasoningEffort")
                 )
             )
@@ -682,6 +713,10 @@ class _Connection:
                 choices.sort(key=lambda effort: effort != default)
             if choices:
                 result.setdefault(name, choices)
+            elif not desktop:
+                result.setdefault(name, [""])
+        if provider and provider.model:
+            result.setdefault(provider.model, [provider.effort])
         if not result:
             raise Rejected(
                 tr(
@@ -745,7 +780,8 @@ class _Connection:
 
     def config(self, m, c):
         self._scope(c)
-        cfg = {"model_reasoning_effort": m["effort"]}
+        m = session_member(m)
+        cfg = {"model_reasoning_effort": m["effort"]} if m["effort"] else {}
         if self.guest:
             from browser_tool import servers
 
@@ -805,7 +841,7 @@ class _Connection:
                 raise Rejected(tr("项目归属待核", "Project ownership mismatch."))
         self.call("thread/name/set", threadId=tid, name=m["name"])
         self.call(
-            "thread/settings/update", threadId=tid, model=m["model"], effort=m["effort"]
+            "thread/settings/update", threadId=tid, **_model_args(m)
         )
         return tid
 
@@ -849,8 +885,7 @@ class _Connection:
         self.call(
             "thread/settings/update",
             threadId=c["thread"],
-            model=m["model"],
-            effort=m["effort"],
+            **_model_args(m),
         )
         self.call("thread/name/set", threadId=c["thread"], name=m["name"])
 
@@ -909,7 +944,7 @@ class _Connection:
         self.turn = self.started = self.completed = None
         self.pending_client = client_id
         try:
-            o = self.call("turn/start", model=m["model"], effort=m["effort"], **opts)
+            o = self.call("turn/start", **_model_args(m), **opts)
         except Rejected:
             self.pending_client = None
             raise

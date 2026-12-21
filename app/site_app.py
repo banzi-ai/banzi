@@ -13,7 +13,7 @@ import settings
 from bridge import Bridge
 from login import DesktopLogin
 from messages import Dispatcher, file_ok, ticket
-from native import Rejected, Unknown, key
+from native import Rejected, Unknown, key, session_member
 from settings import language, project_links, is_guest_enabled, tr
 from team import BASE, MANAGEMENT, Team, allowed, ensure, sender_name, teammate_name
 
@@ -296,6 +296,7 @@ class App:
             for m in t["members"].values():
                 if m.get("retired") or not m.get("ready"):
                     continue
+                m = session_member(m)
                 c = self.owner(m["id"])
                 info = self.f.info(m["id"])
                 if role != "owner":

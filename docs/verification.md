@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.21 | 在 Windows 临时环境中，用本机 Codex 和模拟 Responses 接口核对自定义模型、环境变量密钥和文件密钥。首次对话收到回复，重启后恢复原会话。Ego 使用模拟空间，未调用外部付费模型。 |
 | 班子 Banzi 0.2.0-alpha.20 | 检查页眉和标签页图标、中英文社区赞助链接、隐藏选项和自定义仓库配置。 |
 | 班子 Banzi 0.2.0-alpha.19 | 使用合成数据检查中英文协作指引、已有成员升级、新成员首次建会话和重复启动。检查班友资料隔离，协作名单排除自己、已撤权和离岗成员。 |
 | 班子 Banzi 0.2.0-alpha.18 | Windows 上 157 项 Python 测试、110 项 Node.js 测试通过。中英文演示都完成了找老黄牛招聘和给新成员发送任务。在独立的测试目录中，不接入飞书，使用真实 Codex app-server、Ego 空间和本地模拟模型，验证了网页收发、附件、改岗及重启后恢复原会话和文件。本次没有实测 Mac 安装或飞书收发。 |
@@ -42,6 +43,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.21** was tested in isolated Windows directories with a local Codex runtime and a simulated Responses endpoint. Tests covered custom models, API keys from the environment and file authentication, first replies and history after restarting. The checks used a simulated Ego space and no paid model calls.
 
 **Banzi 0.2.0-alpha.20** covers the header and tab icon, the Community sponsor link in both languages, opt-out and custom repository settings.
 

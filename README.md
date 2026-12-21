@@ -23,6 +23,8 @@
 
 Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md)检查环境、下载班子、安装依赖并打开本机网页。遇到系统授权、账号登录或六位数字核对时，按提示亲自确认即可。（据说先点个 ⭐ Star，再安装会更顺利哦。）
 
+**已经用 API 跑 Codex？** 在同一个终端环境启动班子即可。首次启动会识别本机的 OpenAI API Key 或兼容 Responses 接口的网关。使用订阅的用户仍可按提示登录。请勿把密钥发到聊天里。[配置与排查](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#codex-api)
+
 ## 给老黄牛派第一件事
 
 打开「牛马会话」，选「老黄牛」，直接说你想做什么。
@@ -90,7 +92,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 <details>
 <summary>自己下载安装或试用离线演示</summary>
 
-### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.20/Banzi-Community-0.2.0-alpha.20.zip)
+### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.21/Banzi-Community-0.2.0-alpha.21.zip)
 
 下载预览版后，在解压目录里打开下表中的启动文件。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。如果下载的是 GitHub 源码，请先进入 `app/`。
 
@@ -111,7 +113,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 
 1. 安装 Python 3.12、Node.js 22（含 npm）以及带 app-server 的 Codex CLI。Windows 需要让 `python` 或 `py` 指向正确版本，Mac 需要 `python3`。Mac 启动脚本会在解压目录创建 .venv 并安装钥匙串和加密依赖。
 2. 在新的独立目录启动真实配置向导。若缺少 Ego 命令，向导会打开 [Ego 官方下载页](https://lite.ego.app/download)。由你完成系统安装和初始设置，重开终端再运行向导。已安装且命令可用时直接复用。
-3. 向导会在本目录安装锁定的 Node 依赖，其中包含飞书 SDK 和二维码组件。按提示登录专用 Codex 环境。班子会为老黄牛创建工作目录、Codex 对话和独立 Ego 空间。首次登录网页时，请在自己的电脑上核对网页和系统窗口的六位数字。
+3. 向导会在本目录安装锁定的 Node 依赖，其中包含飞书 SDK 和二维码组件。向导自动检测 Codex 的 API 配置，需要登录时再按提示操作。班子会为老黄牛创建工作目录、Codex 对话和独立 Ego 空间。首次登录网页时，请在自己的电脑上核对网页和系统窗口的六位数字。
 4. 打开「牛马会话」，选择老黄牛，试着发送「把这三件事按优先级排好，说明理由。今天回复客户、明天交周报、下周整理资料。」在同一对话补充要求，或按下方的招聘步骤组建团队。只用网页的话，到这里就可以开始工作了。
 
 ### 命令行启动

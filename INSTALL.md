@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.20](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.20) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.20.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.20/Banzi-Community-0.2.0-alpha.20.zip) |
-| SHA-256 | `b34c751a95920cf54d2ed85e52041d397597db475bd1487de163d04bb7a689b3` |
+| 发布版 · Release | [v0.2.0-alpha.21](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.21) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.21.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.21/Banzi-Community-0.2.0-alpha.21.zip) |
+| SHA-256 | `5d1bc68500db8301724fc7dc80dad0452a2096e38782ab9f85632216256f4725` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -40,6 +40,10 @@ Install the standalone web app for the current user, start it and open it in the
 使用持续运行的独立进程，在启动目录执行。服务正常时命令会保持运行。英文界面把 `zh` 换成 `en`。
 
 Launch a separate, long-running process in the extracted folder. A healthy server keeps running. For English, replace `zh` with `en`.
+
+默认保留班子已有的专用登录。初次安装从当前用户的 Codex 配置和启动环境识别 API。使用环境变量时请从同一终端启动，不要让用户把密钥发到聊天或贴入命令。使用自定义网关时，需支持 Responses 接口。用户明确选择 API 时追加 `--auth api`，要求单独登录时追加 `--auth login`。网页启动只说明服务可用，第一条对话可验证模型和额度。不要自动发送付费测试消息。
+
+Setup preserves an existing Banzi sign-in. On first use it checks the current Codex configuration and launch environment for API access. Start from the same terminal if keys are supplied by environment variables. Never ask for keys in chat or command arguments. Custom gateways must support Responses. Append `--auth api` or `--auth login` only if the user selects that mode. The local page confirms startup. The first chat tests model access, so avoid automated billable requests.
 
 **Windows** · 如果需要，把 `python` 换成已核实的解释器路径。Use the verified Python executable if needed.
 
@@ -69,6 +73,6 @@ Content-Length: 2
 {}
 ```
 
-新装成功应返回 HTTP 200，`version` 为 `0.2.0-alpha.20`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。
+新装成功应返回 HTTP 200，`version` 为 `0.2.0-alpha.21`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。
 
-For a new installation expect HTTP 200, `version` equal to `0.2.0-alpha.20`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder.
+For a new installation expect HTTP 200, `version` equal to `0.2.0-alpha.21`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder.

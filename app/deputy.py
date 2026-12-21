@@ -7,7 +7,7 @@ from copy import deepcopy
 from datetime import date
 from pathlib import Path
 
-from native import key, Rejected
+from native import key, Rejected, session_member
 from settings import tr
 from team import GUIDES, MANAGEMENT, allowed, atomic, ensure, imported_skills, skill
 
@@ -189,7 +189,7 @@ def prepare(team, t, plan, req):
     ensure(req and req["request"] == plan["request"])
     skills = {slug: path for path, slug in team.available_skills().items()}
     state = deepcopy(t)
-    deputy = t["members"]["deputy"]
+    deputy = session_member(t["members"]["deputy"])
     prepared = []
     for idx, item in enumerate(plan["changes"]):
         ensure(
@@ -284,9 +284,10 @@ def prepare(team, t, plan, req):
                 set(item["changes"])
                 <= {"name", "role", "duty", "avatar", "model", "effort"}
             )
-            m.update(item["changes"])
+            changes = team.with_default_effort(item["changes"])
+            m.update(changes)
             team.validate(state, m)
-            prepared.append((op, name, m["id"], item["changes"]))
+            prepared.append((op, name, m["id"], changes))
         else:
             ensure(op in ("bind", "unbind") and set(item) == {"op", "name", "skill"})
             slug = item["skill"]

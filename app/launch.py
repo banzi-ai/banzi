@@ -193,6 +193,7 @@ def main(argv=None):
     )
     p.add_argument("--lang", choices=("en", "zh"), default=language())
     p.add_argument("--no-open", action="store_true")
+    p.add_argument("--auth", choices=("auto", "api", "login"), default="auto")
     a = p.parse_args(argv)
     if settings.desktop() and a.mode in ("setup", "run"):
         print(
@@ -218,20 +219,24 @@ def main(argv=None):
             finally:
                 team.s.db.close()
         return 0
-    if not check(a.mode == "setup"):
-        print(
-            tr(
-                "补齐依赖后运行 setup。",
-                "Install missing prerequisites, then run setup.",
-            )
-        )
-        return 1
     if a.mode == "check":
-        return 0
+        return 0 if check() else 1
+
+    import provider_config
+
+    source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     root = data_root()
-    prepare(root)
-    with single_writer(root):
-        if a.mode == "setup":
+    dedicated = prepare(root)
+    with single_writer(root), provider_config.session(source, dedicated, a.auth) as api:
+        if not check(a.mode == "setup"):
+            print(tr("补齐依赖后运行 setup。", "Install missing prerequisites, then run setup."))
+            return 1
+        if api:
+            print(tr(
+                "已选用本机 Codex API 配置。请通过首次对话核对连接。",
+                "Using your local Codex API configuration. Check the connection in your first chat.",
+            ))
+        elif a.mode == "setup":
             login(root)
         from team import Team
 

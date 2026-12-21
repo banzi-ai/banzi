@@ -2,6 +2,7 @@
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 import os
@@ -19,6 +20,62 @@ from demo import DemoAgent, EphemeralCodec
 from messages import Dispatcher, LEGACY_HINTS, DESKTOP_HINTS, without_channel_hint
 from native import Rejected
 from site_app import App
+
+
+class StandaloneModels(TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(
+            os.environ, BANZI_MODEL="", BANZI_LANG="zh", BANZI_DISCOVER_DESKTOP_SKILLS="0"
+        ))
+        self.enterContext(patch("settings.desktop", return_value=False))
+        self.provider = SimpleNamespace(model="custom", effort="", custom=False)
+        self.enterContext(patch("provider_config.active", return_value=self.provider))
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve()
+        api = DemoAgent()
+        api.models = Mock(return_value={"regular": ["high", "medium"], "custom": [""]})
+        self.t = team.Team(
+            folder, api=api, ego=Mock(side_effect=range(10)), codec=EphemeralCodec()
+        )
+        self.addCleanup(self.t.s.db.close)
+
+    def test_configured_model_hiring_and_model_only_edits(self):
+        self.t.setup()
+        with patch("site_app.Bridge"):
+            app = App(self.t, 0)
+        first = app.handle("owner", "members", {})
+        self.assertEqual(first["models"]["custom"], [""])
+        self.assertEqual(first["rows"][0]["model"], "custom")
+        self.assertEqual(first["rows"][0]["effort"], "")
+        card = dict(name="Finch", role="Editor", kind="牛", avatar="01",
+                    duty="Review notes", model="custom")
+        mid = app.handle("owner", "hire", card)["mid"]
+        self.assertEqual(self.t.get()["members"][mid]["effort"], "")
+        app.handle("owner", "edit", dict(mid=mid, model="regular", effort="high"))
+        with self.assertRaises(Rejected):
+            app.handle("owner", "edit", dict(mid=mid, effort=""))
+        with self.assertRaises(Rejected):
+            app.handle("owner", "edit", dict(mid=mid, model="custom", effort="high"))
+        plan = dict(request="x", changes=[dict(op="edit", name="Finch", changes={"model": "custom"})])
+        steps = deputy.prepare(self.t, self.t.get(), plan, dict(request="x", actions=["edit"]))
+        self.assertEqual(steps[0][3], dict(model="custom", effort=""))
+        app.handle("owner", "edit", dict(mid=mid, model="custom"))
+        self.assertEqual(self.t.get()["members"][mid]["effort"], "")
+        self.provider.model = "regular"
+        self.t.setup()
+        self.assertEqual(self.t.get()["members"]["deputy"]["model"], "custom")
+
+    def test_configured_effort_overrides_medium_when_supported(self):
+        self.provider.model = "regular"
+        self.provider.effort = "high"
+        self.t.setup()
+        self.assertEqual(self.t.get()["members"]["deputy"]["effort"], "high")
+
+    def test_explicit_model_override_does_not_inherit_another_models_effort(self):
+        self.provider.effort = "high"
+        with patch.dict(os.environ, BANZI_MODEL="regular"):
+            self.t.setup()
+        deputy_card = self.t.get()["members"]["deputy"]
+        self.assertEqual((deputy_card["model"], deputy_card["effort"]), ("regular", "medium"))
 
 
 class Upgrade(TestCase):

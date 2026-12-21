@@ -168,8 +168,12 @@ function render(){
 }
 function populateEfforts(model,field,preferred){
  field.replaceChildren();
- for(const effort of data.models[model.value]||[])field.add(option(effort,effort[0].toUpperCase()+effort.slice(1)));
- if(data.models[model.value]?.includes(preferred))field.value=preferred
+ const choices=data.models[model.value]||[];
+ for(const effort of choices){
+  const label=effort===''?msg('跟随模型默认设置'):effort[0].toUpperCase()+effort.slice(1);
+  field.add(option(effort,label))
+ }
+ if(choices.includes(preferred))field.value=preferred
 }
 function addField(grid,title,field,cls){
  const label=el('label',null,cls);
@@ -279,7 +283,7 @@ function hire(){
   if(create.disabled)return;
   if(!pic)return display(error,msg('头像或类型不可用'));
   if(![name,role,duty].every(x=>x.value.trim()))return display(error,msg('请填写姓名、岗位和职责。'));
-  if(!model.value||!effort.value)return display(error,msg('请选择可用的模型和推理强度。'));
+  if(!model.value||!data.models[model.value]?.includes(effort.value))return display(error,msg('请选择可用的模型和推理强度。'));
   display(error,'');create.disabled=cancel.disabled=recommend.disabled=true;skills.disable(true);display(create,msg('招聘中…'));
   const selected=[...skills.selected];
   let hired=false;
@@ -615,6 +619,9 @@ function card(m,v){
  const initial=values();
  async function save(){
   const changes=Object.fromEntries(Object.entries(values()).filter(([k,value])=>value!==initial[k]&&value!==m[k]));
+  // The blank initial selection for a retired model and a new model's valid
+  // default have the same HTML value. Send the default on an explicit switch.
+  if(changes.model&&ctl.effort.value!==m.effort)changes.effort=ctl.effort.value;
   if(Object.keys(changes).length)await api('edit',{mid:id,...changes});
   await refresh();toast(msg('名片已保存'))
  }
