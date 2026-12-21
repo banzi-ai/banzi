@@ -1,7 +1,6 @@
 'use strict';
 const $=s=>document.querySelector(s),nav=$('nav'),work=$('#work'),people=$('#people'),dialog=$('#dialog');
 let tokenKey,token='',data,tab=0,mid,version=0,toastTimer;
-let pageVersion,lastUpdate;
 let pasteToChat=null,applyRoster=null,rosterRequest=null,disposeView=null;
 let resumeChat=null;
 function resumeView(){
@@ -18,31 +17,12 @@ const safe=f=>async(...args)=>{try{await f(...args)}catch(e){toast(errorLabel(e)
 function button(t,click,cls){let b=el('button',t,cls);b.onclick=safe(click);return b}
 function box(cls,...items){let d=el('div',null,cls);d.append(...items);return d}
 function toast(t){let o=$('output');o.hidden=false;display(o,t);clearTimeout(toastTimer);toastTimer=setTimeout(()=>o.hidden=true,4800)}
-function showUpdate(){
- const notice=data.update;
- if(!notice||data.role!=='owner'||data.desktop||data.demo||document.hidden||dialog.open)return;
- const {id,state,version:release}=notice;
- if(!['installed','rollback'].includes(state)||typeof id!=='string'||!id||
-    typeof release!=='string'||!release)return;
- // Do not interrupt an action's own feedback. The next member poll can retry.
- if(toastTimer&&!$('output').hidden)return;
- const key='banzi.community.update',receipt=state+':'+id;
- if(lastUpdate===receipt)return;
- try{
-  if(localStorage.getItem(key)===receipt)return;
-  localStorage.setItem(key,receipt)
- }catch{/* Keep the in-page receipt even when storage is unavailable. */}
- lastUpdate=receipt;
- if(state==='rollback')toast(msg('班子已回退至 v{0}。',release));
- else if(release===pageVersion)toast(msg('班子已更新至 v{0}。',release));
- else toast(msg('班子已更新至 v{0}。刷新页面即可使用新版界面。',release))
-}
 function validSetting(setting){
  return typeof setting?.enabled==='boolean'&&typeof setting.locked==='boolean'
 }
 function showActor(){
  const actor=$('#actor');
- const configurable=data.role==='owner'&&!data.desktop&&!data.demo&&validSetting(data.autoUpdate);
+ const configurable=data.role==='owner'&&!data.demo&&validSetting(data.autoUpdate);
  if(!configurable){
   actor.replaceChildren();
   display(actor,data.role?msg(data.role==='owner'?'班长':'老黄牛 · 管理'):'');
@@ -56,7 +36,7 @@ function showActor(){
  actor.replaceChildren(open)
 }
 function updateSettings(){
- if(data.role!=='owner'||data.desktop||data.demo||!validSetting(data.autoUpdate))return;
+ if(data.role!=='owner'||data.demo||!validSetting(data.autoUpdate))return;
  const toggle=el('input'),status=el('small'),lock=el('p',msg('环境变量 BANZI_AUTO_UPDATE=0 已关闭自动更新。移除该设置并重启班子后可在这里修改。'));
  toggle.type='checkbox';toggle.setAttribute('role','switch');
  status.setAttribute('role','status');
@@ -76,12 +56,16 @@ function updateSettings(){
   }catch(e){display(status,errorLabel(e))}
   finally{paint()}
  };
- const label=el('label',null,'update-setting');
+ const label=el('label',null,'update-setting'),running=el('small');
  label.append(el('span',msg('自动更新')),toggle);
- dialog.replaceChildren(box('row',el('h2',msg('设置')),button(msg('关闭'),()=>dialog.close(),'minor')),
-  label,el('p',msg('班子启动时及运行期间每 6 小时检查一次 GitHub 发布的新版（含测试版）。空闲约 30 秒且没有飞书消息在处理时自动切换。')),
+ dialog.replaceChildren(box('row',el('h2',msg('设置')),running,button(msg('关闭'),()=>dialog.close(),'minor')),
+  label,el('p',data.desktop?msg('班子会在空闲时先备份，再自动更新。'):msg('班子启动时及运行期间每 6 小时检查一次 GitHub 发布的新版（含测试版）。空闲约 30 秒且没有飞书消息在处理时自动切换。')),
   el('p',msg('关闭后停止自动更新，保留当前版本。')),lock,status);
- dialog.showModal()
+ dialog.showModal();
+ // The page may predate a silent restart. Check the running service only on demand.
+ api('check').then(({version})=>{
+  if(typeof version==='string'&&version)display(running,msg('当前运行版本 v{0}',version))
+ }).catch(()=>{/* The settings form remains usable while the service reconnects. */})
 }
 const error=async r=>{if(!r.ok)throw Object.assign(Error((await r.json()).error||'未能完成操作'),{status:r.status});return r};
 async function api(name,x={}){
@@ -148,7 +132,6 @@ async function login(){
   // Read the correct credential only after identifying this installation.
   // Existing desktop owners keep their original local login on upgrade.
   if(!tokenKey){
-   pageVersion=r.version;
    tokenKey=r.desktop?'banzi':'banzi.community.token';
    token=(r.desktop&&sessionStorage.manager)||localStorage.getItem(tokenKey)||'';
    if(token)r=await api('check')
@@ -181,7 +164,6 @@ async function login(){
   if(r.role!=='owner'){tab=1;nav.children[0].disabled=true}
   await refresh();
   $('#login').hidden=true;$('#body').hidden=nav.hidden=false;
-  showUpdate()
  }catch(e){
   display(loginError,errorLabel(e));loginError.hidden=false;display(sign,msg('重试'));sign.onclick=login;sign.disabled=false
  }
@@ -209,7 +191,6 @@ async function syncMembers(){
   if(settingsChanged)showActor();
   if(changed)drawMembers();
   applyRoster?.(current(),changed);
-  showUpdate()
  }catch{/* Background updates retry without interrupting a draft. */}
  finally{if(rosterRequest===v)rosterRequest=null}
 }
@@ -948,7 +929,12 @@ function summary(v){
  const owner=data.role==='owner',user=select([['',msg('所有人')]]);
  display(user,msg('委托人'),'aria-label');
  display(member,msg('成员'),'aria-label');display(kind,msg('类型'),'aria-label');
- const rows=box('entries');let seq=0,lastQuery='',lastUsers='';
+ const pageSize=40,rows=box('entries'),count=el('span');
+ let page=1,pages=1,seq=0,pending=false,lastQuery='',lastUsers='';
+ const previous=button(msg('上一页'),()=>query(page-1),'minor');
+ const next=button(msg('下一页'),()=>query(page+1),'minor');
+ const pager=box('summary-pages',count,previous,next);
+ count.setAttribute('role','status');
  rows.tabIndex=0;rows.setAttribute('role','region');display(rows,msg('工作摘要，按记录时间倒序'),'aria-label');
  function timestamp(x){
   const label=x.recordedAt||x.date,dt=el('time',label),stamp=el('small',null,'summary-stamp');
@@ -958,21 +944,51 @@ function summary(v){
   if(x.range||label.slice(0,10)!==x.date)stamp.append(el('span',x.range||msg('归属日期 {0}',x.date),'summary-period'));
   return stamp
  }
- async function query(background=false){
-  let n=++seq;
+ async function query(target,background=false){
+  if(version!==v||background&&pending)return;
+  const n=++seq;
   const chosen=user.value,filters={mid:member.value,kind:kind.value,day:day.value,user:chosen};
-  const {items,users}=await api('summary',filters);
-  if(version!==v||n!==seq)return;
+  pending=true;
+  if(!background){
+   previous.disabled=next.disabled=true;
+   rows.setAttribute('aria-busy','true')
+  }
+  try{
+   const result=await api('summary',{...filters,page:target,pageSize});
+   if(version===v&&n===seq)show(result,filters,target,background)
+  }catch(e){
+   if(version!==v||n!==seq)return;
+   if(!lastQuery)display(count,errorLabel(e));
+   else if(!background)throw e
+  }finally{
+   if(version===v&&n===seq){
+    pending=false;
+    previous.disabled=page<=1;next.disabled=page>=pages;
+    rows.removeAttribute('aria-busy')
+   }
+  }
+ }
+ function show(result,filters,target,background){
+  const {users}=result,chosen=filters.user;
+  // Legacy services return all filtered entries already sorted newest first.
+  const paged=Number.isSafeInteger(result.total)&&Number.isSafeInteger(result.page);
+  const total=paged?result.total:result.items.length;
+  const size=paged&&result.pageSize>0?result.pageSize:pageSize;
+  pages=Math.max(1,Math.ceil(total/size));
+  const current=Math.max(1,Math.min(paged?result.page:target,pages));
+  const items=paged?result.items:result.items.slice((current-1)*size,current*size);
   const customNames=new Set((users||[]).filter(p=>p.custom).map(p=>p.key));
   if(owner&&users&&lastUsers!==JSON.stringify(users)){
    lastUsers=JSON.stringify(users);
    user.replaceChildren(option('',msg('所有人')),...users.map(p=>option(p.key,p.custom?p.name:userLabel(p.name))));
    user.value=chosen;
   }
-  const signature=JSON.stringify([filters,items,lastUsers,data.rows.map(m=>[m.id,m.name])]);
+  const signature=JSON.stringify([filters,current,total,items,lastUsers,data.rows.map(m=>[m.id,m.name])]);
   if(background&&signature===lastQuery)return;
   lastQuery=signature;
-  const scroll=background?rows.scrollTop:0;
+  const scroll=background&&page===current?rows.scrollTop:0;
+  page=current;
+  display(count,msg('共 {0} 条 · 第 {1} / {2} 页',total,page,pages));
   rows.replaceChildren();
   if(!items.length)rows.append(el('p',msg(chosen?'当前筛选条件下，这位委托人没有工作摘要。':'这个范围内还没有摘要。'),'empty'));
   for(const x of items){
@@ -983,6 +999,12 @@ function summary(v){
   }
   rows.scrollTop=scroll
  }
+ function reset(){
+  page=pages=1;lastQuery='';
+  rows.replaceChildren();
+  display(count,msg('正在加载…'));
+  return query(1)
+ }
  const filter=box('filter',day,member);
  if(owner)filter.append(user);
  filter.append(kind);
@@ -991,12 +1013,13 @@ function summary(v){
   if(changed){
    const chosen=member.value;
    member.replaceChildren(option('',msg('全部成员')),...data.rows.map(m=>option(m.id,m.name)));
-   member.value=data.rows.some(m=>m.id===chosen)?chosen:''
+   member.value=data.rows.some(m=>m.id===chosen)?chosen:'';
+   if(chosen!==member.value){reset().catch(()=>{});return}
   }
   // Feishu display names may arrive after the first response.
-  query(true).catch(()=>{})
+  query(page,true).catch(()=>{})
  };
- day.onchange=member.onchange=user.onchange=kind.onchange=safe(()=>query());
- work.append(box('panel summary-panel'+(owner?' with-users':''),filter,head,rows));safe(query)()
+ day.onchange=member.onchange=user.onchange=kind.onchange=safe(reset);
+ work.append(box('panel summary-panel'+(owner?' with-users':''),filter,head,rows,pager));safe(reset)()
 }
 login();

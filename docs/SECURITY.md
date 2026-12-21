@@ -2,7 +2,7 @@
 
 ## 适用范围
 
-班子 Banzi **0.2.0-alpha.25** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
+班子 Banzi **0.2.0-alpha.26** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
 
 两种安装共用源码。全新独立安装使用专属数据目录和 Codex 环境。原桌面安装使用原入口、原工作区和本机已有的扩展。发布包不含原桌面团队的任何数据、账号凭据、私有技能或业务扩展。**不要把真实工作区、数据库、安装标记或扩展复制进解压目录。** 数据库中的绝对路径可能仍指向正在使用的文件。独立测试应使用合成数据。
 
@@ -16,7 +16,7 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 默认开启自动更新。班长可在网页右上角「班长 · 设置」里关闭或重新开启「自动更新」。开关保存在本机，重启后仍然有效。关闭后，已经下载但尚未切换的更新也不会安装。启动环境中禁用自动更新时，网页开关为只读。
 
-班子会等待连续空闲约 30 秒且飞书收发完成，再把 `BanziCommunity` 备份到同级的 `BanziUpdates`。启动器目录保留原样。新版接单前若未通过启动检查，启动器会自动回退。新版开始接单后，不再用旧备份覆盖数据。班长可在网页上看到更新或回退后的版本。
+班子会等待连续空闲约 30 秒且飞书收发完成，再把 `BanziCommunity` 备份到同级的 `BanziUpdates`。启动器目录保留原样。新版接单前若未通过启动检查，启动器会自动回退。新版开始接单后，不再用旧备份覆盖数据。自动更新成功、失败和回退时都不主动通知。班长可随时打开右上角的「设置」查看当前运行版本和自动更新开关。
 
 `BanziUpdates` 中既有备份也有会被执行的新版程序。请限制这两个目录的读写权限，避免上传、共享或手工替换其中的文件。启动器会清理旧版本及关联备份，需长期保存的资料请另行备份。若想自行审核后再升级，启动前设 `BANZI_AUTO_UPDATE=0`，保留已生效版本并关闭后续自动更新。
 
@@ -41,7 +41,7 @@ Use the repository's private **Report a vulnerability** feature if the maintaine
 
 Run locally under a trusted OS account. Never expose the administrative UI over a tunnel or a shared reverse proxy. Accept only login prompts you initiated and check the port and digits. Use a separate OS account and browser profile on shared machines.
 
-Banzi **0.2.0-alpha.25** uses the same code for both installation types. Standalone setup has dedicated data and Codex storage. Original desktop installations use their existing launcher, workspace and locally installed extensions. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
+Banzi **0.2.0-alpha.26** uses the same code for both installation types. Standalone setup has dedicated data and Codex storage. Original desktop installations use their existing launcher, workspace and locally installed extensions. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
 
 Windows protects SQLite values with per-user DPAPI. On macOS the encryption key lives in Keychain and keychain.id identifies it. Attachments, outputs, work logs and the separate Codex sign-in and thread files are outside that protection. Treat the entire data folder and backups as sensitive.
 
@@ -53,7 +53,7 @@ By default, the official standalone ZIP launcher checks [GitHub releases](https:
 
 Automatic updates are on by default. The owner can turn them off or back on in **Settings** at the top right. This preference survives restarts. Turning it off cancels any staged update that has yet to switch. If the launch environment disables updates, the switch is read-only.
 
-Banzi waits for about 30 seconds of idle time and for Feishu messages to finish processing. It backs up `BanziCommunity` to the adjacent `BanziUpdates` folder and leaves the launcher folder intact. If the new version fails startup checks before accepting work, the launcher rolls back automatically. Once the new version accepts work, it preserves the current data. The web app shows the owner which version is active after an update or rollback.
+Banzi waits for about 30 seconds of idle time and for Feishu messages to finish processing. It backs up `BanziCommunity` to the adjacent `BanziUpdates` folder and leaves the launcher folder intact. If the new version fails startup checks before accepting work, the launcher rolls back automatically. Once the new version accepts work, it preserves the current data. Updates, failures and rollbacks are silent. Open Settings at the top right to see the running version and the automatic update switch.
 
 `BanziUpdates` holds both backups and executable code. Restrict read and write access to both folders. Avoid uploading, sharing or manually replacing their contents. The launcher removes older versions and associated backups, so keep separate backups for long-term recovery. To review future releases yourself, set `BANZI_AUTO_UPDATE=0` before launch. This leaves the current version active.
 

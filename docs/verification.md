@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.26 | 验证自动更新、失败与回退均静默，设置显示运行版本，工作摘要按筛选结果翻页。 |
 | 班子 Banzi 0.2.0-alpha.25 | 用合成数据检查桌面会话归属修复、主动移走的会话保持原位、可选扩展缺失时照常启动，以及慢速下载和超时处理。 |
 | 班子 Banzi 0.2.0-alpha.24 | 验证默认自动更新、关闭和重新开启、重启保留设置、取消待切换更新。长会话按页加载，检查切换会话、已读消息不重复和草稿保留。在 Windows 临时目录里模拟发布，启动独立子进程核对忙时延后、空闲切换、原入口重启、启动失败回退和最新记录保留。模拟飞书收发、附件和连接恢复，未连接真实飞书。 |
 | 班子 Banzi 0.2.0-alpha.21 | 在 Windows 临时环境中，用本机 Codex 和模拟 Responses 接口核对自定义模型、环境变量密钥和文件密钥。首次对话收到回复，重启后恢复原会话。Ego 使用模拟空间，未调用外部付费模型。 |
@@ -45,6 +46,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.26** covers silent updates, version display in Settings and pagination of filtered work summaries.
 
 **Banzi 0.2.0-alpha.25** includes tests for desktop project links, intentional moves, optional adapter availability and bounded downloads on slower connections.
 

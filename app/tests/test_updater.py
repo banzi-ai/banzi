@@ -234,7 +234,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.log.read_text(), "before")
         state = u.state(self.home)
         self.assertEqual(state["blocked"], NEXT)
-        self.assertEqual(state["notice"]["state"], "rollback")
+        self.assertNotIn("notice", state)
 
     def test_interrupted_trial_restored_on_next_launch(self):
         self.transaction()
@@ -257,7 +257,8 @@ class ControllerTests(unittest.TestCase):
             ), patch.object(u.threading, "Thread"):
                 http = NS(app=application())
                 u.ready(http, control.name[4:])
-                self.assertEqual(http.app.t.update_notice["state"], "installed")
+                self.assertFalse(hasattr(http.app.t, "update_notice"))
+                self.assertNotIn("notice", u.state(self.home))
             self.log.write_text("new")
             return 0, None
 
@@ -332,21 +333,28 @@ class ControllerTests(unittest.TestCase):
 
     def test_corrupt_database_never_switches(self):
         (self.store / "state.sqlite").write_bytes(b"invalid")
-        self.assertEqual(
-            self.run_controller([(u.SWITCH, SLOT), (0, None)]),
-            [(self.base, ["setup"]), (self.base, ["run"])],
-        )
+        def restarted(*args):
+            self.assertGreater(args[-1], u.time.monotonic())
+            return 0, None
+
+        with patch("builtins.print") as output:
+            self.assertEqual(
+                self.run_controller([(u.SWITCH, SLOT), restarted]),
+                [(self.base, ["setup"]), (self.base, ["run"])],
+            )
+            output.assert_not_called()
         self.assertEqual(u.state(self.home), {})
 
     def test_unavailable_metadata_keeps_worker(self):
         child = Mock(returncode=0)
         child.poll.side_effect = [None, 0]
         (self.home / "ready").touch()
-        with patch.object(u.source, "latest", side_effect=OSError):
+        with patch.object(u.source, "latest", side_effect=OSError), patch("builtins.print") as output:
             self.assertEqual(
                 u.wait_worker(child, self.home, self.home, "1.0.0", True, None),
                 (0, None),
             )
+            output.assert_not_called()
         self.assertFalse((self.home / "request").exists())
         child.kill.assert_not_called()
 

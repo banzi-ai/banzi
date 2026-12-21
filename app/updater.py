@@ -182,10 +182,6 @@ def monitor(http, control):
             since = None
 
 
-def _notice(status, version):
-    return dict(id=uuid4().hex, state=status, version=version)
-
-
 def ready(http, worker):
     """The child holds the writer lock and the port. No jobs or HTTP yet."""
     home = settings.data_root().parent / "BanziUpdates"
@@ -198,11 +194,9 @@ def ready(http, worker):
     if tx:
         if tx["version"] != settings.VERSION or bundle(home, tx) != settings.BASE:
             raise RuntimeError("Unexpected candidate")
-        data.update(active=tx, notice=_notice("installed", settings.VERSION))
+        data["active"] = tx
         data.pop("blocked", None)
-    notice = data.get("notice")
-    if notice and notice.get("version") == settings.VERSION:
-        http.app.t.update_notice = notice
+        data.pop("notice", None)
     http.app.update_preference = Preference(home)
     gate = http.app.update_gate = Gate()
     threading.Thread(target=monitor, args=(http, control), daemon=True).start()
@@ -377,7 +371,8 @@ def restore(root, home, data):
                 raise RuntimeError("Unexpected data during recovery")
             entry.rename(path)
     data.pop("pending")
-    data.update(blocked=slot["version"], notice=_notice("rollback", slot["previous"]))
+    data["blocked"] = slot["version"]
+    data.pop("notice", None)
     save(home / "state.json", data)
 
 
@@ -405,10 +400,9 @@ def spawn(base, args, control):
     )
 
 
-def wait_worker(child, home, control, version, enabled, trial):
+def wait_worker(child, home, control, version, enabled, trial, due=0):
     candidate = None
     pref = Preference(home)
-    due = 0
     deadline = time.monotonic() + 300
     while child.poll() is None:
         if trial and time.monotonic() >= deadline:
@@ -457,13 +451,8 @@ def wait_worker(child, home, control, version, enabled, trial):
                     else:
                         retire(home, slot)
             except Exception:
-                print(
-                    settings.tr(
-                        "暂时无法更新，继续使用当前版本。",
-                        "Update unavailable. Keeping the current version.",
-                    ),
-                    flush=True,
-                )
+                # Keep serving and retry at the next scheduled check.
+                due = time.monotonic() + PERIOD
         try:
             child.wait(timeout=1)
         except subprocess.TimeoutExpired:
@@ -479,6 +468,7 @@ def supervise(base, args, restart, writer):
     private(root)
     private(root / ".private")
     enabled = os.getenv("BANZI_AUTO_UPDATE") != "0"
+    due = 0
     with writer(home):
         with writer(root):
             data = state(home)
@@ -501,8 +491,9 @@ def supervise(base, args, restart, writer):
                     code, candidate = 1, None
                 else:
                     code, candidate = wait_worker(
-                        child, home, control, version, enabled, tx
+                        child, home, control, version, enabled, tx, due
                     )
+                    due = 0
             finally:
                 shutil.rmtree(control, ignore_errors=True)
             with writer(root):
@@ -528,11 +519,4 @@ def supervise(base, args, restart, writer):
                     if data.get("pending"):
                         raise
                     retire(home, candidate)
-                    enabled = False
-                    print(
-                        settings.tr(
-                            "备份未完成，保留当前版本。",
-                            "Backup incomplete. Keeping the current version.",
-                        ),
-                        flush=True,
-                    )
+                    due = time.monotonic() + PERIOD

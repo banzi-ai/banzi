@@ -356,6 +356,7 @@ class Team:
     def __init__(self, root, api=None, ego=space, codec=None):
         self.root = root.resolve()
         self.clock_start = time.time_ns()
+        self._summary_files = {}
         self.s = Store(self.root / ".private", codec)
         self.lock = self.s.lock
         self.api = api or Native(self.root)
@@ -1105,7 +1106,7 @@ class Team:
                     old.close()
             self.sync()
 
-    def timed_entries(self, c, day="", seen=None, *, metadata=False):
+    def timed_entries(self, c, day="", seen=None, *, metadata=False, cached=False):
         root = Path(c["cwd"]) / "工作记录"
         ensure(root.is_dir() and root.resolve() == root, "工作记录目录无法访问")
         for f in log_files(root, day):
@@ -1113,7 +1114,18 @@ class Team:
             signature = (stat.st_mtime_ns, stat.st_size)
             if seen is not None and seen.get(f) == signature:
                 continue
-            rows = list(log_entries(allowed(root, f), c["member"], metadata=metadata))
+            allowed(root, f)
+            if cached:
+                # Check file ownership on every read. Keep redacted rows separate
+                # by role and conversation, never cache a person's current label.
+                slot = (c["cid"], c["member"], f, metadata)
+                version = (signature, stat.st_dev, stat.st_ino, stat.st_ctime_ns)
+                with self.lock:
+                    hit = self._summary_files.get(slot)
+                if hit and hit[0] == version:
+                    yield from hit[1]
+                    continue
+            rows = list(log_entries(f, c["member"], metadata=metadata))
             after = f.stat()
             if signature != (after.st_mtime_ns, after.st_size):
                 continue
@@ -1128,6 +1140,7 @@ class Team:
             if seen is not None:
                 seen[f] = signature
                 continue
+            entries = []
             for row in rows:
                 ms = times.get(record_key(row))
                 row.pop("_digest", None)
@@ -1136,7 +1149,13 @@ class Team:
                     if ms
                     else None
                 )
-                yield ms, row
+                entries.append((ms, row))
+            if cached:
+                with self.lock:
+                    if len(self._summary_files) >= 1024 and slot not in self._summary_files:
+                        self._summary_files.pop(next(iter(self._summary_files)))
+                    self._summary_files[slot] = (version, entries)
+            yield from entries
 
     def watch_records(self, stopping=None):
         # Observe writes even with the summary page closed. Only changed daily
@@ -1153,7 +1172,11 @@ class Team:
             else:
                 stopping.wait(0.5)
 
-    def summary(self, mid="", day="", kind="", *, users=None, user=""):
+    def summary(
+        self, mid="", day="", kind="", *, users=None, user="", page=None, page_size=40
+    ):
+        if page is not None:
+            ensure(type(page) is int and type(page_size) is int and 1 <= page_size <= 100)
         rows = []
         for cid, c in self.get()["chats"].items():
             if mid and c["member"] != mid:
@@ -1167,11 +1190,11 @@ class Team:
                     cid == c["cid"] == c["uid"] + ":" + c["member"]
                     and Path(c["cwd"]) == self.root / "项目" / home / c["member"]
                 )
-            for ms, row in self.timed_entries(c, day, metadata=users is not None):
-                if users is not None:
-                    row.update(user=person["key"], userName=person["name"])
+            for ms, row in self.timed_entries(
+                c, day, metadata=users is not None, cached=page is not None
+            ):
                 if not kind or kind == row["kind"]:
-                    rows.append((ms, row))
+                    rows.append((ms, row, c["uid"]))
         # Later lines within the same write come first. Keep undated legacy
         # entries at the end of their original day, without inventing a clock.
         rows.reverse()
@@ -1179,7 +1202,19 @@ class Team:
             key=lambda p: ((p[1]["recordedAt"] or p[1]["date"])[:10], p[0] or -1),
             reverse=True,
         )
-        return [row for _, row in rows]
+        if page is not None:
+            total = len(rows)
+            page = max(1, min(page, (total + page_size - 1) // page_size))
+            rows = rows[(page - 1) * page_size : page * page_size]
+        items = []
+        for _, row, uid in rows:
+            item = row.copy()
+            if users is not None:
+                item.update(user=users[uid]["key"], userName=users[uid]["name"])
+            items.append(item)
+        if page is None:
+            return items
+        return dict(items=items, total=total, page=page, pageSize=page_size)
 
 
 def _personal(m, cfg):

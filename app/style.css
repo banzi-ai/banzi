@@ -56,12 +56,17 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .summary-panel{display:flex;flex-direction:column;overflow:hidden;padding-bottom:0}
 .summary-panel .filter{flex:none;margin:0;padding:22px 0;border-bottom:1px solid var(--line)}
 .summary-panel .entries{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-bottom:24px}
+.summary-pages{display:flex;align-items:center;flex:none;gap:8px;padding:12px 0;border-top:1px solid var(--line);font-size:14px}
+.summary-pages span{margin-right:auto;color:var(--mute);font-variant-numeric:tabular-nums}
+.summary-pages button:disabled{cursor:default}
 .summary-panel .entry{grid-template-columns:162px minmax(74px,108px) 64px minmax(0,1fr);overflow-wrap:anywhere}
 .summary-panel .entry:first-child{border-top:0}
 .summary-stamp{font-variant-numeric:tabular-nums;line-height:1.55;overflow-wrap:normal}
 .summary-period{display:block;font-size:12px;margin-top:2px}
 @media(max-width:800px){
  .summary-panel .filter{padding:12px 0;gap:8px}
+ .summary-pages{padding:8px 0;gap:5px;font-size:13px}
+ .summary-pages button{padding:8px}
  .summary-panel .entry{grid-template-columns:minmax(90px,1.6fr) 1fr 58px;gap:8px}
  .summary-panel .filter>*{font-size:14px;padding:8px}
  .summary-panel .filter select{flex:1}

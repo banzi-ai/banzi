@@ -71,7 +71,7 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
     const role=signedIn?'owner':null;
     const result=(()=>{
       switch(url){
-        case '/api/check':return {role,demo,links,language,version};
+        case '/api/check':return {role,demo,links,language,version:typeof version==='function'?version():version};
         case '/api/login':signedIn=true;return {token:'fake-token'};
         case '/api/members':return {role,demo,links,rows,guests,skills,skillHints,models,avatars,...members?.()};
         case '/api/conversations':return {items:conversations||[{key:'',mine:true,name:'班长',state:''}]};
@@ -113,7 +113,7 @@ test('static headings have translations and template data remains literal',async
   assert.equal(vm.runInContext("msg('给{0}发消息…','{1}$&')()",c),'给{1}$&发消息…');
 });
 
-test('only a standalone owner with a valid update setting sees the switch, including after a background refresh',async()=>{
+test('only an owner with a valid update setting sees the switch, including after a background refresh',async()=>{
   let setting;
   const {nodes:n,tick,calls}=await fixture({
     members:()=>({autoUpdate:setting}),
@@ -145,11 +145,28 @@ test('only a standalone owner with a valid update setting sees the switch, inclu
   assert.equal(dialog.all().find(x=>x.attrs.role==='switch').checked,false);
   assert.equal(n['#work'].all().find(x=>x.tag==='textarea'),draft);
   assert.equal(draft.value,'still here');
-  for(const options of [{desktop:true},{demo:true},{role:'management'},{autoUpdate:{enabled:true}}]){
+  for(const options of [{desktop:true,autoUpdate:undefined},{demo:true},{role:'management'},{autoUpdate:{enabled:true}}]){
     const f=await fixture({members:()=>({autoUpdate:setting,...options})});
     await f.nodes['#sign'].click();
     assert.equal(f.nodes['#actor'].querySelector('.settings'),undefined)
   }
+});
+
+test('a desktop owner can control updates only when supported by that installation',async()=>{
+  const {nodes:n,calls}=await fixture({
+    version:'0.2.0-alpha.24',
+    members:()=>({desktop:true,autoUpdate:{enabled:true,locked:false}}),
+    autoUpdate:({enabled})=>({autoUpdate:{enabled,locked:false}})
+  });
+  await n['#sign'].click();
+  await n['#actor'].querySelector('.settings').click();
+  const dialog=n['#dialog'],toggle=dialog.all().find(x=>x.attrs.role==='switch');
+  assert.ok(dialog.all().some(x=>x.textContent==='当前运行版本 v0.2.0-alpha.24'));
+  assert.ok(dialog.all().some(x=>x.textContent.includes('空闲时先备份')));
+  assert.ok(!dialog.all().some(x=>x.textContent.includes('GitHub')));
+  toggle.checked=false;await toggle.onchange();
+  assert.deepEqual(calls.at(-1),['/api/auto-update',{enabled:false}]);
+  assert.equal(n.output.textContent,'')
 });
 
 test('a locked switch is read-only, failed changes revert, and English labels explain the impact',async()=>{
@@ -171,29 +188,41 @@ test('a locked switch is read-only, failed changes revert, and English labels ex
   assert.ok(f.nodes['#dialog'].all().some(x=>x.textContent==='try again'))
 });
 
-test('an update receipt is shown only once, even after reopening the same version',async()=>{
-  const version='0.2.0-alpha.23',memory=new Map();
-  const update={state:'installed',version,id:'first'};
-  const options={version,memory,members:()=>({update})};
-  const {nodes:n,tick}=await fixture(options);
-  assert.equal(n.output.textContent,'');
+test('legacy install and rollback receipts are ignored during login and polling',async()=>{
+  const key='banzi.community.update',memory=new Map([[key,'installed:old']]);
+  const update={state:'installed',version:'0.2.0-alpha.23',id:'first'};
+  const {nodes:n,tick,calls}=await fixture({memory,members:()=>({update})});
   await n['#sign'].click();
-  assert.equal(n.output.textContent,'班子已更新至 v0.2.0-alpha.23。');
-  await n['#language'].click();
-  assert.equal(n.output.textContent,'Banzi has been updated to v0.2.0-alpha.23.');
-  await tick(4800);
+  const checks=()=>calls.filter(([url])=>url==='/api/check').length,initial=checks();
+  assert.equal(n.output.textContent,'');
+  update.state='rollback';update.version='0.2.0-alpha.22';
   await tick(15000);
-  assert.ok(n.output.hidden);
-  const another=await fixture(options);
-  await another.nodes['#sign'].click();
-  assert.equal(another.nodes.output.textContent,'');
-  update.state='rollback';
-  update.version='0.2.0-alpha.22';
-  await another.tick(15000);
-  assert.equal(another.nodes.output.textContent,'Banzi has rolled back to v0.2.0-alpha.22.');
+  assert.equal(n.output.textContent,'');
+  assert.equal(memory.get(key),'installed:old');
+  assert.equal(checks(),initial);
+  assert.ok(!n['#dialog'].open);
 });
 
-test('polling resumes after a restart, notifies without replacing the chat or its draft',async()=>{
+test('settings display the running version on demand after a silent update or rollback',async()=>{
+  let version='0.2.0-alpha.22';
+  const {nodes:n}=await fixture({version:()=>version,members:()=>({autoUpdate:{enabled:true,locked:false}})});
+  await n['#sign'].click();
+  const open=n['#actor'].querySelector('.settings'),dialog=n['#dialog'];
+  version='0.2.0-alpha.24';
+  await open.click();
+  assert.ok(dialog.all().some(x=>x.textContent==='当前运行版本 v0.2.0-alpha.24'));
+  const toggle=dialog.all().find(x=>x.attrs.role==='switch');
+  await n['#language'].click();
+  assert.ok(dialog.all().includes(toggle)&&toggle.checked);
+  assert.ok(dialog.all().some(x=>x.textContent==='Running version v0.2.0-alpha.24'));
+  await dialog.button('Close').click();
+  version='0.2.0-alpha.23';
+  await open.click();
+  assert.ok(dialog.all().some(x=>x.textContent==='Running version v0.2.0-alpha.23'));
+  assert.equal(n.output.textContent,'')
+});
+
+test('polling resumes silently after a restart without replacing the chat or its draft',async()=>{
   let update,offline=false;
   const online=()=>{if(offline)throw new TypeError('network offline')};
   const history=[];
@@ -217,33 +246,32 @@ test('polling resumes after a restart, notifies without replacing the chat or it
   c.document.hidden=false;
   history.push({mine:false,text:'After restart',files:[]});
   events.visibilitychange();await flush();
-  assert.equal(n.output.textContent,'班子已更新至 v0.2.0-alpha.23。刷新页面即可使用新版界面。');
+  assert.equal(n.output.textContent,'');
   assert.ok(work.all().some(x=>x.textContent==='After restart'));
   assert.equal(work.all().find(x=>x.tag==='textarea'),area);
   assert.equal(area.value,'draft before restart');
-  await tick(4800);
   await tick(15000);
-  assert.ok(n.output.hidden);
+  assert.equal(n.output.textContent,'');
 });
 
-test('update notices are optional, owner-only, and work without persistent storage',async()=>{
-  const update={id:'test',state:'rollback',version:'0.2.0-alpha.22'};
-  for(const overrides of [{demo:true},{desktop:true},{role:'management'},{update:null},
-   {update:{...update,id:''}},{update:{...update,state:'pending'}}]){
-    const {nodes:n}=await fixture({members:()=>({update,...overrides})});
-    await n['#sign'].click();
-    assert.equal(n.output.textContent,'');
-  }
-  let result;
-  const {nodes:n,tick,c}=await fixture({members:()=>({update:result})});
+test('a failed or unavailable version check leaves the settings and draft intact without a toast',async()=>{
+  let offline=false;
+  const {nodes:n}=await fixture({
+    version:()=>{if(offline)throw Error('unavailable')},
+    members:()=>({autoUpdate:{enabled:false,locked:false}})
+  });
   await n['#sign'].click();
-  c.localStorage.getItem=()=>{throw Error('unavailable')};
-  result=update;
-  await tick(15000);
-  assert.equal(n.output.textContent,'班子已回退至 v0.2.0-alpha.22。');
-  await tick(4800);
-  await tick(15000);
-  assert.ok(n.output.hidden);
+  const area=n['#work'].all().find(x=>x.tag==='textarea');
+  area.value='unfinished';
+  for(offline of [false,true]){
+    await n['#actor'].querySelector('.settings').click();
+    assert.ok(n['#dialog'].all().some(x=>x.attrs.role==='switch'&&!x.disabled&&!x.checked));
+    assert.ok(!n['#dialog'].all().some(x=>x.textContent.includes('当前运行版本')));
+    await n['#dialog'].button('关闭').click();
+    assert.equal(n.output.textContent,'');
+    assert.equal(n['#work'].all().find(x=>x.tag==='textarea'),area);
+    assert.equal(area.value,'unfinished')
+  }
 });
 
 test('language preference preserves drafts, server data and summary filters',async()=>{
@@ -981,6 +1009,119 @@ test('teammate labels switch language without translating real names or aliases'
   assert.equal(label('班长'),'Owner');
   assert.equal(vm.runInContext("msg('所有人')()",c),'Everyone');
   assert.equal(vm.runInContext("msg('委托人')()",c),'Requested by');
+});
+
+const logRows=count=>Array.from({length:count},(_,i)=>({
+  user:i<80?'owner':'guest',userName:i<80?'班长':'Alex',member:'deputy',text:'Log '+i,
+  date:'2026-01-01',kind:i<80?'任务':'复盘',
+  recordedAt:new Date(Date.UTC(2026,0,1,11,0,0)-i*1000).toISOString().slice(0,19).replace('T',' ')
+}));
+const logPage=(rows,{page,pageSize,user,kind,mid,day})=>{
+  const users=[{key:'owner',name:'班长'},{key:'guest',name:'Alex'}];
+  const all=rows.filter(x=>(!user||x.user===user)&&(!mid||x.member===mid)&&(!day||x.date===day)&&(!kind||x.kind===kind));
+  page=Math.min(page,Math.max(1,Math.ceil(all.length/pageSize)));
+  return {users,page,pageSize,total:all.length,items:all.slice((page-1)*pageSize,page*pageSize)}
+};
+test('the work log pages by 40, keeps global filters, and follows a shrinking last page',async()=>{
+  const rows=logRows(85);
+  const {nodes:n,calls,tick}=await fixture({summary:args=>logPage(rows,args)});
+  await n['#sign'].click();await n.nav.children[2].click();
+  const work=n['#work'],entries=work.querySelector('.entries'),pager=work.querySelector('.summary-pages');
+  const previous=pager.button('上一页'),next=pager.button('下一页'),count=pager.children[0];
+  const filter=work.querySelector('.filter'),user=filter.children[2];
+  const times=()=>entries.all().filter(x=>x.tag==='time').map(x=>x.textContent);
+  assert.deepEqual(calls.at(-1),['/api/summary',{mid:'',day:'',kind:'',user:'',page:1,pageSize:40}]);
+  assert.equal(count.textContent,'共 85 条 · 第 1 / 3 页');
+  assert.ok(previous.disabled&&!next.disabled);
+  assert.deepEqual(times(),rows.slice(0,40).map(x=>x.recordedAt));
+  assert.equal(user.children.at(-1).textContent,'Alex');
+  entries.scrollTop=480;
+  await next.click();
+  assert.deepEqual(times(),rows.slice(40,80).map(x=>x.recordedAt));
+  assert.equal(entries.scrollTop,0);
+  assert.equal(work.querySelector('.filter'),filter);
+  entries.scrollTop=180;
+  const first=entries.children[0];
+  await tick(15000);
+  assert.equal(calls.at(-1)[1].page,2);
+  assert.equal(entries.children[0],first);
+  assert.equal(entries.scrollTop,180);
+  await next.click();
+  assert.ok(next.disabled&&!previous.disabled);
+  assert.deepEqual(times(),rows.slice(80).map(x=>x.recordedAt));
+  await n['#language'].click();
+  assert.equal(count.textContent,'85 total · Page 3 of 3');
+  assert.equal(previous.textContent,'Previous');
+  assert.equal(next.textContent,'Next');
+  rows.length=54;await tick(15000);
+  assert.equal(count.textContent,'54 total · Page 2 of 2');
+  assert.deepEqual(times(),rows.slice(40).map(x=>x.recordedAt));
+  await previous.click();
+  assert.equal(calls.at(-1)[1].page,1);
+  assert.equal(entries.children.length,40);
+  assert.ok(previous.disabled)
+});
+
+test('date, agent, requester and type filters reset the page while retaining the other choices',async()=>{
+  const rows=logRows(90);
+  const {nodes:n,calls}=await fixture({summary:args=>logPage(rows,args)});
+  await n['#sign'].click();await n.nav.children[2].click();
+  const work=n['#work'],[day,member,user,kind]=work.querySelector('.filter').children;
+  for(const [control,value] of [[day,'2026-01-01'],[member,'deputy'],[user,'owner'],[kind,'任务']]){
+    await work.button('下一页').click();
+    assert.equal(calls.at(-1)[1].page,2);
+    control.value=value;await control.onchange();
+    assert.equal(calls.at(-1)[1].page,1);
+    assert.ok(work.button('上一页').disabled)
+  }
+  assert.deepEqual(calls.at(-1)[1],{day:'2026-01-01',mid:'deputy',user:'owner',kind:'任务',page:1,pageSize:40});
+  user.value='guest';await user.onchange();
+  assert.ok(work.button('上一页').disabled&&work.button('下一页').disabled);
+  assert.equal(work.querySelector('.summary-pages').children[0].textContent,'共 0 条 · 第 1 / 1 页');
+  assert.equal(work.querySelector('.empty').textContent,'当前筛选条件下，这位委托人没有工作摘要。');
+  assert.equal(user.children.length,3);
+  kind.value='';await kind.onchange();
+  assert.equal(work.querySelector('.entries').children.length,10);
+  assert.equal(work.querySelector('.summary-user').textContent,'Alex')
+});
+
+test('a late work-log page cannot replace a newer filter or interrupt another view',async()=>{
+  const rows=logRows(83);
+  let resolve,reject;
+  const {nodes:n,calls,tick}=await fixture({summary:args=>{
+    if(args.page===2)return new Promise(done=>resolve=()=>done(logPage(rows,args)));
+    if(args.kind==='复盘')return new Promise((_,fail)=>reject=fail);
+    return logPage(rows,args)
+  }});
+  await n['#sign'].click();await n.nav.children[2].click();
+  const work=n['#work'],[,,user,kind]=work.querySelector('.filter').children;
+  const loading=work.button('下一页').click();
+  await tick(15000);
+  assert.equal(calls.filter(([url])=>url==='/api/summary').length,2);
+  user.value='guest';await user.onchange();
+  resolve();await loading;
+  assert.equal(work.querySelector('.summary-content').textContent,'Log 80');
+  assert.equal(work.querySelector('.entries').children.length,3);
+  assert.ok(work.button('上一页').disabled&&work.button('下一页').disabled);
+  kind.value='复盘';const stale=kind.onchange();
+  await n.nav.children[0].click();
+  reject(Error('expired request'));await stale;
+  assert.equal(n.output.textContent,'');
+  assert.ok(work.querySelector('.composer'))
+});
+
+test('a legacy unpaged log is sliced locally and the management view never gains a requester filter',async()=>{
+  const rows=logRows(82);
+  const {nodes:n}=await fixture({members:()=>({role:'management'}),summary:()=>({items:rows})});
+  await n['#sign'].click();await n.nav.children[2].click();
+  const work=n['#work'],entries=work.querySelector('.entries');
+  assert.equal(work.querySelector('.filter').children.length,3);
+  assert.equal(entries.children.length,40);
+  await work.button('下一页').click();await work.button('下一页').click();
+  assert.equal(entries.children.length,2);
+  assert.equal(work.querySelector('.summary-content').textContent,'Log 80');
+  assert.equal(work.querySelector('.summary-user'),undefined);
+  assert.ok(work.button('下一页').disabled)
 });
 
 test('summary filters by user key while displaying names and second-precision timestamps',async()=>{

@@ -70,13 +70,28 @@ class WebModes(TestCase):
                 app.handle(role, "auto-update", body)
         self.assertFalse(app.handle("owner", "auto-update", {"enabled": False})["autoUpdate"]["enabled"])
         pref.set.assert_called_once_with(False)
-        for desktop, demo in ((True, False), (False, True)):
+        for desktop, demo in ((True, True), (False, True)):
             app = make_app(desktop)
             app.demo = demo
             app.update_preference = pref
             with self.assertRaises(Rejected):
                 app.handle("owner", "auto-update", {"enabled": True})
         pref.set.assert_called_once()
+
+    def test_silent_desktop_preferences_and_legacy_update_state(self):
+        for desktop in (False, True):
+            app = make_app(desktop)
+            app.t.update_notice = dict(id="old", version="past", state="rollback")
+            pref = app.update_preference = Mock(locked=False)
+            pref.info.return_value = dict(enabled=True, locked=False)
+            pref.set.return_value = dict(enabled=False, locked=False)
+            rows = app.handle("owner", "members", {})
+            self.assertNotIn("update", rows)
+            self.assertTrue(rows["autoUpdate"]["enabled"])
+            self.assertFalse(app.handle("owner", "auto-update", dict(enabled=False))["autoUpdate"]["enabled"])
+            with self.assertRaises(Rejected):
+                app.handle("management", "auto-update", dict(enabled=True))
+            pref.set.assert_called_once_with(False)
 
     def test_page_parameters_and_legacy_history(self):
         app = make_app(False)
@@ -260,3 +275,86 @@ class WebModes(TestCase):
                 with self.assertRaises(Rejected) as rejected:
                     self.scoped(desktop, action)
                 self.assertNotIn("private detail", str(rejected.exception))
+
+
+class SummaryPages(TestCase):
+    def setUp(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        from demo import make_demo
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.team = make_demo(root / "BanziCommunity")
+        self.addCleanup(self.team.s.db.close)
+        self.team.clock_start = 0
+        self.app = App(self.team, 0)
+        self.app.roles = ("owner", "management")
+        t = self.team.get()
+        self.a, self.b = "a" * 64, "b" * 64
+        t["people"] = {self.a: dict(name="Original"), self.b: dict(name="Second")}
+        t["viewNames"] = {self.a: "Tester", self.b: "Tester"}
+        self.paths = []
+        for n, uid in enumerate(("owner", self.a, self.b)):
+            cid = uid + ":deputy"
+            cwd = self.team.root / "项目" / ("班长" if uid == "owner" else uid) / "deputy"
+            t["chats"][cid] = dict(cid=cid, uid=uid, member="deputy", cwd=str(cwd))
+            folder = cwd / "工作记录"
+            folder.mkdir(exist_ok=True, parents=True)
+            path = folder / f"2026-01-0{n+1}.md"
+            lines = ["任务：例" + chr(0x4e00 + j) for j in range(30)]
+            if uid == self.a:
+                lines.append("复盘：编号123")
+            path.write_text("\n".join(lines) + "\n", encoding="utf8")
+            stamp = 1700000000 + n
+            os.utime(path, (stamp, stamp))
+            self.paths.append(path)
+        self.team.save(t)
+
+    def query(self, role="owner", **params):
+        return self.app.handle(role, "summary", params)
+
+    def test_pages_match_all_records_with_ties_and_clamp_after_filtering(self):
+        legacy = self.query()
+        self.assertEqual(set(legacy), {"items", "users"})
+        pages = [self.query(page=p, pageSize=40) for p in (-1, 2, 99)]
+        self.assertEqual([p["page"] for p in pages], [1, 2, 3])
+        self.assertEqual([len(p["items"]) for p in pages], [40, 40, 11])
+        self.assertTrue(all(p["total"] == 91 and p["pageSize"] == 40 for p in pages))
+        self.assertEqual(sum((p["items"] for p in pages), []), legacy["items"])
+        self.assertEqual(pages[0]["items"][0]["date"], "2026-01-03")
+        who = next(p["key"] for p in legacy["users"] if p["name"] == "Tester · 1")
+        filtered = self.query(page=3, mid="deputy", kind="复盘", day="2026-01-02", user=who)
+        self.assertEqual((filtered["page"], filtered["total"]), (1, 1))
+        self.assertEqual(filtered["users"], legacy["users"])
+        self.assertEqual(filtered["items"][0]["userName"], "Tester · 1")
+        self.assertTrue(filtered["items"][0]["hidden"])
+        self.assertNotIn("编号123", str(filtered))
+        empty = self.query(page=3, day="2026-01-01", user=who)
+        self.assertEqual((empty["items"], empty["total"], empty["page"]), ([], 0, 1))
+
+    def test_role_and_current_names_are_not_reused_from_cached_page(self):
+        from team import log_entries
+
+        with patch("team.log_entries", wraps=log_entries) as read:
+            self.query(page=1)
+            self.assertEqual(read.call_count, 3)
+            t = self.team.get()
+            t["viewNames"][self.a] = "New alias"
+            self.team.save(t)
+            filtered = self.query(page=1, day="2026-01-02")
+            self.assertEqual(read.call_count, 3)
+            self.assertEqual(filtered["items"][0]["userName"], "New alias")
+            with self.paths[1].open("a", encoding="utf8") as log:
+                log.write("任务：增补。\n")
+            self.assertEqual(self.query(page=1)["total"], 92)
+            self.assertEqual(read.call_count, 4)
+        view = self.query("management", page=1)
+        self.assertEqual(view["total"], 91)
+        self.assertNotIn("users", view)
+        self.assertFalse(any("user" in row or "hidden" in row for row in view["items"]))
+        with self.assertRaises(Rejected):
+            self.query("management", user=filtered["items"][0]["user"], page=1)
+        for p in (dict(page=True), dict(pageSize=0), dict(pageSize=101), dict(page="1")):
+            with self.assertRaises(Rejected):
+                self.query(**p)

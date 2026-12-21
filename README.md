@@ -98,7 +98,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 <details>
 <summary>自己下载安装或试用离线演示</summary>
 
-### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.25/Banzi-Community-0.2.0-alpha.25.zip)
+### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.26/Banzi-Community-0.2.0-alpha.26.zip)
 
 下载预览版后，在解压目录里打开下表中的启动文件。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。如果下载的是 GitHub 源码，请先进入 `app/`。
 
@@ -153,11 +153,13 @@ python -B -X utf8 launch.py run --lang zh
 
 打开「牛马会话」会先显示最近 40 条消息。向上滑到顶部，或点「加载更早消息」，就可以继续往前看。翻页不会删除旧消息。
 
+「工作摘要」每页显示 40 条，最近的记录排在最前。顶部筛选适用于全部记录。
+
 ### 班子怎样自动更新
 
 官方独立版启动后检查 [GitHub 发布页](https://github.com/banzi-ai/banzi/releases)，运行期间每 6 小时再查一次，包含 alpha 预览版。下载并核对 SHA-256 后，班子会等到连续空闲约 30 秒、飞书消息处理完毕，再备份数据并切换版本。启动器所在的目录保持原样。
 
-新版未通过启动检查时会自动回退。新版已经接单后，不会再用旧备份覆盖新数据。升级成功或回退后，班长在网页上会看到一次版本提示。
+新版未通过启动检查时会自动回退。新版已经接单后，不会再用旧备份覆盖新数据。自动更新成功、失败和回退时都不主动通知。班长可随时打开右上角的「设置」查看当前运行版本和自动更新开关。
 
 ### Codex 升级后怎样接续
 

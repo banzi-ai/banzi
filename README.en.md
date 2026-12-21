@@ -90,7 +90,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.25/Banzi-Community-0.2.0-alpha.25.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.26/Banzi-Community-0.2.0-alpha.26.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -149,11 +149,13 @@ python -B -X utf8 launch.py run --lang en
 
 Chats show the latest 40 messages first. Scroll to the top or use the button there to load earlier messages. Your older messages stay in the original chat.
 
+Work summaries show 40 entries per page, newest first. Filters apply to the entire history.
+
 ### How Banzi updates itself
 
 The official standalone launcher checks [GitHub releases](https://github.com/banzi-ai/banzi/releases) at startup and every six hours while running, including alpha previews. After verifying the download’s SHA-256, Banzi waits for about 30 seconds of idle time and for Feishu messages to finish processing. It then backs up your data and switches versions. The launcher folder stays intact.
 
-If the new version fails its startup checks, Banzi rolls back automatically. Once the new version accepts work, Banzi keeps the current data and skips restoring the old backup. The owner sees a one-time version notice in the web app after an update or rollback.
+If the new version fails its startup checks, Banzi rolls back automatically. Once the new version accepts work, Banzi keeps the current data and skips restoring the old backup. Updates, failures and rollbacks are silent. Open Settings at the top right to see the running version and the automatic update switch.
 
 ### After updating Codex
 

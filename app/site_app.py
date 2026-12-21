@@ -284,7 +284,7 @@ class App:
         ensure(role in self.roles, "请先登录")
         preference = (
             getattr(self, "update_preference", None)
-            if role == "owner" and not self.desktop and not self.demo else None
+            if role == "owner" and not self.demo else None
         )
         if act == "auto-update":
             ensure(preference is not None and not preference.locked)
@@ -361,11 +361,6 @@ class App:
                 skills=catalog,
                 skillHints={slug: hints[path] for path, slug in catalog.items() if hints[path]},
                 **({"autoUpdate": preference.info()} if preference else {}),
-                **(
-                    {"update": team.update_notice}
-                    if role == "owner" and not self.desktop and not self.demo
-                    and getattr(team, "update_notice", None) else {}
-                ),
                 links=project_links(),
                 language=language(),
                 demo=self.demo,
@@ -373,10 +368,20 @@ class App:
             )
         if act == "summary":
             args = (mid, x.get("day", ""), x.get("kind", ""))
+            paging = {}
+            if "page" in x or "pageSize" in x:
+                page, size = x.get("page", 1), x.get("pageSize", 40)
+                ensure(type(page) is int and type(size) is int and 1 <= size <= 100)
+                paging = dict(page=page, page_size=size)
+
+            def results(**filters):
+                data = team.summary(*args, **filters, **paging)
+                return data if paging else dict(items=data)
+
             user = x.get("user", "")
             if role != "owner":
                 ensure(user == "", "仅班长可按委托人筛选")
-                return dict(items=team.summary(*args))
+                return results()
             users = self.summary_users(t)
             ensure(
                 isinstance(user, str)
@@ -386,10 +391,7 @@ class App:
             for member, binding in t["apps"].items():
                 if not t["members"][member].get("retired"):
                     self.f.request_names(member, binding)
-            return dict(
-                users=list(users.values()),
-                items=team.summary(*args, users=users, user=user),
-            )
+            return dict(users=list(users.values()), **results(users=users, user=user))
         if self.demo:
             ensure(
                 act not in ("bind", "confirm", "disconnect", "external", "cancel"),
@@ -682,6 +684,7 @@ def main():
         tr("新安装请使用 launch.py。", "Run launch.py for a new installation."),
     )
     from extensions import start_recovery
+    from updater import Preference, private
 
     team = Team(BASE / "工作区")
     try:
@@ -690,6 +693,12 @@ def main():
         with listen(team, settings.DESKTOP_PORT) as http:
             team.refresh_collaboration()
             server = http.app
+            # The installed desktop uses its existing deployment controller.
+            # Never start a second launcher on this workspace.
+            try:
+                server.update_preference = Preference(private(team.root / ".private" / "updates"))
+            except (OSError, RuntimeError):
+                server.update_preference = None
             for func in (server.d.service, server.f.listener, team.watch_records):
                 threading.Thread(target=func, daemon=True).start()
             stop = threading.Event()
