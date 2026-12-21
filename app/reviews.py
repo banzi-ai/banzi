@@ -127,9 +127,9 @@ def collect_one(team, c, m, today, events):
             team.s.put(slot, done)
 
 
-def service(team):
+def service(team, stopping=None):
     last = None
-    while True:
+    while stopping is None or not stopping.is_set():
         today = date.today()
         if last != today:
             try:
@@ -137,4 +137,7 @@ def service(team):
                 last = today
             except (ValueError, KeyError, sqlite3.Error, OSError):
                 pass
-        time.sleep(60)
+        if stopping is None:
+            time.sleep(60)
+        else:
+            stopping.wait(60)

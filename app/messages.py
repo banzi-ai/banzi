@@ -733,8 +733,8 @@ class Dispatcher:
             if action == "已入原队列" and pending[0]["via"] == "飞书":
                 self.wake.set()
 
-    def service(self):
-        while True:
+    def service(self, stopping=None):
+        while stopping is None or not stopping.is_set():
             todo = {
                 b["cid"]
                 for b in self.batch()

@@ -166,32 +166,47 @@ def serve(team, port, launch_browser):
     with listen(team, port) as http:
         app = http.app
         gate = None
-        jobs = [app.d.service, team.watch_records]
-        if not getattr(team, "demo", False):
+        stopping = threading.Event()
+        jobs = [lambda: app.d.service(stopping), lambda: team.watch_records(stopping)]
+        live = not getattr(team, "demo", False)
+        if live:
             jobs.append(app.f.listener)
-            jobs.append(lambda: review_service(team))
+            jobs.append(lambda: review_service(team, stopping))
         admitted = threading.Event()
 
         def run(job):
             admitted.wait()
-            job()
+            if not stopping.is_set():
+                job()
 
-        for job in jobs:
-            threading.Thread(target=run, args=(job,), daemon=True).start()
-        if getattr(team, "update_worker", None):
-            import updater
-
-            gate = updater.ready(http, team.update_worker)
-        admitted.set()
-        url = f"http://127.0.0.1:{http.server_port}/"
-        print(url, flush=True)
-        if launch_browser:
-            webbrowser.open(url)
+        workers = []
         try:
+            for job in jobs:
+                thread = threading.Thread(target=run, args=(job,), daemon=True)
+                thread.start()
+                workers.append(thread)
+            if getattr(team, "update_worker", None):
+                import updater
+
+                gate = updater.ready(http, team.update_worker)
+            admitted.set()
+            url = f"http://127.0.0.1:{http.server_port}/"
+            print(url, flush=True)
+            if launch_browser:
+                webbrowser.open(url)
             http.serve_forever()
         finally:
+            stopping.set()
+            admitted.set()
+            app.d.wake.set()
+            if live:
+                app.f.stop()
             for pipe in list(app.f.pipes.values()):
                 pipe.close()
+            # A drained handoff must finish every database consumer before
+            # releasing the writer lock. Manual interrupts remain bounded.
+            for thread in workers:
+                thread.join(None if gate and gate.closed else 2)
             team.api.close()
             for api in team.visitors.values():
                 api.close()

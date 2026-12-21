@@ -25,7 +25,7 @@ Codex follows the [installation guide](https://github.com/banzi-ai/banzi/blob/ma
 
 **Already using Codex with an API key?** Start Banzi in the same environment. On first launch it detects your OpenAI API key or a compatible Responses gateway. Subscription users can still sign in when prompted. Keep keys out of chat. [Setup and troubleshooting](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#using-codex-with-an-api-key)
 
-**Already using the standalone edition?** Starting with alpha.22, the official ZIP updates automatically when Banzi is idle. For alpha.21 or earlier, ask Codex to upgrade it once.
+**Already using the standalone edition?** Starting with alpha.23, the official ZIP updates automatically when Banzi is idle. For alpha.21 or earlier, ask Codex to upgrade it once.
 
 ```text
 Upgrade my standalone Banzi installation using https://github.com/banzi-ai/banzi/blob/main/INSTALL.md. Wait for tasks to finish, back up my data and keep my team and chats.
@@ -90,7 +90,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.22/Banzi-Community-0.2.0-alpha.22.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.23/Banzi-Community-0.2.0-alpha.23.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -138,7 +138,7 @@ python -B -X utf8 launch.py run --lang en
 
 | Your setup | How to start |
 | --- | --- |
-| Official standalone ZIP, alpha.22 or later | Keep the extracted folder and continue using its launcher. |
+| Official standalone ZIP, alpha.23 or later | Keep the extracted folder and continue using its launcher. |
 | Standalone, alpha.21 or earlier | Ask Codex to follow the [upgrade instructions](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) once. Use the launcher in the new folder from then on. |
 | Source checkout or offline demo | Automatic updates are off. |
 | Original desktop installation | Keep your existing launcher, workspace, sign-in, Feishu bindings, Codex projects and Ego spaces. The standalone wizard exits when it detects the original installation marker and database. |

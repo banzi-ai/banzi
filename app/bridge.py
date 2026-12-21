@@ -350,6 +350,7 @@ class Bridge:
         self._paused = None
         self._resuming = []
         self._update_dirty = threading.Event()
+        self.stopping = threading.Event()
 
     def busy_for_update(self):
         # Never wait on a current change of binding, thread or profile.
@@ -387,7 +388,7 @@ class Bridge:
         except Exception:
             ready.put(False)
         release.wait()
-        if self.pipes.get(mid) is not pipe:
+        if self.stopping.is_set() or self.pipes.get(mid) is not pipe:
             return
         try:
             ensure(pipe.call("resumeInbound", timeout=20).get("resumed") is True)
@@ -452,8 +453,11 @@ class Bridge:
 
     def name_worker(self):
         while True:
-            mid, version, d = self.name_queue.get()
+            item = self.name_queue.get()
             try:
+                if item is None:
+                    return
+                mid, version, d = item
                 if d is None:
                     for k in self.s.keys("dialog:" + version + ":"):
                         record = self.s.get(k)
@@ -774,7 +778,7 @@ class Bridge:
         self.status[mid] = dict(state="连接中")
 
         def runner():
-            while self.team.get()["apps"].get(mid) == a:
+            while not self.stopping.is_set() and self.team.get()["apps"].get(mid) == a:
                 p = None
 
                 def event(x):
@@ -828,16 +832,25 @@ class Bridge:
                         p.close()
                 if self.pipes.get(mid) == p:
                     self.status[mid] = dict(state="连接失败，离线消息可能不全")
-                time.sleep(12)
+                self.stopping.wait(12)
 
         threading.Thread(target=runner, daemon=True).start()
 
+    def stop(self):
+        self.stopping.set()
+        if self._paused:
+            self._paused[1].set()
+        self.name_queue.put(None)
+        self.inbox.put(threading.Event())
+
     def listener(self):
-        threading.Thread(target=self.name_worker, daemon=True).start()
+        names = threading.Thread(target=self.name_worker, daemon=True)
+        names.start()
         for mid, a in self.team.get()["apps"].items():
             self.connect(mid, a)
-        while True:
+        while not self.stopping.is_set():
             self._consume()
+        names.join()
 
     def _consume(self):
         item = self.inbox.get()

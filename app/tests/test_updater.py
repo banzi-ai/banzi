@@ -44,6 +44,49 @@ def application():
 
 
 class IdleTests(unittest.TestCase):
+    def test_shutdown_joins_store_readers_before_leaving_service(self):
+        from contextlib import nullcontext
+        from bridge import Bridge
+        from team import Team
+
+        team = NS(
+            get=lambda: {"apps": {}, "chats": {}},
+            api=Mock(),
+            visitors={},
+            s=NS(keys=lambda prefix: []),
+            update_worker="a" * 32,
+        )
+        team.watch_records = lambda stop: Team.watch_records(team, stop)
+        d = Dispatcher(team)
+        f = Bridge(team, d)
+        http = NS(app=NS(d=d, f=f), server_port=0)
+        names_started = threading.Event()
+        original_names = f.name_worker
+
+        def names():
+            names_started.set()
+            original_names()
+
+        f.name_worker = names
+        threads = []
+        start = threading.Thread.start
+
+        def track(thread):
+            threads.append(thread)
+            start(thread)
+
+        def handoff():
+            self.assertTrue(names_started.wait(3))
+
+        http.serve_forever = handoff
+        with patch("site_app.listen", return_value=nullcontext(http)), patch.object(
+            u, "ready", return_value=NS(closed=True)
+        ), patch.object(threading.Thread, "start", track):
+            self.assertEqual(launch.serve(team, 0, False), u.SWITCH)
+        self.assertGreaterEqual(len(threads), 5)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertTrue(f.stopping.is_set())
+
     def test_all_workers_and_deliveries_must_be_idle(self):
         app = application()
         self.assertFalse(u.busy(app))

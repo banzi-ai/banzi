@@ -1138,17 +1138,20 @@ class Team:
                 )
                 yield ms, row
 
-    def watch_records(self):
+    def watch_records(self, stopping=None):
         # Observe writes even with the summary page closed. Only changed daily
         # files are read. A temporarily unavailable directory cannot stop others.
         seen = {}
-        while True:
+        while stopping is None or not stopping.is_set():
             for c in self.get()["chats"].values():
                 try:
                     list(self.timed_entries(c, seen=seen, metadata=True))
                 except (OSError, UnicodeError, Rejected, sqlite3.Error):
                     continue
-            time.sleep(0.5)
+            if stopping is None:
+                time.sleep(0.5)
+            else:
+                stopping.wait(0.5)
 
     def summary(self, mid="", day="", kind="", *, users=None, user=""):
         rows = []
