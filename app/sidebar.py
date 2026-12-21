@@ -5,7 +5,7 @@ and verified sender labels. Unknown layouts and conflicting links fail closed.
 """
 from contextlib import closing,nullcontext
 from pathlib import Path
-import hashlib,json,os,sqlite3,time,uuid
+import hashlib,json,logging,os,sqlite3,time,uuid
 import settings
 
 PROJECTS='local-projects'
@@ -37,7 +37,7 @@ def _managed(project,title):
                  or (project.get('retired') and _title_digest(project['id'],project['label_uid'],title)
                      in project['retired'])))
 
-def sync(db,host,section_id,projects,backup,*,dry=False):
+def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False):
     """Write only the affected settings, in one short transaction."""
     db.execute('BEGIN' if dry else 'BEGIN IMMEDIATE')
     try:
@@ -54,6 +54,7 @@ def sync(db,host,section_id,projects,backup,*,dry=False):
         scope=before[SECTIONS][0]
         require(scope!='global')
         require(isinstance(state[ORDER],list))
+        require(isinstance(state['projectless-thread-ids'],list))
         require(all(isinstance(state[k],dict) for k in (PROJECTS,MAPPING,ASSIGN,HOSTS,SECTIONS)))
         links=state[MAPPING].get(host)
         require(isinstance(links,dict) and links)
@@ -70,6 +71,13 @@ def sync(db,host,section_id,projects,backup,*,dry=False):
             existing=[k for k,p in state[PROJECTS].items() if any(Path(r)==root for r in p['rootPaths'])]
             mapped=[k for k,v in links.items() if v==server]
             require(len(existing)<=1 and len(mapped)<=1 and (not mapped or existing==mapped))
+            if links_only:
+                # A background repair cannot create a project, override a move
+                # or change the user's section, sort order or expansion state.
+                require(existing and existing==mapped and 'previous' not in project)
+                require('codex:project:'+existing[0] in section['itemKeys'])
+                for tid in project['threads']:
+                    require(not any(_in_section(a,tid) for a in state[SECTIONS].values()))
             if 'previous' in project:
                 # A name refresh must never create a second project, assign
                 # threads, or change order, expansion or section membership.
@@ -101,7 +109,7 @@ def sync(db,host,section_id,projects,backup,*,dry=False):
             ids.append(pid);links[pid]=server
             item='codex:project:'+pid
             require(not any(item in s['itemKeys'] for s in account['sections'] if s is not section))
-            if pid not in state[ORDER]:state[ORDER].append(pid)
+            if not links_only and pid not in state[ORDER]:state[ORDER].append(pid)
             # Keep the desktop's own ordering intact. A project in a custom
             # section needs no additional entry in the general sidebar list.
             if item not in section['itemKeys']:section['itemKeys'].insert(0,item)
@@ -110,6 +118,7 @@ def sync(db,host,section_id,projects,backup,*,dry=False):
                 require(tid not in state['projectless-thread-ids'])
                 require(state[ASSIGN].get(tid,target)==target and state[HOSTS].get(tid,'local')=='local')
                 state[ASSIGN][tid]=target;state[HOSTS][tid]='local'
+            if links_only:continue
             read(EXPAND+pid,scope,True)
             if EXPAND+pid not in state:state[EXPAND+pid]=True
         changes={k:encode(v) for k,v in state.items() if before[k][1] is None or json.loads(before[k][1])!=v}
@@ -233,13 +242,32 @@ def repair_saved_labels(team,channels):
         seen.add(project)
     return [cid for project,cid in pending.items() if project not in seen]
 
-def verified(team,channels,*,dry=False,name_guard=None):
+def _in_section(account,tid):
+    return any('codex:thread:local:'+tid in s['itemKeys'] for s in account['sections'])
+
+def _desktop_db():
+    home=Path(os.environ.get('CODEX_HOME',Path.home()/'.codex')).resolve()
+    path=home/'.codex-global-state.sqlite'
+    require(path.resolve()==path and path.is_file())
+    return path
+
+def verified(team,channels,*,dry=False,name_guard=None,repair=None,stop=None):
     require(settings.desktop())
     from protect import _WindowsUserCodec
     t=team.get();api=team.api
     if name_guard:require(len(channels)==1 and name_guard(t))
+    if repair is not None:
+        require(not name_guard and channels==[repair['cid']] and repair['uid']=='owner'
+                and t['chats'].get(repair['cid'])==repair)
+        team.check_path(repair)
+        # Metadata reads must not queue behind the writer for a busy conversation.
+        api=api.reader
+    def running():
+        require(stop is None or not stop.is_set())
+    running()
     sections=[s['id']for s in api.rows('threadSection/list') if s['name']=='班子']
     require(len(sections)==1)
+    running()
     available={x['id']:x for x in api.rows('project/list')}
     targets={}
     for cid in channels:
@@ -250,7 +278,9 @@ def verified(team,channels,*,dry=False,name_guard=None):
         require(cid==uid+':'+m['id'] and cid not in t['revoked'] and (owner or c.get('verifiedProfile')))
         root=team.root/'项目'/('班长' if owner else uid)
         require(root.resolve()==root and root.parent==team.root/'项目' and Path(c['cwd'])==root/m['id'])
+        running()
         check=api.read(c,False)
+        running()
         require(check.get('name')==m['name'] and check.get('projectId')==c['project'] and check['id']==c['thread'])
         p=available[c['project']]
         require(len(p['roots'])==1 and Path(p['roots'][0]['path'])==root)
@@ -259,18 +289,77 @@ def verified(team,channels,*,dry=False,name_guard=None):
         require(c['thread'] not in group['threads'])
         group['threads'].append(c['thread'])
     require(targets)
-    home=Path(os.environ.get('CODEX_HOME',Path.home()/'.codex')).resolve()
-    path=home/'.codex-global-state.sqlite'
-    require(path.resolve()==path and path.is_file())
+    path=_desktop_db()
+    home=path.parent
     def save(data):
         codec=_WindowsUserCodec()
         buf=encode(data).encode()
         dest=team.s.root/('sidebar-'+uuid.uuid4().hex+'.bak')
         with dest.open('xb') as f:f.write(codec.protect(buf))
         require(codec.unprotect(dest.read_bytes())==buf)
-    with closing(sqlite3.connect(path.as_uri()+('?mode=ro' if dry else '?mode=rw'),uri=True,timeout=2)) as db:
+    timeout=0 if repair is not None else 2
+    with closing(sqlite3.connect(path.as_uri()+('?mode=ro' if dry else '?mode=rw'),uri=True,timeout=timeout)) as db:
         if name_guard:
             def write(project,preview):
                 return sync(db,'local:'+str(home),sections[0],[project],save,dry=preview)
             return sync_label(team,group,uid,name_guard,write,dry=dry)
+        if repair is not None:
+            # Do not hold the team lock across any Codex RPC.
+            with team.lock:
+                running()
+                now=team.get()
+                require(now['chats'].get(cid)==repair and cid not in now['revoked']
+                        and team.member(now,repair['member'])['name']==m['name'])
+                team.check_path(repair)
+                return sync(db,'local:'+str(home),sections[0],[group],save,dry=dry,links_only=True)
         return sync(db,'local:'+str(home),sections[0],list(targets.values()),save,dry=dry)
+
+def reconcile_owner(team,stop=None):
+    """Return repairs and skipped candidates. Even successful writes can go stale."""
+    if not settings.desktop() or team.mockapi:return 0,0
+    path=_desktop_db()
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+        rows=db.execute("SELECT scope,key,value FROM settings WHERE key IN (?,?,?,?)",
+                        (ASSIGN,HOSTS,'projectless-thread-ids',SECTIONS)).fetchall()
+    require(len(rows)==4 and all((scope=='global')==(key!=SECTIONS) for scope,key,_ in rows))
+    state={key:json.loads(value) for _,key,value in rows}
+    require(isinstance(state['projectless-thread-ids'],list))
+    require(all(isinstance(state[k],dict) for k in (ASSIGN,HOSTS,SECTIONS)))
+    t=team.get()
+    count=skipped=0
+    for cid,c in t['chats'].items():
+        if stop is not None and stop.is_set():break
+        tid=c.get('thread')
+        if (not tid or c.get('uid')!='owner' or not c.get('project')
+                or cid!=c.get('cid') or cid in t['revoked']
+                or t['members'].get(c['member'],{}).get('retired')
+                or tid in state['projectless-thread-ids']
+                or state[HOSTS].get(tid,'local')!='local'
+                or (tid in state[ASSIGN] and tid in state[HOSTS])
+                or any(_in_section(a,tid) for a in state[SECTIONS].values())):
+            continue
+        try:
+            result=verified(team,[cid],repair=c,stop=stop)
+        except LayoutError:
+            skipped+=1
+            continue  # A conflicting link must not block an unrelated repair.
+        except Exception:
+            skipped+=1
+            logging.getLogger(__name__).warning('Unable to verify a sidebar link. Will retry.')
+            continue
+        count+=bool(result['changes'])
+    return count,skipped
+
+def watch_owner(team,stop):
+    """Run on desktop startup and periodically, independent of message delivery."""
+    if not settings.desktop() or team.mockapi:return
+    delay=30
+    while not stop.is_set():
+        try:
+            repaired,skipped=reconcile_owner(team,stop)
+            retry=repaired or skipped
+        except Exception:
+            logging.getLogger(__name__).warning('Sidebar unavailable. Will retry.')
+            retry=True
+        if stop.wait(delay):break
+        delay=min(delay*2,300) if retry else 30

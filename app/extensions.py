@@ -4,6 +4,7 @@ Local adapters are supplied by the installation. A standalone service never
 loads them. The public package contains neither the adapters nor their data.
 """
 
+import logging
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
@@ -12,7 +13,7 @@ import settings
 from native import Rejected
 
 BASE = Path(__file__).resolve().parent
-_LOCAL = ("shared_read", "scoped_browser", "metric_tool", "skill_clients")
+_LOCAL = ("shared_read", "scoped_browser", "metric_tool", "skill_clients", "ego_recovery")
 
 
 @lru_cache
@@ -34,6 +35,18 @@ def _adapter(name):
     if not settings.desktop():
         raise Rejected("Local adapter unavailable")
     return _load(name)
+
+
+def start_recovery(team, stop):
+    """Optional on existing desktops. Missing adapters must not block chat."""
+    if not settings.desktop() or team.mockapi:
+        return None
+    try:
+        if (BASE / "ego_recovery.py").is_file():
+            return _adapter("ego_recovery").start(team, stop)
+    except Exception:
+        logging.getLogger(__name__).warning("Browser space recovery unavailable")
+    return None
 
 
 def approved_servers():

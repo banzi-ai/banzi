@@ -85,7 +85,10 @@ class _NoRedirect(HTTPRedirectHandler):
 
 def _download(url, output, limit, *, exact=False):
     client = build_opener(_NoRedirect())
-    deadline = time.monotonic() + (120 if exact else 20)
+    # Allow a slow transfer while keeping the short per-read stall timeout.
+    # Only an archive with a known exact size gets the longer deadline.
+    budget = min(900, max(120, limit / (32 * 1024))) if exact else 20
+    deadline = time.monotonic() + budget
     digest = hashlib.sha256()
     for _ in range(4):
         left = deadline - time.monotonic()

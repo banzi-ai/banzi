@@ -10,6 +10,7 @@ from urllib.parse import quote, unquote, urlsplit
 from textwrap import dedent
 
 import settings
+import sidebar
 from bridge import Bridge
 from login import DesktopLogin
 from messages import Dispatcher, file_ok, ticket
@@ -680,6 +681,8 @@ def main():
         settings.desktop(),
         tr("新安装请使用 launch.py。", "Run launch.py for a new installation."),
     )
+    from extensions import start_recovery
+
     team = Team(BASE / "工作区")
     try:
         ensure(team.get()["members"], "尚未初始化")
@@ -689,9 +692,19 @@ def main():
             server = http.app
             for func in (server.d.service, server.f.listener, team.watch_records):
                 threading.Thread(target=func, daemon=True).start()
+            stop = threading.Event()
+            watcher = threading.Thread(
+                target=sidebar.watch_owner, args=(team, stop), daemon=True
+            )
+            watcher.start()
+            recovery = start_recovery(team, stop)
             try:
                 http.serve_forever()
             finally:
+                stop.set()
+                watcher.join(timeout=3)
+                if recovery is not None:
+                    recovery.join(timeout=3)
                 for pipe in list(server.f.pipes.values()):
                     pipe.close()
     finally:

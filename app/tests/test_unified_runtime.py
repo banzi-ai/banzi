@@ -5,6 +5,7 @@ import json
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 
 import browser_tool
 import deputy
+import extensions
 import guest_config
 import isolation
 import messages
@@ -34,6 +36,25 @@ class InstalledRuntime(unittest.TestCase):
         self.shared = self.root / "skills" / "example"
         for path in (self.owner, self.guest, self.shared):
             path.mkdir(parents=True)
+
+    def test_optional_browser_recovery_only_on_installed_desktops(self):
+        team = SimpleNamespace(mockapi=None)
+        stop = threading.Event()
+        with patch.object(extensions, "BASE", self.root), patch.object(extensions, "_load") as load:
+            self.assertIsNone(extensions.start_recovery(team, stop))
+            (self.root / "ego_recovery.py").touch()
+            self.desktop.return_value = False
+            self.assertIsNone(extensions.start_recovery(team, stop))
+            self.desktop.return_value = True
+            self.assertIsNone(extensions.start_recovery(Mock(mockapi=True), stop))
+            load.assert_not_called()
+            result = extensions.start_recovery(team, stop)
+            load.assert_called_once_with("ego_recovery")
+            load.return_value.start.assert_called_once_with(team, stop)
+            self.assertIs(result, load.return_value.start.return_value)
+            load.side_effect = native.Rejected("unavailable")
+            with self.assertLogs("extensions"):
+                self.assertIsNone(extensions.start_recovery(team, stop))
 
     def test_saved_profile_keeps_original_id_and_config(self):
         with patch.object(guest_config, "BASE", self.root):
@@ -89,6 +110,182 @@ class InstalledRuntime(unittest.TestCase):
         conn.rows.assert_called_once()
         with self.assertRaises(sidebar.LayoutError):
             sidebar.verified(Mock(), ["owner:deputy"])
+
+    def sidebar_fixture(self):
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(self.root)))
+        codec = self.enterContext(patch("protect._WindowsUserCodec")).return_value
+        codec.protect.side_effect = codec.unprotect.side_effect = lambda buf: buf
+        db = sqlite3.connect(self.root / ".codex-global-state.sqlite")
+        self.addCleanup(db.close)
+        db.execute("create table settings(scope text,key text primary key,value text)")
+        section = dict(name="班子", hostSectionIds={"local": "s"}, itemKeys=["codex:project:p"])
+        for key, value in {
+            sidebar.PROJECTS: {"p": dict(id="p", name="班长", rootPaths=[str(self.owner.parent)])},
+            sidebar.MAPPING: {"local:" + str(self.root): {"p": "server"}},
+            sidebar.ASSIGN: {},
+            sidebar.HOSTS: {},
+            sidebar.ORDER: [],
+            "projectless-thread-ids": [],
+            sidebar.SECTIONS: {"account": {"sections": [section]}},
+        }.items():
+            scope = "account" if key == sidebar.SECTIONS else "global"
+            db.execute("insert into settings values(?,?,?)", (scope, key, sidebar.encode(value)))
+        db.commit()
+        team = Team.__new__(Team)
+        team.root = self.workspace
+        team.lock = threading.RLock()
+        team.s = SimpleNamespace(root=self.root)
+        team.mockapi = None
+        team.api = Mock()
+        team.api.reader = Mock()
+        team.api.reader.rows.side_effect = lambda method: (
+            [dict(name="班子", id="s")]
+            if method == "threadSection/list"
+            else [dict(name="班长", id="server", roots=[dict(path=str(self.owner.parent))])]
+        )
+
+        def read(c, full):
+            self.assertFalse(full)
+            return dict(name=c["member"], id=c["thread"], projectId="server")
+
+        team.api.reader.read.side_effect = read
+        roster = dict(chats={}, members={}, revoked=[])
+        team.get = lambda: roster
+
+        def hire(mid):
+            path = self.owner.parent / mid
+            path.mkdir(exist_ok=True)
+            cid = "owner:" + mid
+            roster["members"][mid] = dict(name=mid, id=mid)
+            roster["chats"][cid] = dict(
+                cid=cid, uid="owner", member=mid, thread=mid, cwd=str(path), project="server"
+            )
+            return cid
+
+        def put(key, value):
+            with db:
+                db.execute("update settings set value=? where key=?", (sidebar.encode(value), key))
+
+        def state():
+            return {k: json.loads(v) for k, v in db.execute("select key,value from settings")}
+
+        return team, hire, put, state
+
+    def test_owner_links_heal_after_success_without_pending_flag(self):
+        team, hire, put, state = self.sidebar_fixture()
+        first = hire("deputy")
+        team.api.rows = team.api.reader.rows
+        team.api.read = team.api.reader.read
+        sidebar.verified(team, [first])
+        original = state()
+        put(sidebar.ASSIGN, {})
+        put(sidebar.HOSTS, {})
+        self.assertEqual(sidebar.reconcile_owner(team)[0], 1)
+        self.assertEqual(state(), original)
+        team.api.reset_mock()
+        backups = list(self.root.glob("sidebar-*.bak"))
+        self.assertEqual(sidebar.reconcile_owner(team)[0], 0)
+        self.assertEqual(list(self.root.glob("sidebar-*.bak")), backups)
+        team.api.reader.rows.assert_not_called()
+        team.api.reader.read.assert_not_called()
+        hire("next")
+        self.assertEqual(sidebar.reconcile_owner(team)[0], 1)
+        self.assertEqual(set(state()[sidebar.ASSIGN]), {"deputy", "next"})
+        put(sidebar.HOSTS, {"deputy": "local"})
+        self.assertEqual(sidebar.reconcile_owner(team)[0], 1)
+        self.assertEqual(state()[sidebar.HOSTS]["next"], "local")
+        self.desktop.return_value = False
+        with patch("sidebar._desktop_db", side_effect=AssertionError):
+            self.assertEqual(sidebar.reconcile_owner(team)[0], 0)
+
+    def test_owner_repair_respects_deliberate_moves_and_retired_members(self):
+        team, hire, put, state = self.sidebar_fixture()
+        for mid in ("moved", "none", "custom", "other", "off", "old", "visitor", "bad", "new"):
+            hire(mid)
+        t = team.get()
+        t["revoked"].append("owner:off")
+        t["members"]["old"]["retired"] = True
+        t["chats"]["owner:visitor"]["uid"] = "guest"
+        t["chats"]["owner:bad"]["project"] = "unexpected"
+        put("projectless-thread-ids", ["none"])
+        put(sidebar.ASSIGN, {"moved": dict(projectKind="local", projectId="different")})
+        put(sidebar.HOSTS, {"other": "remote"})
+        sections = state()[sidebar.SECTIONS]
+        sections["account"]["sections"].append(
+            dict(name="private", itemKeys=["codex:thread:local:custom"])
+        )
+        put(sidebar.SECTIONS, sections)
+        expected = state()
+        expected[sidebar.ASSIGN]["new"] = dict(projectKind="local", projectId="p")
+        expected[sidebar.HOSTS]["new"] = "local"
+        self.assertEqual(sidebar.reconcile_owner(team)[0], 1)
+        self.assertEqual(state(), expected)
+
+    def test_recheck_moves_and_revocation_after_remote_read(self):
+        team, hire, put, state = self.sidebar_fixture()
+        cid = hire("new")
+        read = team.api.reader.read.side_effect
+
+        def changed(c, full):
+            put("projectless-thread-ids", ["new"])
+            return read(c, full)
+
+        team.api.reader.read.side_effect = changed
+        self.assertEqual(sidebar.reconcile_owner(team)[0], 0)
+        put("projectless-thread-ids", [])
+
+        def revoked(c, full):
+            team.get()["revoked"].append(cid)
+            return read(c, full)
+
+        team.api.reader.read.side_effect = revoked
+        self.assertEqual(sidebar.reconcile_owner(team)[0], 0)
+        self.assertFalse(state()[sidebar.ASSIGN])
+        self.assertFalse(list(self.root.glob("sidebar-*.bak")))
+
+    def test_owner_watch_retries_unavailable_desktop(self):
+        team, hire, put, state = self.sidebar_fixture()
+        hire("new")
+        stop = Mock()
+        stop.is_set.return_value = False
+        stop.wait.side_effect = [False, True]
+        path = sidebar._desktop_db()
+        with (
+            patch("sidebar._desktop_db", side_effect=[sqlite3.OperationalError(), path, path]),
+            self.assertLogs("sidebar"),
+        ):
+            sidebar.watch_owner(team, stop)
+        self.assertEqual(state()[sidebar.HOSTS], {"new": "local"})
+
+    def test_shutdown_during_check_cancels_write_and_next_read(self):
+        team, hire, put, state = self.sidebar_fixture()
+        hire("one")
+        hire("two")
+        stop = threading.Event()
+        read = team.api.reader.read.side_effect
+
+        def stop_now(c, full):
+            stop.set()
+            return read(c, full)
+
+        team.api.reader.read.side_effect = stop_now
+        sidebar.watch_owner(team, stop)
+        self.assertFalse(state()[sidebar.ASSIGN])
+        self.assertEqual(team.api.reader.read.call_count, 1)
+        team.api.read.assert_not_called()
+
+    def test_locked_desktop_is_retried_without_modifying_any_links(self):
+        team, hire, put, state = self.sidebar_fixture()
+        hire("new")
+        db = sqlite3.connect(sidebar._desktop_db())
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            with self.assertLogs("sidebar"):
+                self.assertEqual(sidebar.reconcile_owner(team), (0, 1))
+            self.assertFalse(state()[sidebar.ASSIGN])
+        finally:
+            db.close()
+        self.assertEqual(sidebar.reconcile_owner(team), (1, 0))
 
     def test_saved_teammate_label_survives_a_stale_desktop_write(self):
         db = sqlite3.connect(":memory:")

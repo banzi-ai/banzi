@@ -211,6 +211,22 @@ class UpdateSourceTests(unittest.TestCase):
         self.assertEqual(self.open.call_count, 2)
         self.assertTrue((self.target / "launch.py").exists())
 
+    def test_slow_archive_and_bounded_metadata_deadlines(self):
+        body = b"a" * (4 * 1024 * 1024)
+        for exact, elapsed, allowed in [(True, 123, True), (True, 129, False), (False, 21, False)]:
+            self.open.side_effect = [Response(body, SIGNED)]
+            clock = iter([0, 0])
+            with self.subTest(exact=exact, elapsed=elapsed), patch.object(
+                source.time, "monotonic", side_effect=lambda: next(clock, elapsed)
+            ):
+                out = io.BytesIO()
+                if allowed:
+                    digest = source._download(SIGNED, out, len(body), exact=exact)
+                    self.assertEqual(digest, hashlib.sha256(body).hexdigest())
+                else:
+                    with self.assertRaises(ValueError):
+                        source._download(SIGNED, out, len(body), exact=exact)
+
     def test_limit_reads_and_fail_closed_on_redirect(self):
         release, body = bundle(package())
         for url in [
