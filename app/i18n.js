@@ -207,6 +207,7 @@ const enText = Object.freeze({
   "已停止": "Stopped",
   "完成": "Done",
   "排队": "Queued",
+  "飞书附件待核验，尚未提交": "Awaiting Feishu attachment verification, not submitted",
   "提交中": "Submitting",
   "交付中": "Delivering",
   "插话": "Steering",

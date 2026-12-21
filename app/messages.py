@@ -1117,6 +1117,14 @@ class Dispatcher:
                 else b["status"]
             )
             prefix = "【飞书】" if b["via"] == "飞书" else ""
+            if owner_view and prefix:
+                # Pending items appear below the transcript even if they arrived
+                # much earlier. Distinguish intake from the actual Codex queue.
+                if state == "排队" and b.get("files") and b.get("ack") == "待发送" and not b.get("client"):
+                    state = "飞书附件待核验，尚未提交"
+                when = b.get("created")
+                if isinstance(when, (int, float)) and 0 < when < 4102444800:
+                    state = datetime.fromtimestamp(when).strftime("%m-%d %H:%M:%S") + " · " + state
             out.append(
                 dict(
                     mine=True,

@@ -440,6 +440,74 @@ class InstalledRuntime(unittest.TestCase):
         )
         self.assertEqual(native.latest_desktop_settings(path), {"id": "current"})
 
+    def test_relocated_desktop_guest_session_and_visualizations(self):
+        home = self.root / "fake-home"
+        self.enterContext(patch.object(Path, "home", return_value=home))
+        p = isolation.profile(self.guest, [self.shared])
+        uid, member = self.guest.parent.name, self.guest.name
+        chat = dict(uid=uid, member=member, cid=uid + ":" + member, cwd=str(self.guest),
+                    thread="original", project="example", verifiedProfile=p["name"])
+        sessions = home / ".codex/sessions"
+        visual = home / ".codex/visualizations"
+        store = self.root / "new-storage"
+        log = sessions / "2026/02/20/rollout-original.jsonl"
+        viz = visual / "2026/02/20/original"
+        for d in (sessions, visual, store / "sessions/2026/02/20",
+                  store / "visualizations/2026/02/20/original"):
+            d.mkdir(parents=True)
+        real_resolve = Path.resolve
+        def mapped(path, *args, **kwargs):
+            for base in (sessions, visual):
+                if path.is_relative_to(base):
+                    path = store / base.name / path.relative_to(base)
+                    break
+            return real_resolve(path, *args, **kwargs)
+        self.enterContext(patch.object(Path, "resolve", mapped))
+        entries = [dict(path=dict(type="special", value={"kind": "minimal"}), access="read")]
+        for path, access in [(self.guest, "write"), (self.guest / ".codex", "deny"),
+                             (self.guest / ".agents", "read"), (self.guest / "AGENTS.md", "read"),
+                             (self.shared, "read")]:
+            entries.append(dict(path=dict(type="path", path=str(path)), access=access))
+        meta = dict(active_permission_profile=dict(id=p["name"]), cwd=chat["cwd"],
+                    approval_policy=native.thread_permissions(chat, True)["approvalPolicy"],
+                    approvals_reviewer="auto_review",
+                    permission_profile=dict(network="restricted",
+                                            file_system=dict(type="restricted", entries=entries)),
+                    runtime_workspace_roots=[str(self.guest), str(viz)])
+        thread = dict(id=chat["thread"], cwd=chat["cwd"], projectId=chat["project"],
+                      path=str(log.resolve()))
+        def save(**changes):
+            log.resolve().write_text(json.dumps(dict(type="event_msg", payload=dict(
+                type="thread_settings_applied", thread_settings=dict(meta, **changes)
+            ))) + "\n", encoding="utf8")
+        save()
+        proof = native.desktop_proof(chat, thread, p)
+        self.assertTrue(proof)
+        self.assertEqual(proof, native.desktop_proof(chat, dict(thread, path=str(log)), p))
+        api = native.Native(self.guest, True, p)
+        api.reader.read = Mock(return_value=thread)
+        api.reader.call = Mock(return_value={"queuedSubmission": {
+            "id": "example", "clientUserMessageId": "client"}})
+        payload = [dict(type="text", text="【飞书】fixture")]
+        self.assertEqual(api._enqueue(chat, payload, "client"), ("example", "已入原队列"))
+        api.reader.call.assert_called_once()
+        save(runtime_workspace_roots=[str(self.guest), str(viz.resolve())])
+        self.assertTrue(native.desktop_proof(chat, thread, p))
+        save(runtime_workspace_roots=[str(self.guest), str(viz.with_name("another"))])
+        with self.assertRaises(native.Busy):
+            api._enqueue(chat, payload, "client")
+        save()
+        other = store / "outside" / log.name
+        other.parent.mkdir()
+        other.write_bytes(log.resolve().read_bytes())
+        self.assertIsNone(native.desktop_proof(chat, dict(thread, path=str(other)), p))
+        with patch.object(Path, "resolve", lambda path, *a, **kw:
+                          other if path == log else mapped(path, *a, **kw)):
+            self.assertIsNone(native.desktop_proof(chat, dict(thread, path=str(log)), p))
+        save(approval_policy="never")
+        self.assertIsNone(native.desktop_proof(chat, thread, p))
+        api.reader.call.assert_called_once()
+
     def test_guest_queue_requires_matching_saved_proof(self):
         p = isolation.profile(self.guest, [self.shared])
         chat = dict(

@@ -147,6 +147,18 @@ def stable_permission(profile):
     return profile
 
 
+def _codex_child(path, directory):
+    """Allow a relocated Codex directory, never a redirect inside it."""
+    root = Path.home() / ".codex" / directory
+    target = root.resolve(strict=True)
+    if not path.is_absolute() or not target.is_dir():
+        raise ValueError("Invalid Codex directory")
+    rel = path.relative_to(root if path.is_relative_to(root) else target)
+    if not rel.parts or ".." in rel.parts or path.resolve() != target / rel:
+        raise ValueError("Invalid Codex path")
+    return target / rel, rel
+
+
 def matches_guest_policy(c, meta, expected):
     """Check an older thread against its managed isolation profile, not its title."""
     try:
@@ -166,11 +178,11 @@ def matches_guest_policy(c, meta, expected):
         if len(roots) not in (1, 2) or roots.count(cwd) != 1:
             return False
         for path in roots:
-            if not path.is_absolute() or path.resolve() != path:
-                return False
             if path == cwd:
+                if not path.is_absolute() or path.resolve() != path:
+                    return False
                 continue
-            rel = path.relative_to(Path.home() / ".codex/visualizations")
+            _, rel = _codex_child(path, "visualizations")
             if (len(rel.parts) != 4 or rel.name != c["thread"]
                     or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", rel.parent.as_posix())):
                 return False
@@ -252,10 +264,8 @@ def desktop_proof(c, t, expected=None):
             or t.get("projectId") != c["project"]
         ):
             return
-        path = Path(t["path"].removeprefix("\\\\?\\")).resolve(strict=True)
-        if not path.is_relative_to(
-            Path.home() / ".codex/sessions"
-        ) or not path.name.endswith(c["thread"] + ".jsonl"):
+        path, _ = _codex_child(Path(t["path"].removeprefix("\\\\?\\")), "sessions")
+        if not path.is_file() or not path.name.endswith(c["thread"] + ".jsonl"):
             return
         meta = latest_desktop_settings(path)
         if not meta:
@@ -277,7 +287,7 @@ def desktop_proof(c, t, expected=None):
             stable_permission(permission),
             meta["runtime_workspace_roots"],
         )
-    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, RuntimeError):
         return
 
 

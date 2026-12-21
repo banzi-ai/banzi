@@ -23,6 +23,17 @@ def turn(n):
 
 
 class HistoryPage(TestCase):
+    def test_pending_guest_attachment_shows_intake_time_without_changing_the_job(self):
+        job = dict(status="排队", ack="待发送", via="飞书", files=["a/fixture.jpg"],
+                   text="", created=1750000000, id="pending")
+        with patch.object(self.d, "valid", return_value=True):
+            item, = self.d._render(self.c, {}, True, [], [job])
+            self.assertRegex(item["state"], r"^\d\d-\d\d \d\d:\d\d:\d\d · 飞书附件待核验，尚未提交$")
+            self.assertEqual(item["files"], ["fixture.jpg"])
+            self.assertEqual(job["status"], "排队")
+            later, = self.d._render(self.c, {}, True, [], [dict(job, ack="飞书已接受", client="new")])
+            self.assertTrue(later["state"].endswith(" · 排队"))
+
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.team = make_demo(root / "BanziCommunity")
