@@ -21,7 +21,7 @@ Open **Codex** on your computer and send this message.
 Install and open Banzi for me from https://github.com/banzi-ai/banzi
 ```
 
-Codex follows the [installation guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) to check your setup, download Banzi, install dependencies and open the local web app. You may need to approve a system prompt, sign in or match the six digits shown on your computer.
+Codex follows the [installation guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) to check your setup, download Banzi, install dependencies and open the local web app. You may need to approve a system prompt, sign in or match the six digits shown on your computer. (Rumor has it the install goes more smoothly if you give Banzi a ⭐ first.)
 
 ## Give Old Ox a first task
 

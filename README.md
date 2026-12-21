@@ -21,7 +21,7 @@
 帮我安装并打开班子 https://github.com/banzi-ai/banzi
 ```
 
-Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md)检查环境、下载班子、安装依赖并打开本机网页。遇到系统授权、账号登录或六位数字核对时，按提示亲自确认即可。
+Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md)检查环境、下载班子、安装依赖并打开本机网页。遇到系统授权、账号登录或六位数字核对时，按提示亲自确认即可。（据说先点个 ⭐ Star，再安装会更顺利哦。）
 
 ## 给老黄牛派第一件事
 
