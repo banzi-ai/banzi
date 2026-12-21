@@ -60,7 +60,7 @@ def servers(profile):
             command=str(Path(sys.executable).with_name("python.exe")),
             args=["-I", "-S", "-B", "-X", "utf8", str(script), profile],
             cwd=str(HERE),
-            tool_timeout_sec=180,
+            tool_timeout_sec=settings.desktop_tool_seconds("banziapi"),
             enabled_tools=[TOOL],
             tools={TOOL: dict(approval_mode="approve")},
         )
@@ -115,7 +115,13 @@ def read(profile, op, args):
     # Always fetch the current grant from protected storage. No grants on
     # argv, in the payload, or in tool output. Never follow redirects or retry.
     nonce = browser_tool._nonce(profile)
-    conn = http.client.HTTPConnection("127.0.0.1", settings.DESKTOP_PORT, timeout=165)
+    timeout = 165
+    if args["operation"] != "list":
+        from extensions import long_read
+
+        if long_read(args["operation"], args["args"]):
+            timeout = settings.LONG_READ_HTTP_SECONDS
+    conn = http.client.HTTPConnection("127.0.0.1", settings.DESKTOP_PORT, timeout=timeout)
     try:
         conn.request(
             "POST",

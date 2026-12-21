@@ -139,6 +139,7 @@ def _project_config(name, inline, user, servers):
     _check(servers is None or isinstance(servers, dict))
     if servers:
         from extensions import approved_servers
+        from settings import desktop_tool_seconds
         approved = approved_servers()
         _check(servers.keys() <= approved.keys() and not servers.keys() & inherited.keys())
         python = Path(sys.executable).with_name('python.exe')
@@ -147,7 +148,7 @@ def _project_config(name, inline, user, servers):
             filename, tools = approved[server]
             script = BASE / filename
             expected = dict(command=str(python), args=['-I','-S','-B','-X','utf8',str(script),name],
-                            cwd=str(BASE), tool_timeout_sec=180, enabled_tools=tools)
+                            cwd=str(BASE), tool_timeout_sec=desktop_tool_seconds(server), enabled_tools=tools)
             # Approve only these exact scoped tools, never the whole server.
             automatic = {'banziweb': 'browser', 'banziapi': 'skill_api'}.get(server)
             if automatic:

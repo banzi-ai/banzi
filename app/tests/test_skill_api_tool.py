@@ -147,6 +147,16 @@ class SkillClient(TestCase):
         self.assertNotIn(secret, str(reply))
         self.connection.assert_not_called()
 
+    def test_extended_timeout_only_for_registered_long_reads(self):
+        for slow, seconds in ((False, 165), (True, 360)):
+            with patch("extensions.long_read", return_value=slow) as policy:
+                request = dict(self.params, operation="sample", args={"timeout": 9999})
+                self.assertFalse(self.call(request)["result"]["isError"])
+                policy.assert_called_once_with("sample", request["args"])
+                self.connection.assert_called_with("127.0.0.1", settings.DESKTOP_PORT, timeout=seconds)
+        self.assertEqual(settings.desktop_tool_seconds("banziread"), 390)
+        self.assertEqual(settings.desktop_tool_seconds("banziweb"), 180)
+
     def test_approval_is_only_for_the_exact_registered_helper(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         fake_py = root / "python.exe"
@@ -164,6 +174,7 @@ class SkillClient(TestCase):
             )
         )
         servers = api.servers(self.profile)
+        self.assertEqual(servers["banziapi"]["tool_timeout_sec"], 390)
 
         def config(registered):
             raw = guest_config._project_config(self.profile, "{}", {}, registered)
@@ -178,6 +189,8 @@ class SkillClient(TestCase):
             servers["banziapi"]["tools"], {"skill_api": {"approval_mode": "approve"}}
         )
         for tamper in (
+            dict(tool_timeout_sec=180),
+            dict(tool_timeout_sec=9999),
             dict(enabled_tools=["skill_api", "other"]),
             dict(tools={}),
             dict(args=["-c", "print(1)"]),

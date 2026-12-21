@@ -49,6 +49,14 @@ def start_recovery(team, stop):
     return None
 
 
+def long_read(operation, args):
+    """Only the installed read adapter can opt an operation into a longer wait."""
+    if not settings.desktop() or not (BASE / "metric_tool.py").is_file():
+        return False
+    match = getattr(_adapter("metric_tool"), "long_read", None)
+    return bool(match and match(operation, args) is True)
+
+
 def approved_servers():
     # Verify the exact programs, arguments and allowed tools in guest_config.
     return {
