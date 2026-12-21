@@ -38,7 +38,7 @@ REPO_ONLY = """
 tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
-__init__.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_updater.py test_update_source.py
+__init__.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
 test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py test_outgoing.cjs test_pair_window.py
 test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py

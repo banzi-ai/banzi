@@ -41,7 +41,7 @@ const catalog=Array.from({length:64},(_,i)=>{
   const no=String(i+1).padStart(2,'0');
   return {no,kind:i%2?'马':'牛',name:'头像'+no,nameEn:'Portrait '+no,file:'avatars/'+no+'.png'}
 });
-async function fixture({demo=false,bound=true,guests=false,links={},language='zh',history,conversations,summary,qr,skills={},skillHints={},avatars=defaultAvatars,models={local:['medium']},memory=new Map(),version,members}={}) {
+async function fixture({demo=false,bound=true,guests=false,links={},language='zh',history,historyPage,conversations,summary,qr,skills={},skillHints={},avatars=defaultAvatars,models={local:['medium']},memory=new Map(),version,members,autoUpdate}={}) {
   const markup=source('index.html');
   const nodes={'nav':new Node('nav'),'output':new Node('output'),'.verify h2':new Node('h2'),'.verify p':new Node('p')};
   for(const [,id] of markup.matchAll(/\bid="([^"]+)"/g))nodes['#'+id]=new Node('div');
@@ -75,7 +75,8 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
         case '/api/login':signedIn=true;return {token:'fake-token'};
         case '/api/members':return {role,demo,links,rows,guests,skills,skillHints,models,avatars,...members?.()};
         case '/api/conversations':return {items:conversations||[{key:'',mine:true,name:'班长',state:''}]};
-        case '/api/history':return {items:history?history(args):[{mine:true,text:'保存',state:'排队',files:[]}]};
+        case '/api/history':return historyPage?historyPage(args):{items:history?history(args):[{mine:true,text:'保存',state:'排队',files:[]}]};
+        case '/api/auto-update':return autoUpdate(args);
         case '/api/summary':return summary?summary(args):{users:[{name:'班长',key:'owner'}],items:[{date:'2026-01-01',kind:'任务',member:'deputy',text:'保存'}]};
         case '/api/bind':first.feishu=qr;return {};
         case '/api/disconnect':first.feishu={state:'未绑定',bound:false};return {};
@@ -85,7 +86,7 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
         default:throw Error('Unexpected call '+url);
       }
     })();
-    return {ok:true,json:async()=>structuredClone(result)};
+    return {ok:true,json:async()=>structuredClone(await result)};
   };
   const c=vm.createContext({
     navigator:{language:'zh-CN'},document,crypto,fetch,URL,sessionStorage:{},
@@ -110,6 +111,64 @@ test('static headings have translations and template data remains literal',async
   for(const [,key] of source('ui.js').matchAll(/msg\('([^']+)'/g))labels.push(key);
   for(const label of labels)assert.ok(vm.runInContext('Object.hasOwn(enText,'+JSON.stringify(label)+')',c),label);
   assert.equal(vm.runInContext("msg('给{0}发消息…','{1}$&')()",c),'给{1}$&发消息…');
+});
+
+test('only a standalone owner with a valid update setting sees the switch, including after a background refresh',async()=>{
+  let setting;
+  const {nodes:n,tick,calls}=await fixture({
+    members:()=>({autoUpdate:setting}),
+    autoUpdate:({enabled})=>({autoUpdate:setting={enabled,locked:false}})
+  });
+  await n['#sign'].click();
+  const actor=n['#actor'],dialog=n['#dialog'],draft=n['#work'].all().find(x=>x.tag==='textarea');
+  draft.value='still here';
+  assert.equal(actor.querySelector('.settings'),undefined);
+  setting={enabled:true,locked:false};
+  await tick(15000);
+  const settings=actor.querySelector('.settings');
+  await n['#language'].click();
+  assert.equal(actor.querySelector('.settings'),settings);
+  assert.equal(actor.textContent,'');
+  assert.deepEqual(settings.children.map(x=>x.textContent),['Owner','Settings']);
+  await n['#language'].click();
+  await actor.querySelector('.settings').click();
+  const toggle=dialog.all().find(x=>x.attrs.role==='switch');
+  assert.ok(toggle.checked&&!toggle.disabled);
+  await n['#language'].click();
+  assert.ok(dialog.all().includes(toggle)&&dialog.all().some(x=>x.textContent==='Automatic updates'));
+  await n['#language'].click();
+  toggle.checked=false;await toggle.onchange();
+  assert.deepEqual(calls.at(-1),['/api/auto-update',{enabled:false}]);
+  assert.ok(!toggle.checked&&!toggle.disabled);
+  await dialog.button('关闭').click();
+  await actor.querySelector('.settings').click();
+  assert.equal(dialog.all().find(x=>x.attrs.role==='switch').checked,false);
+  assert.equal(n['#work'].all().find(x=>x.tag==='textarea'),draft);
+  assert.equal(draft.value,'still here');
+  for(const options of [{desktop:true},{demo:true},{role:'management'},{autoUpdate:{enabled:true}}]){
+    const f=await fixture({members:()=>({autoUpdate:setting,...options})});
+    await f.nodes['#sign'].click();
+    assert.equal(f.nodes['#actor'].querySelector('.settings'),undefined)
+  }
+});
+
+test('a locked switch is read-only, failed changes revert, and English labels explain the impact',async()=>{
+  const {nodes:n,calls,tick}=await fixture({
+    language:'en',members:()=>({autoUpdate:{enabled:false,locked:true}})
+  });
+  await n['#sign'].click();await n['#actor'].querySelector('.settings').click();
+  const dialog=n['#dialog'],toggle=dialog.all().find(x=>x.attrs.role==='switch');
+  assert.ok(toggle.disabled&&!toggle.checked);
+  assert.ok(dialog.all().some(x=>!x.hidden&&x.textContent.includes('BANZI_AUTO_UPDATE=0')));
+  assert.ok(dialog.all().some(x=>x.textContent.includes('every 6 hours')));
+  await toggle.onchange();await tick(15000);
+  assert.equal(calls.filter(([url])=>url==='/api/auto-update').length,0);
+  const f=await fixture({members:()=>({autoUpdate:{enabled:false,locked:false}}),autoUpdate:()=>{throw Error('try again')}});
+  await f.nodes['#sign'].click();await f.nodes['#actor'].querySelector('.settings').click();
+  const control=f.nodes['#dialog'].all().find(x=>x.attrs.role==='switch');
+  control.checked=true;await control.onchange();
+  assert.ok(!control.checked&&!control.disabled);
+  assert.ok(f.nodes['#dialog'].all().some(x=>x.textContent==='try again'))
 });
 
 test('an update receipt is shown only once, even after reopening the same version',async()=>{
@@ -646,6 +705,173 @@ test('deputy example, automatic hires, skill list and owner drafts survive navig
   await work.button('开始对话').click();
   await people.children[1].click();
   assert.equal(area().value,'draft for Star');
+});
+
+const messages=(count,start=0)=>Array.from({length:count},(_,i)=>({
+  key:'key-'+(start+i),mine:false,text:'row '+(start+i),files:[]
+}));
+test('slow requests coalesce across focus and timers without blocking a new conversation',async()=>{
+  const conversations=[{key:'',mine:true,name:'班长'},{key:'a',name:'Taylor'}];
+  const pending=[];
+  const {nodes:n,tick,events,calls}=await fixture({conversations,historyPage:x=>{
+    if(!x.conversation)return new Promise(resolve=>pending.push(resolve));
+    return pageOf(messages(40,60),x)
+  }});
+  await n['#sign'].click();
+  const work=n['#work'],log=work.querySelector('.log');
+  events.visibilitychange();events.visibilitychange();await tick(2800);await tick(2800);
+  assert.equal(pending.length,1);
+  pending.shift()({items:messages(3),next:'',revision:'slow'});await flush();
+  assert.equal(bubbles(log)[0].textContent,'row 0');
+  await tick(2800);events.visibilitychange();await tick(2800);
+  assert.equal(pending.length,1);
+  await work.button('Taylor').click();
+  assert.equal(bubbles(log)[0].textContent,'row 60');
+  await tick(2800);
+  assert.equal(calls.filter(([path,x])=>path==='/api/history'&&x.conversation==='a').length,2);
+  pending.shift()({items:messages(3,30),next:'',revision:'late'});await flush();
+  assert.equal(bubbles(log)[0].textContent,'row 60')
+});
+const bubbles=log=>log.all().filter(node=>node.className.split(' ').includes('msg'));
+function pageOf(rows,{pageSize,before,known}){
+  const end=before?Number(before.slice(1)):rows.length;
+  const first=Math.max(0,end-pageSize),revision='r'+rows.length;
+  if(known===revision)return {unchanged:true,revision};
+  return {items:rows.slice(first,end),next:first?'p'+first:'',revision}
+}
+test('history pages keep scroll position, rendered messages and drafts while polling only the newest page',async()=>{
+  const rows=messages(102);
+  const {nodes:n,calls,tick,c}=await fixture({historyPage:x=>pageOf(rows,x)});
+  let renders=0;
+  c.renderAnswer=(node,text)=>{renders++;node.textContent=text};
+  await n['#sign'].click();
+  const work=n['#work'],log=work.querySelector('.log'),area=work.all().find(x=>x.tag==='textarea');
+  const requests=()=>calls.filter(([url])=>url==='/api/history').map(([,x])=>x);
+  Object.defineProperty(log,'scrollHeight',{get:()=>bubbles(log).length*50});
+  log.clientHeight=240;log.scrollTop=0;
+  area.value='draft';area.oninput();
+  assert.equal(renders,40);
+  assert.deepEqual(requests(),[{mid:'deputy',conversation:'',pageSize:40}]);
+  assert.equal(bubbles(log)[0].textContent,'row 62');
+  const first=bubbles(log)[0],tail=log.querySelector('.history-latest');
+  let redraws=0;const replace=tail.replaceChildren.bind(tail);
+  tail.replaceChildren=(...nodes)=>{redraws++;replace(...nodes)};
+  await tick(2800);
+  assert.equal(redraws,0);
+  assert.equal(requests().at(-1).known,'r102');
+  log.onscroll();log.onscroll();await flush();
+  assert.equal(requests().filter(x=>x.before).length,1);
+  assert.deepEqual(requests().at(-1),{mid:'deputy',conversation:'',pageSize:40,before:'p62'});
+  assert.equal(log.scrollTop,2000);
+  assert.equal(bubbles(log)[40],first);
+  const earliest=bubbles(log)[0];
+  rows.push(...messages(1,102));
+  rows[101].state='已连接';
+  await tick(2800);
+  assert.equal(log.scrollTop,2000);
+  assert.equal(bubbles(log)[0],earliest);
+  assert.equal(bubbles(log)[40],first);
+  assert.equal(renders,82);
+  assert.equal(bubbles(log).at(-2).children[0].textContent,'已连接');
+  assert.equal(bubbles(log).at(-1).textContent,'row 102');
+  await log.button('加载更早消息').click();
+  assert.equal(requests().at(-1).before,'p22');
+  assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.map(x=>x.text));
+  assert.ok(log.button('加载更早消息').hidden);
+  assert.equal(work.all().find(x=>x.tag==='textarea'),area);
+  assert.equal(area.value,'draft');
+  await tick(2800);
+  assert.equal(requests().at(-1).known,'r103');
+  assert.equal(redraws,1)
+});
+
+test('a late earlier page cannot leak to a different chat, and guest attachments remain read-only',async()=>{
+  const conversations=[{key:'',mine:true,name:'班长'},{key:'a',name:'Taylor'}];
+  let resolve;
+  const {nodes:n,calls}=await fixture({conversations,historyPage:x=>{
+    if(!x.conversation&&x.before)return new Promise(r=>resolve=r);
+    const page=pageOf(messages(42,x.conversation?100:0),x);
+    if(x.before)page.items[0].files=['a/demo.txt'];
+    return page
+  }});
+  await n['#sign'].click();
+  const work=n['#work'],log=work.querySelector('.log'),area=work.all().find(x=>x.tag==='textarea');
+  area.value='private draft';area.oninput();
+  const loading=log.button('加载更早消息').click();
+  await work.button('Taylor').click();
+  assert.deepEqual(calls.filter(([url])=>url==='/api/history').at(-1)[1],{mid:'deputy',conversation:'a',pageSize:40});
+  resolve({items:messages(2),next:'',revision:'old'});await loading;
+  assert.equal(bubbles(log)[0].textContent,'row 102');
+  assert.ok(work.querySelector('.composer').hidden);
+  await log.button('加载更早消息').click();
+  assert.equal(bubbles(log)[0].textContent,'row 100');
+  assert.ok(log.all().some(x=>x.textContent==='附件 · demo.txt'));
+  assert.equal(log.button('↓ demo.txt'),undefined);
+  await work.button('回到我的会话').click();
+  assert.equal(bubbles(log)[0].textContent,'row 2');
+  assert.equal(area.value,'private draft');
+  assert.ok(!work.querySelector('.composer').hidden)
+});
+
+test('a suspended page can fill a gap without duplicating messages or losing older pages',async()=>{
+  const rows=messages(100);
+  const {nodes:n,tick}=await fixture({historyPage:x=>pageOf(rows,x)});
+  await n['#sign'].click();
+  const log=n['#work'].querySelector('.log');
+  await log.button('加载更早消息').click();
+  rows.push(...messages(53,100));await tick(2800);
+  const gaps=log.all().filter(x=>x.className==='history-more'&&!x.hidden);
+  assert.equal(gaps.length,2);
+  await gaps[1].click();
+  assert.ok(gaps[1].hidden);
+  await gaps[0].click();
+  assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.map(x=>x.text))
+});
+
+test('removing a pending row does not display the page boundary twice or lose the earlier cursor',async()=>{
+  const rows=messages(104);
+  const {nodes:n,tick}=await fixture({historyPage:x=>pageOf(rows,x)});
+  await n['#sign'].click();
+  const log=n['#work'].querySelector('.log');
+  await log.button('加载更早消息').click();
+  rows.pop();await tick(2800);
+  assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.slice(24).map(x=>x.text));
+  rows.push(...messages(2,104));await tick(2800);
+  await log.button('加载更早消息').click();
+  assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.map(x=>x.text))
+});
+
+test('a rollback during an older-page request never inserts an unpaginated response',async()=>{
+  const rows=messages(124);
+  let rollback=false;
+  const {nodes:n,tick}=await fixture({historyPage:x=>rollback?{items:rows}:pageOf(rows,x)});
+  await n['#sign'].click();
+  const log=n['#work'].querySelector('.log');
+  rollback=true;
+  await log.button('加载更早消息').click();
+  assert.equal(bubbles(log).length,40);
+  await tick(2800);
+  assert.equal(bubbles(log).length,40);
+  await log.button('加载更早消息').click();
+  assert.equal(bubbles(log).length,80)
+});
+
+test('legacy responses render only the newest 40 rows and page locally without losing repeated texts',async()=>{
+  const rows=messages(3000).map(()=>({text:'same text',mine:false,files:[]}));
+  const {nodes:n,calls,tick,c}=await fixture({history:()=>rows});
+  let renders=0;
+  c.renderAnswer=(node,text)=>{node.textContent=text;renders++};
+  await n['#sign'].click();
+  const log=n['#work'].querySelector('.log');
+  assert.equal(renders,40);
+  await log.button('加载更早消息').click();
+  assert.equal(calls.filter(([url])=>url==='/api/history').length,1);
+  await tick(2800);
+  assert.equal(renders,80);
+  rows.push(...messages(1,3000));await tick(2800);
+  assert.equal(bubbles(log).length,81);
+  assert.equal(renders,81);
+  assert.equal(bubbles(log).at(-1).textContent,'row 3000')
 });
 
 test('an owner can paste or drop once per attachment and guest history stays read-only',async()=>{

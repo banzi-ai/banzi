@@ -2,7 +2,7 @@
 
 ## 适用范围
 
-班子 Banzi **0.2.0-alpha.23** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
+班子 Banzi **0.2.0-alpha.24** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
 
 两种安装共用源码。全新独立安装使用专属数据目录和 Codex 环境。原桌面安装使用原入口、原工作区和本机已有的扩展。发布包不含原桌面团队的任何数据、账号凭据、私有技能或业务扩展。**不要把真实工作区、数据库、安装标记或扩展复制进解压目录。** 数据库中的绝对路径可能仍指向正在使用的文件。独立测试应使用合成数据。
 
@@ -13,6 +13,8 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 ## 自动更新与备份
 
 官方独立 ZIP 版的启动器默认在启动后及运行期间每 6 小时访问 [GitHub 发布页](https://github.com/banzi-ai/banzi/releases)，包括 alpha 预览版。它从同一仓库获取安装包和 SHA-256 摘要，校验通过后才会安装。请确认信任该发布来源。变更 `BANZI_REPOSITORY` 不会把更新来源改成其他仓库。原桌面安装、源码和演示环境不参与自动更新。
+
+默认开启自动更新。班长可在网页右上角「班长 · 设置」里关闭或重新开启「自动更新」。开关保存在本机，重启后仍然有效。关闭后，已经下载但尚未切换的更新也不会安装。启动环境中禁用自动更新时，网页开关为只读。
 
 班子会等待连续空闲约 30 秒且飞书收发完成，再把 `BanziCommunity` 备份到同级的 `BanziUpdates`。启动器目录保留原样。新版接单前若未通过启动检查，启动器会自动回退。新版开始接单后，不再用旧备份覆盖数据。班长可在网页上看到更新或回退后的版本。
 
@@ -39,7 +41,7 @@ Use the repository's private **Report a vulnerability** feature if the maintaine
 
 Run locally under a trusted OS account. Never expose the administrative UI over a tunnel or a shared reverse proxy. Accept only login prompts you initiated and check the port and digits. Use a separate OS account and browser profile on shared machines.
 
-Banzi **0.2.0-alpha.23** uses the same code for both installation types. Standalone setup has dedicated data and Codex storage. Original desktop installations use their existing launcher, workspace and locally installed extensions. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
+Banzi **0.2.0-alpha.24** uses the same code for both installation types. Standalone setup has dedicated data and Codex storage. Original desktop installations use their existing launcher, workspace and locally installed extensions. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
 
 Windows protects SQLite values with per-user DPAPI. On macOS the encryption key lives in Keychain and keychain.id identifies it. Attachments, outputs, work logs and the separate Codex sign-in and thread files are outside that protection. Treat the entire data folder and backups as sensitive.
 
@@ -48,6 +50,8 @@ In live mode, model providers may process task content and files. Ego creates se
 ## Automatic updates and backups
 
 By default, the official standalone ZIP launcher checks [GitHub releases](https://github.com/banzi-ai/banzi/releases) at startup and every six hours while running. This includes alpha previews. It verifies each archive against the SHA-256 digest from the same repository before installing it. Enable automatic updates only if you trust that source. Changing `BANZI_REPOSITORY` cannot redirect updates to another repository. Original desktop installations, source checkouts and demos skip automatic updates.
+
+Automatic updates are on by default. The owner can turn them off or back on in **Settings** at the top right. This preference survives restarts. Turning it off cancels any staged update that has yet to switch. If the launch environment disables updates, the switch is read-only.
 
 Banzi waits for about 30 seconds of idle time and for Feishu messages to finish processing. It backs up `BanziCommunity` to the adjacent `BanziUpdates` folder and leaves the launcher folder intact. If the new version fails startup checks before accepting work, the launcher rolls back automatically. Once the new version accepts work, it preserves the current data. The web app shows the owner which version is active after an update or rollback.
 

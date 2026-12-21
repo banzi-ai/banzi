@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.23](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.23) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.23.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.23/Banzi-Community-0.2.0-alpha.23.zip) |
-| SHA-256 | `b2b51ff86fdf6019579acfee1145ab0ca3a962b81769bc5f048283ea94658bbd` |
+| 发布版 · Release | [v0.2.0-alpha.24](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.24) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.24.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.24/Banzi-Community-0.2.0-alpha.24.zip) |
+| SHA-256 | `2278b8ba83646d6083df538f41e38874fc9830f9aaea48e37710c1fb920b55a2` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -39,6 +39,8 @@ Install the standalone web app for the current user, start it and open it in the
 
 保留新解压的官方 ZIP 启动目录，以后继续从这里启动。启动器在启动后及运行期间每 6 小时检查官方 GitHub 发布，包含 alpha 预览版。验证新版 ZIP 的 SHA-256 后，等待连续空闲约 30 秒且飞书处理完成，将 `BanziCommunity` 备份到同级的 `BanziUpdates` 再切换。启动器目录不会被覆盖。
 
+默认开启自动更新。班长可在网页右上角「班长 · 设置」里关闭或重新开启「自动更新」。开关保存在本机，重启后仍然有效。关闭后，已经下载但尚未切换的更新也不会安装。启动环境中禁用自动更新时，网页开关为只读。
+
 新版未通过启动检查时自动回退。新版已经接单后，不再用旧备份覆盖新数据。升级成功或回退后，班长会在网页上看到一次版本提示。启动前设置环境变量 `BANZI_AUTO_UPDATE=0` 可关闭后续自动更新，保留已生效的版本。
 
 ## English
@@ -60,6 +62,8 @@ Install the standalone web app for the current user, start it and open it in the
 ### Future automatic updates
 
 Keep launching Banzi from the new official ZIP folder. The launcher checks official GitHub releases at startup and every six hours while running, including alpha previews. After verifying the new ZIP’s SHA-256, it waits for about 30 seconds of idle time and for Feishu messages to finish processing. It backs up `BanziCommunity` to the adjacent `BanziUpdates` folder before switching versions. The launcher folder stays intact.
+
+Automatic updates are on by default. The owner can turn them off or back on in **Settings** at the top right. This preference survives restarts. Turning it off cancels any staged update that has yet to switch. If the launch environment disables updates, the switch is read-only.
 
 If the new version fails startup checks, Banzi rolls back automatically. Once it accepts work, Banzi preserves the current data. The owner sees a one-time version notice in the web app after an update or rollback. Set `BANZI_AUTO_UPDATE=0` in the launch environment to disable future automatic updates and keep the active version.
 
@@ -101,6 +105,6 @@ Content-Length: 2
 {}
 ```
 
-本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.23`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.24`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.23`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.24`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

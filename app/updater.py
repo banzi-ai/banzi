@@ -57,6 +57,38 @@ def save(path, value):
     os.replace(tmp, path)
 
 
+class Preference:
+    """One machine-local preference shared by the launcher and the serving worker."""
+
+    def __init__(self, home):
+        self.path = home / "preferences.json"
+        self.locked = os.getenv("BANZI_AUTO_UPDATE") == "0"
+        self.lock = threading.Lock()
+
+    def enabled(self):
+        if self.locked:
+            return False
+        try:
+            if self.path.is_symlink() or self.path.resolve() != self.path:
+                return False
+            with self.path.open("rb") as handle:
+                return json.loads(handle.read(512))["autoUpdate"] is True
+        except FileNotFoundError:
+            return True
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
+    def info(self):
+        return dict(enabled=self.enabled(), locked=self.locked)
+
+    def set(self, enabled):
+        if type(enabled) is not bool or self.locked:
+            raise ValueError("Invalid update setting")
+        with self.lock:
+            save(self.path, dict(autoUpdate=enabled))
+            return self.info()
+
+
 def state(home):
     path = home / "state.json"
     if not path.exists():
@@ -106,6 +138,11 @@ class Gate:
             self.closed = True
         done = False
         try:
+            # Recheck after closing HTTP admission, so a just-saved opt-out
+            # always wins over a previously staged release.
+            pref = getattr(app, "update_preference", None)
+            if pref and not pref.enabled():
+                return False
             if busy(app) or app.d.last_arrival != arrival:
                 return False
             if not app.f.pause_for_update():
@@ -128,6 +165,7 @@ def monitor(http, control):
         time.sleep(2)
         try:
             if not (control / "request").exists():
+                since = None
                 continue
             if busy(app):
                 since = None
@@ -165,6 +203,7 @@ def ready(http, worker):
     notice = data.get("notice")
     if notice and notice.get("version") == settings.VERSION:
         http.app.t.update_notice = notice
+    http.app.update_preference = Preference(home)
     gate = http.app.update_gate = Gate()
     threading.Thread(target=monitor, args=(http, control), daemon=True).start()
     if tx:
@@ -368,6 +407,7 @@ def spawn(base, args, control):
 
 def wait_worker(child, home, control, version, enabled, trial):
     candidate = None
+    pref = Preference(home)
     due = 0
     deadline = time.monotonic() + 300
     while child.poll() is None:
@@ -383,8 +423,18 @@ def wait_worker(child, home, control, version, enabled, trial):
                     child.wait()
                     break
             trial = False
+        allowed = enabled and pref.enabled()
+        if not allowed:
+            due = 0
+            if candidate:
+                try:
+                    (control / "request").unlink(missing_ok=True)
+                except OSError:
+                    pass  # The gated worker also checks the saved preference.
+                retire(home, candidate)
+                candidate = None
         if (
-            enabled
+            allowed
             and not candidate
             and time.monotonic() >= due
             and (control / "ready").exists()
@@ -392,12 +442,16 @@ def wait_worker(child, home, control, version, enabled, trial):
             due = time.monotonic() + PERIOD
             try:
                 release = source.latest(version)
-                if release and release.version != state(home).get("blocked"):
+                if (
+                    release
+                    and pref.enabled()
+                    and release.version != state(home).get("blocked")
+                ):
                     slot = stage(home, release)
                     if not room_for_backup(settings.data_root(), home):
                         retire(home, slot)
                         raise RuntimeError("Snapshot unavailable")
-                    if child.poll() is None:
+                    if child.poll() is None and pref.enabled():
                         save(control / "request", slot["version"])
                         candidate = slot
                     else:

@@ -53,7 +53,11 @@ class IdleTests(unittest.TestCase):
             get=lambda: {"apps": {}, "chats": {}},
             api=Mock(),
             visitors={},
-            s=NS(keys=lambda prefix: []),
+            s=NS(
+                keys=lambda prefix: [],
+                lock=threading.RLock(),
+                db=NS(execute=lambda *args: []),
+            ),
             update_worker="a" * 32,
         )
         team.watch_records = lambda stop: Team.watch_records(team, stop)
@@ -81,8 +85,11 @@ class IdleTests(unittest.TestCase):
         http.serve_forever = handoff
         with patch("site_app.listen", return_value=nullcontext(http)), patch.object(
             u, "ready", return_value=NS(closed=True)
-        ), patch.object(threading.Thread, "start", track):
+        ), patch.object(threading.Thread, "start", track), patch.object(
+            threading, "excepthook"
+        ) as failed:
             self.assertEqual(launch.serve(team, 0, False), u.SWITCH)
+            failed.assert_not_called()
         self.assertGreaterEqual(len(threads), 5)
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertTrue(f.stopping.is_set())
@@ -267,6 +274,57 @@ class ControllerTests(unittest.TestCase):
             u.supervise(self.base, ["run"], ["run"], launch.single_writer)
             self.assertEqual(spawn.call_args.args[0], self.app)
             latest.assert_not_called()
+
+    def test_on_by_default_persist_opt_out_then_resume(self):
+        pref = u.Preference(self.home)
+        self.assertEqual(pref.info(), dict(enabled=True, locked=False))
+        self.assertFalse(pref.set(False)["enabled"])
+        self.assertFalse(u.Preference(self.home).enabled())
+        app, gate = application(), u.Gate()
+        app.update_preference = pref
+        self.assertFalse(gate.drain(app, 0))
+        app.f.pause_for_update.assert_not_called()
+        with patch.dict(os.environ, BANZI_AUTO_UPDATE="0"):
+            locked = u.Preference(self.home)
+            self.assertEqual(locked.info(), dict(enabled=False, locked=True))
+            with self.assertRaises(ValueError):
+                locked.set(True)
+        self.assertTrue(u.Preference(self.home).set(True)["enabled"])
+        self.assertTrue(gate.drain(app, 0))
+        pref.path.write_text("bad data")
+        self.assertFalse(pref.enabled())
+
+    def test_no_network_while_disabled_and_cancels_staged_release(self):
+        pref = u.Preference(self.home)
+        pref.set(False)
+        control = u.private(self.home / "control")
+        (control / "ready").touch()
+        child = Mock(returncode=0)
+        child.poll.side_effect = [None, None, None, None, 0]
+        turns = []
+
+        def wait(**kwargs):
+            turns.append(len(turns))
+            if len(turns) == 1:
+                latest.assert_not_called()
+                pref.set(True)
+            elif len(turns) == 2:
+                self.assertTrue((control / "request").exists())
+                pref.set(False)
+            else:
+                self.assertFalse((control / "request").exists())
+
+        child.wait.side_effect = wait
+        with patch.object(
+            u.source, "latest", return_value=NS(version=NEXT)
+        ) as latest, patch.object(u, "stage", return_value=SLOT), patch.object(
+            u, "room_for_backup", return_value=True
+        ):
+            self.assertEqual(
+                u.wait_worker(child, self.home, control, "1.0.0", True, None), (0, None)
+            )
+        latest.assert_called_once()
+        self.assertFalse(self.app.exists())
 
     def test_insufficient_disk_space_defers_before_shutdown(self):
         with patch.object(u.shutil, "disk_usage", return_value=NS(free=1024)):

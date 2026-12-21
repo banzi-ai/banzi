@@ -54,6 +54,46 @@ def make_app(desktop):
 
 
 class WebModes(TestCase):
+    def test_only_installed_owner_controls_update_preference(self):
+        app = make_app(False)
+        self.assertNotIn("autoUpdate", app.handle("owner", "members", {}))
+        with self.assertRaises(Rejected):
+            app.handle("owner", "auto-update", {"enabled": False})
+        pref = app.update_preference = Mock(locked=False)
+        pref.info.return_value = dict(enabled=True, locked=False)
+        pref.set.return_value = dict(enabled=False, locked=False)
+        self.assertTrue(app.handle("owner", "members", {})["autoUpdate"]["enabled"])
+        for role, body in [(None, {"enabled": False}), ("owner", {"enabled": 1}),
+                           ("owner", {"enabled": "false"}), ("owner", {}),
+                           ("owner", {"enabled": True, "url": "x"})]:
+            with self.assertRaises(Rejected):
+                app.handle(role, "auto-update", body)
+        self.assertFalse(app.handle("owner", "auto-update", {"enabled": False})["autoUpdate"]["enabled"])
+        pref.set.assert_called_once_with(False)
+        for desktop, demo in ((True, False), (False, True)):
+            app = make_app(desktop)
+            app.demo = demo
+            app.update_preference = pref
+            with self.assertRaises(Rejected):
+                app.handle("owner", "auto-update", {"enabled": True})
+        pref.set.assert_called_once()
+
+    def test_page_parameters_and_legacy_history(self):
+        app = make_app(False)
+        app.d.history.return_value = ["legacy"]
+        for size in (False, 0, 101, "40"):
+            with self.assertRaises(Rejected):
+                app.handle("owner","history",dict(mid="deputy",pageSize=size))
+        for invalid in ({"known": []}, {"before": "x"*513}, {"known":"r","before":"b"}):
+            with self.assertRaises(Rejected):
+                app.handle("owner", "history", dict(mid="deputy",pageSize=40, **invalid))
+        legacy = app.handle("owner","history",dict(mid="deputy"))
+        self.assertEqual(legacy,dict(items=["legacy"]))
+        app.d.history_page.return_value = dict(unchanged=True,revision="rev")
+        result = app.handle("owner","history",dict(mid="deputy",pageSize=40,known="rev"))
+        self.assertTrue(result["unchanged"])
+        app.d.history_page.assert_called_once_with({"cwd":"fixture"},owner_view=False,page_size=40,before="",known="rev")
+
     def test_avatar_routes_for_old_and_new_tabs(self):
         desktop, standalone = make_app(True), make_app(False)
         catalog = json.loads((settings.BASE / "avatars.json").read_text("utf8"))

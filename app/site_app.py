@@ -281,6 +281,14 @@ class App:
                 desktop=self.desktop,
             )
         ensure(role in self.roles, "请先登录")
+        preference = (
+            getattr(self, "update_preference", None)
+            if role == "owner" and not self.desktop and not self.demo else None
+        )
+        if act == "auto-update":
+            ensure(preference is not None and not preference.locked)
+            ensure(set(x) == {"enabled"} and type(x["enabled"]) is bool)
+            return dict(autoUpdate=preference.set(x["enabled"]))
         t = team.get()
         mid = x.get("mid", "")
         if act == "members":
@@ -351,6 +359,7 @@ class App:
                 guests=is_guest_enabled() and not self.demo,
                 skills=catalog,
                 skillHints={slug: hints[path] for path, slug in catalog.items() if hints[path]},
+                **({"autoUpdate": preference.info()} if preference else {}),
                 **(
                     {"update": team.update_notice}
                     if role == "owner" and not self.desktop and not self.demo
@@ -450,6 +459,18 @@ class App:
                 except Exception:
                     team.s.put("sidebar:pending", True)
             return {}
+        def history(chat, owner_view=False):
+            if "pageSize" not in x:
+                return dict(items=self.d.history(chat, owner_view=True) if owner_view else self.d.history(chat))
+            size = x["pageSize"]
+            before, known = x.get("before", ""), x.get("known", "")
+            ensure(type(size) is int and 1 <= size <= 100)
+            ensure(all(isinstance(v, str) and len(v) <= 512 for v in (before, known)))
+            ensure(not (before and known))
+            return self.d.history_page(
+                chat, owner_view=owner_view, page_size=size, before=before, known=known
+            )
+
         if act == "history" and selection != "":
             ensure(
                 isinstance(selection, str) and re.fullmatch("[a-f0-9]{64}", selection),
@@ -461,11 +482,11 @@ class App:
             ensure(
                 not info["mine"] and Path(chat["cwd"]).resolve() == Path(chat["cwd"])
             )
-            return dict(items=self.d.history(chat, owner_view=True))
+            return history(chat, owner_view=True)
         ensure(selection == "", "班友的会话仅供查看")
         c = self.owner(mid)
         if act == "history":
-            return dict(items=self.d.history(c))
+            return history(c)
         if act == "post":
             return dict(status=self.d.accept(c, x["id"], x["text"], x["files"]))
         if act == "bind":

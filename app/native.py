@@ -1052,6 +1052,58 @@ class Native:
                 self._release(tid, api)
             return t
 
+    def history_revision(self, c):
+        """Only a verified, idle thread with a persisted items revision is reusable."""
+        tid = c["thread"]
+        with self._gate(tid):
+            api = self.writers.get(tid, self.reader)
+            meta = api.read(c, False)
+            if tid in self.writers or meta.get("status", {}).get("type") not in ("idle", "notLoaded"):
+                return None
+            try:
+                page = api.call(
+                    "thread/turns/list", threadId=tid, limit=1,
+                    sortDirection="desc", itemsView="notLoaded",
+                )
+            except Busy:
+                raise
+            except Rejected:
+                return None
+            if not isinstance(page, dict) or not page.get("itemsRevision"):
+                return None
+            head = page.get("data") or []
+            if head and head[0].get("status") != "completed":
+                return None
+            return key(page["itemsRevision"], meta.get("updatedAt"), head)
+
+    def history_turns(self, c, *, cursor=None, limit=21):
+        """Read-only, newest first. Never resume or release a writer on a partial page."""
+        tid = c["thread"]
+        with self._gate(tid):
+            api = self.writers.get(tid, self.reader)
+            # turns/list lacks cwd/project, so verify against the very same
+            # connection before reading *any* items, including on cache hits.
+            api.read(c, False)
+            try:
+                page = api.call(
+                    "thread/turns/list", threadId=tid, cursor=cursor, limit=limit,
+                    sortDirection="desc", itemsView="full",
+                )
+            except Busy:
+                raise
+            except Rejected:
+                # Older app servers do not implement turns/list. A full read
+                # still checks the original thread, project and working directory.
+                return None
+            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                return None
+            if any(
+                t.get("itemsView", "full") != "full" or not isinstance(t.get("items"), list)
+                for t in page["data"]
+            ):
+                return None
+            return page
+
     def _watch(self, c, api):
         # Delivery, revocation and the message queue may stop polling independently.
         tid = c["thread"]

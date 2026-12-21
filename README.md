@@ -25,7 +25,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 
 **已经用 API 跑 Codex？** 在同一个终端环境启动班子即可。首次启动会识别本机的 OpenAI API Key 或兼容 Responses 接口的网关。使用订阅的用户仍可按提示登录。请勿把密钥发到聊天里。[配置与排查](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#codex-api)
 
-**已经装过独立版？** 官方 ZIP 版从 alpha.23 起会在空闲时自动更新。使用 alpha.21 或更早版本，只需再请 Codex 升级一次。
+**已经装过独立版？** 官方 ZIP 版从 alpha.24 起默认在空闲时自动更新。想留在当前版本，点右上角「班长 · 设置」，关闭「自动更新」即可。使用 alpha.21 或更早版本，只需再请 Codex 升级一次。
 
 ```text
 请按 https://github.com/banzi-ai/banzi/blob/main/INSTALL.md 升级我的班子独立版。等任务完成，先备份再切换，保留原团队和对话。
@@ -98,7 +98,7 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 <details>
 <summary>自己下载安装或试用离线演示</summary>
 
-### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.23/Banzi-Community-0.2.0-alpha.23.zip)
+### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.24/Banzi-Community-0.2.0-alpha.24.zip)
 
 下载预览版后，在解压目录里打开下表中的启动文件。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。如果下载的是 GitHub 源码，请先进入 `app/`。
 
@@ -142,12 +142,16 @@ python -B -X utf8 launch.py run --lang zh
 
 | 你的情况 | 应该怎么做 |
 | --- | --- |
-| 官方独立 ZIP 版，alpha.23 起 | 保留解压目录，继续用其中的启动文件打开班子。 |
+| 官方独立 ZIP 版，alpha.24 起 | 保留解压目录，继续用其中的启动文件打开班子。 |
 | 独立版，alpha.21 及以前 | 请 Codex 按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md)升级一次，此后用新目录里的启动文件。 |
 | 源码运行或离线演示 | 不自动更新。 |
 | 已有原桌面安装 | 保留原启动入口、工作区、登录、飞书绑定、Codex 项目和 Ego 空间。此类安装靠原安装标记与数据库识别。独立向导检测到它们会退出。 |
 
 **不要把正在使用的工作区或数据库复制到解压目录，也不要用源码包覆盖原桌面安装。** 数据库可能仍指向原目录。新版本不包含既有团队的数据、凭据、专属技能或本机业务扩展。桌面版升级前请核对依赖和扩展，备份数据并保留旧版本，以便恢复。同一个飞书应用只交给一个实例接收消息。
+
+### 长对话怎样查看
+
+打开「牛马会话」会先显示最近 40 条消息。向上滑到顶部，或点「加载更早消息」，就可以继续往前看。翻页不会删除旧消息。
 
 ### 班子怎样自动更新
 

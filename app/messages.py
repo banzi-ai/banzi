@@ -5,7 +5,7 @@ import re
 import threading
 import time
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import unquote
@@ -239,6 +239,7 @@ def feishu_delivery(c, answer):
 
 class Dispatcher:
     IN_FLIGHT = frozenset(("排队", "提交中", "核实中", "已提交", "插话", "交付中"))
+    UNMATCHED = frozenset(("排队", "提交中", "核实中", "明确失败", "回执不明", "附件无法访问"))
 
     def __init__(self, team):
         self.team = team
@@ -250,6 +251,10 @@ class Dispatcher:
         self.wake = threading.Event()
         self.running = set()
         self.last_arrival = 0
+        self._job_rows = {}
+        self._job_versions = {}
+        self._last_row = 0
+        self._anchors = OrderedDict()
 
     def accept(self, c, request, text, files=(), via="web", origin=None):
         ensure(
@@ -325,12 +330,32 @@ class Dispatcher:
         info = app.get("user_info") if isinstance(app, dict) else None
         return isinstance(info, dict) and info.get("open_id") == o["from"]
 
-    def batch(self, cid=None):
-        return [
-            b
-            for k in self.s.keys("msg:")
-            if (b := self.s.get(k)) and (not cid or b["cid"] == cid)
-        ]
+    def _index_jobs(self):
+        # Store.put_many always INSERT OR REPLACEs, giving every changed row
+        # a new, increasing rowid. Keep only routing fields in process memory,
+        # never plaintext chat bodies, filenames or Feishu credentials.
+        with self.s.lock:
+            for row, k in self.s.db.execute(
+                "select rowid,k from kv where rowid>? and k glob 'msg:*' order by rowid",
+                (self._last_row,),
+            ):
+                b = self.s.get(k)
+                self._job_rows.pop(k, None)
+                self._job_rows[k] = (
+                    b["cid"], b.get("thread"), b.get("turn"), b.get("client"),
+                    b["status"], (b.get("followup") or {}).get("sourceTurn"),
+                )
+                self._job_versions[b["cid"], b.get("thread")] = row
+                self._last_row = row
+            return self._job_rows
+
+    def batch(self, cid=None, *, states=None):
+        with self.s.lock:
+            return [
+                self.s.get(k)
+                for k, row in self._index_jobs().items()
+                if (not cid or row[0] == cid) and (states is None or row[4] in states)
+            ]
 
     def change(self, b, state, **opt):
         with self.s.lock:
@@ -575,11 +600,7 @@ class Dispatcher:
     def pump(self, cid):
         t = self.team.get()
         c = t["chats"].get(cid)
-        todo = [
-            b
-            for b in self.batch(cid)
-            if b["status"] in ("排队", "提交中", "核实中", "已提交", "插话", "交付中")
-        ]
+        todo = self.batch(cid, states=self.IN_FLIGHT)
         # Store.put replaces rows. Row order therefore changes on every retry.
         # Equal wall-clock timestamps must keep intake order, not request hash order.
         todo.sort(key=lambda b: (b["created"], b.get("arrival", 0), b["id"]))
@@ -735,18 +756,15 @@ class Dispatcher:
 
     def service(self, stopping=None):
         while stopping is None or not stopping.is_set():
-            todo = {
-                b["cid"]
-                for b in self.batch()
-                if b["status"] in self.IN_FLIGHT
-            }
+            with self.s.lock:
+                todo = {r[0] for r in self._index_jobs().values() if r[4] in self.IN_FLIGHT}
             for cid in todo:
                 if not self.gates[cid].locked():
                     threading.Thread(target=self.work, args=(cid,), daemon=True).start()
             self.wake.wait(1.2)
             self.wake.clear()
 
-    def history(self, c, *, owner_view=False):
+    def _history_source(self, c, owner_view):
         ensure(c["uid"] == "owner" or owner_view)
         cfg = self.team.get()
         if owner_view:
@@ -754,11 +772,139 @@ class Dispatcher:
                 c["uid"] != "owner"
                 and (cfg["chats"].get(c["cid"]) == c or c in cfg.get("archived", []))
             )
-        # thread/read verifies id, project and cwd without resuming the writer.
         reader = self.team.api if settings.desktop() else self.team.client(c)
-        t = reader.read(c)
-        out = []
+        return cfg, reader
+
+    def history(self, c, *, owner_view=False):
+        cfg, reader = self._history_source(c, owner_view)
+        turns = reader.read(c)["turns"]
         jobs = [b for b in self.batch(c["cid"]) if b.get("thread") == c["thread"]]
+        return self._render(c, cfg, owner_view, turns, jobs)
+
+    def _page_jobs(self, c, turns, first, owner_view):
+        tids = {turn["id"] for turn in turns}
+        clients = {
+            i.get("clientId") or i.get("id") for t in turns
+            for i in t["items"] if i["type"] == "userMessage"
+        }
+        clients.discard(None)
+        jobs = []
+        with self.s.lock:
+            for k, (cid, thread, turn, client, status, source) in self._index_jobs().items():
+                if cid != c["cid"] or thread != c["thread"]:
+                    continue
+                if owner_view and source in tids and turn not in tids:
+                    # A maintenance follow-up can refer to a different, older
+                    # turn. Only suppress it with the original full proof.
+                    return None
+                if turn in tids or client in clients or (first and status in self.UNMATCHED):
+                    jobs.append(self.s.get(k))
+        return jobs
+
+    def history_page(self, c, *, owner_view=False, page_size=40, before="", known=""):
+        """Opaque message boundaries keep older pages stable when new turns arrive."""
+        ensure(type(page_size) is int and 1 <= page_size <= 100)
+        for token in (before, known):
+            ensure(isinstance(token, str) and (not token or re.fullmatch("[0-9a-f]{64}", token)))
+        cfg, reader = self._history_source(c, owner_view)
+        ensure(owner_view or cfg["chats"].get(c["cid"]) == c)
+        scope = key(c["cid"], c["thread"], owner_view)
+        with self.s.lock:
+            cursor, revision = self._anchors.get((scope, before), (None, ""))
+        probe = getattr(reader, "history_revision", None)
+        if not before and probe and isinstance(stamp := probe(c), str) and stamp:
+            with self.s.lock:
+                self._index_jobs()
+                jobs_stamp = self._job_versions.get((c["cid"], c["thread"]))
+            revision = key(
+                scope, page_size, stamp, jobs_stamp, c["cid"] in cfg["revoked"],
+                cfg["members"][c["member"]].get("retired"),
+                cfg["apps"].get(c["member"], {}).get("version"),
+            )
+            if revision == known:
+                return dict(unchanged=True, revision=revision)
+        # Each row carries the API cursor *into* its chunk. Refetch that
+        # chunk when splitting a turn, rather than dropping part of a turn.
+        rows, seen = [], set()
+        anchor = before
+        fetch = getattr(reader, "history_turns", None)
+        while fetch:
+            if cursor in seen:
+                break
+            seen.add(cursor)
+            page = fetch(c, cursor=cursor, limit=page_size // 2 + 2)
+            if not isinstance(page, dict):
+                break
+            turns = list(reversed(page["data"]))
+            older = page.get("nextCursor")
+            if revision and not owner_view and any(
+                any(s in (i.get("text") or "") for s in (
+                    "交付文件：", "Output file:", ":codex-file-citation", deputy.OPEN
+                )) for t in turns for i in t["items"] if i["type"] == "agentMessage"
+            ):
+                # Delivery links and management receipts can change without
+                # any new Codex record. Revalidate them on the next poll.
+                revision = ""
+            jobs = self._page_jobs(c, turns, not cursor, owner_view)
+            if jobs is None:
+                break
+            if not cursor and older and any(
+                b["status"] in self.UNMATCHED and (b.get("turn") or b.get("client"))
+                and not find_turn(turns, b) for b in jobs
+            ):
+                # Never turn a failed delivery on an older turn into a new,
+                # unmatched request just because it is outside this chunk.
+                break
+            items = self._render(c, cfg, owner_view, turns, jobs, paged=True, first=not cursor)
+            for item in reversed(items):
+                if anchor:
+                    if item["key"] == anchor:
+                        anchor = ""
+                else:
+                    rows.append((item, cursor))
+            if not anchor and (len(rows) > page_size or not older):
+                return self._page_result(scope, rows, page_size, before, known, revision)
+            if not older or not isinstance(older, str):
+                break
+            cursor = older
+
+        # Legacy servers, changed cursors and cross-page maintenance receipts.
+        turns = reader.read(c)["turns"]
+        jobs = [b for b in self.batch(c["cid"]) if b.get("thread") == c["thread"]]
+        items = self._render(c, cfg, owner_view, turns, jobs, paged=True)
+        end = len(items)
+        if before:
+            end = next((j for j, item in enumerate(items) if item["key"] == before), None)
+            ensure(end is not None, "会话记录已变化，请刷新")
+        rows = [(item, None) for item in reversed(items[max(0, end-page_size-1):end])]
+        return self._page_result(scope, rows, page_size, before, known, "")
+
+    def _page_result(self, scope, rows, size, before, known, revision):
+        items = [row for row, _ in reversed(rows[:size])]
+        earlier = items[0]["key"] if len(rows) > size else ""
+        revision = revision or key(scope, size, items, earlier)
+        if earlier:
+            with self.s.lock:
+                self._anchors[scope, earlier] = (rows[size-1][1], revision)
+                self._anchors.move_to_end((scope, earlier))
+                if len(self._anchors) > 512:
+                    self._anchors.popitem(last=False)
+        if not before and known == revision:
+            return dict(unchanged=True, revision=revision)
+        return dict(items=items, next=earlier, revision=revision)
+
+    def _render(self, c, cfg, owner_view, turns, jobs, *, paged=False, first=True):
+        out = []
+        by_turn, by_client = defaultdict(list), defaultdict(list)
+        for n, b in enumerate(jobs):
+            if b.get("turn"):
+                by_turn[b["turn"]].append(n)
+            if b.get("client"):
+                by_client[b["client"]].append(n)
+
+        def tag(*parts):
+            if paged:
+                out[-1]["key"] = key(c["cid"], c["thread"], *parts)
 
         # A maintenance turn may be the source of a follow-up already shown under
         # its original request. Never match on answer text alone or hide user jobs.
@@ -767,7 +913,9 @@ class Dispatcher:
         def visible(files):
             return [Path(f).name for f in files] if owner_view else files
 
-        for turn in t["turns"]:
+        for turn in turns:
+            related = by_turn.get(turn["id"], [])
+            occurrence = defaultdict(int)
             if owner_view:
                 final = next(
                     (
@@ -780,20 +928,14 @@ class Dispatcher:
                     None,
                 )
                 sent = [
-                    b
-                    for b in jobs
-                    if b.get("turn") == turn["id"] and b["via"] == "飞书"
+                    jobs[j] for j in related if jobs[j]["via"] == "飞书"
                 ]
                 proof = shown.get(turn["id"])
                 if (
                     proof
                     and turn.get("status") == "completed"
                     and final
-                    and not any(
-                        b.get("turn") == turn["id"]
-                        or b.get("client") == proof["sourceClient"]
-                        for b in jobs
-                    )
+                    and not related and not by_client.get(proof["sourceClient"])
                 ):
                     inputs = [i for i in turn["items"] if i["type"] == "userMessage"]
                     if (
@@ -826,12 +968,10 @@ class Dispatcher:
                         v = re.sub(
                             r"(?m)^\[Banzi request\] [^\n]*(?:\n|$)", "", v
                         ).rstrip()
-                    for b in jobs:
-                        if (
-                            b.get("turn") == turn["id"]
-                            or b.get("client")
-                            and b["client"] == i.get("clientId")
-                        ) and ("【" + b["via"] + "】" + b["text"]) in v:
+                    candidates = set(related).union(by_client.get(i.get("clientId"), []))
+                    for n in sorted(candidates):
+                        b = jobs[n]
+                        if ("【" + b["via"] + "】" + b["text"]) in v:
                             if (
                                 owner_view
                                 and b.get("restored")
@@ -885,6 +1025,9 @@ class Dispatcher:
                         .rstrip()
                     )
                 out.append(dict(mine=mine, text=v, files=visible(files)))
+                identity = (i["type"], i.get("id") or i.get("clientId"))
+                occurrence[identity] += 1
+                tag("item", turn["id"], identity, occurrence[identity])
                 if owner_view:
                     when = turn.get("startedAt") if mine else turn.get("completedAt")
                     extra = ""
@@ -955,22 +1098,18 @@ class Dispatcher:
                                     state=stamp + " · 飞书已接受",
                                 )
                             )
+                            tag("followup", b["id"], reply["receipt"])
                             if all(
                                 isinstance(reply.get(k), str) and reply[k]
                                 for k in ("sourceTurn", "sourceClient")
                             ):
                                 shown[reply["sourceTurn"]] = reply
+        if not first:
+            return out
         for b in jobs:
-            if b["status"] not in (
-                "排队",
-                "提交中",
-                "核实中",
-                "明确失败",
-                "回执不明",
-                "附件无法访问",
-            ):
+            if b["status"] not in self.UNMATCHED:
                 continue
-            if not self.valid(cfg, b) or find_turn(t["turns"], b):
+            if not self.valid(cfg, b) or find_turn(turns, b):
                 continue
             state = (
                 "已进入 Codex 队列，等待处理"
@@ -986,4 +1125,5 @@ class Dispatcher:
                     state=state,
                 )
             )
+            tag("pending", b["id"])
         return out
