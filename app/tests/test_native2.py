@@ -94,9 +94,9 @@ class Isolation(Fixture):
         self.assertEqual(policy["filesystem"][str(self.shared)], "read")
         self.assertEqual(policy["filesystem"][str(self.cwd / ".codex")], "none")
         self.assertEqual(policy["filesystem"][str(self.cwd / "guidance")], "read")
-        self.assertEqual(list(cfg["mcp_servers"]), ["banziweb"])
+        self.assertEqual(list(cfg["mcp_servers"]), ["ego_browser"])
         self.assertEqual(
-            cfg["mcp_servers"]["banziweb"]["enabled_tools"], ["banzi_page"]
+            cfg["mcp_servers"]["ego_browser"]["enabled_tools"], ["banzi_page"]
         )
         self.assertNotIn(self.record["url"], str(args))
         thread = self.api.config(self.member, self.chat)
@@ -218,7 +218,7 @@ class Browser(Fixture):
         )
 
     def test_real_stdio_helper_lists_only_granted_names_without_browser(self):
-        config = pages.servers(self.scope)["banziweb"]
+        config = pages.servers(self.scope)["ego_browser"]
         requests = [
             dict(id=1, method="initialize", params=dict(protocolVersion="2025-06-18")),
             dict(method="notifications/initialized"),
@@ -335,7 +335,7 @@ class Browser(Fixture):
             ),
             patch(
                 "browser_tool.subprocess.run",
-                return_value=SimpleNamespace(returncode=0, stdout=line),
+                return_value=SimpleNamespace(returncode=0, stdout=b"", stderr=line),
             ) as run,
         ):
             self.assertEqual(

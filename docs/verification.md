@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.29 | 验证 Ego 直连、班友会话工具更新和授权隔离。 |
 | 班子 Banzi 0.2.0-alpha.28 | 验证会话目录迁移后的原会话核验、权限隔离和待处理附件状态。 |
 | 班子 Banzi 0.2.0-alpha.27 | 验证耗时只读操作的分层超时、普通请求时限不变及受管工具配置校验。 |
 | 班子 Banzi 0.2.0-alpha.26 | 验证自动更新、失败与回退均静默，设置显示运行版本，工作摘要按筛选结果翻页。 |
@@ -48,6 +49,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.29** covers direct Ego access, scoped teammate tools and configuration refresh.
 
 **Banzi 0.2.0-alpha.28** covers relocated session roots, isolation and pending attachment status.
 

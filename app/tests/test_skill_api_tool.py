@@ -155,7 +155,7 @@ class SkillClient(TestCase):
                 policy.assert_called_once_with("sample", request["args"])
                 self.connection.assert_called_with("127.0.0.1", settings.DESKTOP_PORT, timeout=seconds)
         self.assertEqual(settings.desktop_tool_seconds("banziread"), 390)
-        self.assertEqual(settings.desktop_tool_seconds("banziweb"), 180)
+        self.assertEqual(settings.desktop_tool_seconds("ego_browser"), 180)
 
     def test_approval_is_only_for_the_exact_registered_helper(self):
         root = Path(self.enterContext(TemporaryDirectory())).resolve()

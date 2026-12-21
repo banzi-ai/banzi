@@ -61,7 +61,7 @@ def approved_servers():
     # Verify the exact programs, arguments and allowed tools in guest_config.
     return {
         "banziread": ("metric_tool.py", _adapter("metric_tool").NAMES),
-        "banziweb": ("browser_tool.py", ["browser"]),
+        "ego_browser": ("browser_tool.py", ["browser"]),
         "banziapi": ("skill_api_tool.py", ["skill_api"]),
     }
 
@@ -83,8 +83,8 @@ def browser_registration(team, c):
     return _adapter("scoped_browser").registration(team, c)
 
 
-def serve_browser(*args):
-    return _adapter("scoped_browser").serve(*args)
+def direct_ego(profile, nonce, op, args):
+    return _adapter("scoped_browser").direct(profile, nonce, op, args)
 
 
 def serve_read(*args):
@@ -127,7 +127,34 @@ def refresh_tools(team, c):
         return
     p = team.s.get("isolate:" + c["cid"])
     ensure(p and p["name"] == c["verifiedProfile"] and p["cwd"] == c["cwd"])
-    install(p, servers=servers)
+    return install(p, servers=servers)
+
+
+def refresh_guest_connectors(team):
+    """Refresh existing managed chats before starting readers or accepting DMs."""
+    if not settings.desktop() or team.mockapi:
+        return
+    with team.lock:
+        t = team.get()
+        for cid, c in t["chats"].items():
+            member = t["members"][c["member"]]
+            if (c["uid"] == "owner" or not c.get("verifiedProfile") or not c.get("thread")
+                    or cid in t["revoked"] or member.get("retired") or not member.get("ready")):
+                continue
+            try:
+                cwd = team.check_path(c)
+                if not (cwd / ".codex" / "config.toml").is_file():
+                    continue
+                receipt = refresh_tools(team, c)
+                if receipt and receipt.changed:
+                    try:
+                        team.guide(member, c)
+                    except Exception:
+                        receipt.rollback()
+                        raise
+            except Exception:
+                # A conflicting or user-edited project must not delay unrelated DMs.
+                logging.getLogger(__name__).warning("Guest tool refresh deferred")
 
 
 def desktop_profile(team, m, c):

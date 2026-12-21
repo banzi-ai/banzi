@@ -561,7 +561,7 @@ class InstalledRuntime(unittest.TestCase):
 
     def test_browser_profiles_do_not_cross_modes(self):
         profile = "banzi_" + "f" * 16
-        registration = browser_tool.servers(profile)["banziweb"]
+        registration = browser_tool.servers(profile)["ego_browser"]
         self.assertEqual(registration["enabled_tools"], ["browser"])
         self.assertEqual(registration["args"][-1], profile)
         fetch = Mock(return_value={"result": "ok"})
@@ -585,6 +585,52 @@ class InstalledRuntime(unittest.TestCase):
         ):
             browser_tool.read(profile, "browser", {"action": "sites"})
         connect.assert_not_called()
+
+    def test_direct_ego_uses_scoped_local_call_and_pins_grant(self):
+        profile = "banzi_" + "d" * 16
+        msg = dict(id=1, method="tools/call",
+                   params=dict(name="browser", arguments=dict(action="read")))
+        browser_tool._session_grant.cache_clear()
+        self.addCleanup(browser_tool._session_grant.cache_clear)
+        with (
+            patch("http.client.HTTPConnection", side_effect=AssertionError("relay")),
+            patch("browser_tool._nonce", return_value="a" * 64) as grant,
+            patch("extensions.direct_ego", return_value={"controls": []}) as direct,
+        ):
+            self.assertFalse(browser_tool.respond(profile, msg)["result"]["isError"])
+            direct.assert_called_once_with(profile, "a" * 64, "browser", {"action": "read"})
+            direct.return_value = {"text": "a" * 64}
+            self.assertTrue(browser_tool.respond(profile, msg)["result"]["isError"])
+            grant.assert_called_once_with(profile)
+            direct.side_effect = RuntimeError("revoked")
+            self.assertTrue(browser_tool.respond(profile, msg)["result"]["isError"])
+            self.assertEqual(direct.call_count, 3)
+
+    def test_reconcile_existing_guest_before_first_message(self):
+        team = Mock(mockapi=False, lock=threading.RLock())
+        team.check_path.return_value = self.root
+        (self.root / ".codex").mkdir(exist_ok=True)
+        (self.root / ".codex/config.toml").touch()
+        c = dict(member="m", uid="u", verifiedProfile="profile", thread="a")
+        member = dict(ready=True)
+        team.get.return_value = dict(
+            members={"m": member}, revoked=["revoked"],
+            chats={"ok": c, "revoked": c, "owner": dict(c, uid="owner")},
+        )
+        with patch.object(extensions, "refresh_tools") as install:
+            receipt = install.return_value
+            receipt.changed = True
+            extensions.refresh_guest_connectors(team)
+            install.assert_called_once_with(team, c)
+            team.guide.assert_called_once_with(member, c)
+            receipt.changed = False
+            extensions.refresh_guest_connectors(team)
+            team.guide.assert_called_once()
+            receipt.changed = True
+            team.guide.side_effect = ValueError()
+            with self.assertLogs(extensions.__name__, "WARNING"):
+                extensions.refresh_guest_connectors(team)
+            receipt.rollback.assert_called_once()
 
     def test_incomplete_binding_cannot_break_other_dispatches(self):
         d = messages.Dispatcher(Mock())

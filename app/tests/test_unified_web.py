@@ -252,7 +252,12 @@ class WebModes(TestCase):
 
     def test_scoped_routes_reject_untrusted_context_before_dispatch(self):
         desktop, standalone = make_app(True), make_app(False)
-        for action in ("read", "browser"):
+        with patch("extensions.direct_ego") as direct:
+            for app in (standalone, desktop):
+                with self.assertRaises(Rejected):
+                    self.scoped(app, "browser")
+            direct.assert_not_called()
+        for action in ("read", "skill"):
             with (
                 self.subTest(action=action),
                 patch("extensions.serve_" + action, return_value={"ok": True}) as serve,

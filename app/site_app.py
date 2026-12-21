@@ -573,7 +573,7 @@ class Handler(BaseHTTPRequestHandler):
         ensure(len(self.headers.get_all("Content-Length", [])) == 1)
         n = int(self.headers["Content-Length"])
         ensure(n >= 0)
-        scoped = route in ("/api/scoped-read", "/api/scoped-browser", "/api/scoped-skill")
+        scoped = route in ("/api/scoped-read", "/api/scoped-skill")
         if scoped:
             ensure(app.desktop and n <= 128 * 1024)
         ensure(
@@ -608,11 +608,7 @@ class Handler(BaseHTTPRequestHandler):
                     set(x) == {"profile", "op", "args"}
                     and len(self.headers.get_all("X-Read-Grant", [])) == 1
                 )
-                if route == "/api/scoped-browser":
-                    from extensions import serve_browser as serve
-
-                    message = "本次浏览器操作不可用"
-                elif route == "/api/scoped-skill":
+                if route == "/api/scoped-skill":
                     from extensions import serve_skill as serve
 
                     message = "本次业务接口调用不可用，请核对绑定和参数。"
@@ -683,7 +679,7 @@ def main():
         settings.desktop(),
         tr("新安装请使用 launch.py。", "Run launch.py for a new installation."),
     )
-    from extensions import start_recovery
+    from extensions import refresh_guest_connectors, start_recovery
     from updater import Preference, private
 
     team = Team(BASE / "工作区")
@@ -691,6 +687,7 @@ def main():
         ensure(team.get()["members"], "尚未初始化")
         team.verify_workspace(team.get())
         with listen(team, settings.DESKTOP_PORT) as http:
+            refresh_guest_connectors(team)
             team.refresh_collaboration()
             server = http.app
             # The installed desktop uses its existing deployment controller.

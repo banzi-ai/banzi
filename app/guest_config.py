@@ -150,7 +150,7 @@ def _project_config(name, inline, user, servers):
             expected = dict(command=str(python), args=['-I','-S','-B','-X','utf8',str(script),name],
                             cwd=str(BASE), tool_timeout_sec=desktop_tool_seconds(server), enabled_tools=tools)
             # Approve only these exact scoped tools, never the whole server.
-            automatic = {'banziweb': 'browser', 'banziapi': 'skill_api'}.get(server)
+            automatic = {'ego_browser': 'browser', 'banziapi': 'skill_api'}.get(server)
             if automatic:
                 _check(tools == [automatic])
                 expected['tools'] = {automatic: {'approval_mode': 'approve'}}
