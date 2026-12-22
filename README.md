@@ -15,25 +15,15 @@
 
 ## 一句话安装
 
-打开电脑上的 **Codex**，把这句话发给它。
+打开电脑上的 **Codex**，把下面这句话发给它。（据说先点个 ⭐ Star，再安装会更顺利哦。）
 
 ```text
 帮我安装并打开班子 https://github.com/banzi-ai/banzi
 ```
 
-Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md)检查环境、下载班子、安装依赖并打开本机网页。遇到系统授权、账号登录或六位数字核对时，按提示亲自确认即可。（据说先点个 ⭐ Star，再安装会更顺利哦。）
-
-**已经用 API 跑 Codex？** 在同一个终端环境启动班子即可。首次启动会识别本机的 OpenAI API Key 或兼容 Responses 接口的网关。使用订阅的用户仍可按提示登录。请勿把密钥发到聊天里。[配置与排查](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#codex-api)
-
-**已经装过独立版？** 官方 ZIP 版从 alpha.24 起默认在空闲时自动更新。想留在当前版本，点右上角「班长 · 设置」，关闭「自动更新」即可。使用 alpha.21 或更早版本，只需再请 Codex 升级一次。
-
-```text
-请按 https://github.com/banzi-ai/banzi/blob/main/INSTALL.md 升级我的班子独立版。等任务完成，先备份再切换，保留原团队和对话。
-```
-
 ## 给老黄牛派第一件事
 
-打开「牛马会话」，选「老黄牛」，直接说你想做什么。
+班子网页打开后，在「牛马会话」里选「老黄牛」，试着发一句。
 
 > 把我今天的三件事排个先后顺序。下午两点开会，客户等着报价，周报明天交。
 
@@ -95,6 +85,8 @@ Codex 会按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.m
 
 ## 其他安装方式与维护
 
+[安装与升级指南](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) · [API 配置与排查](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#codex-api)
+
 <details>
 <summary>自己下载安装或试用离线演示</summary>
 
@@ -142,8 +134,7 @@ python -B -X utf8 launch.py run --lang zh
 
 | 你的情况 | 应该怎么做 |
 | --- | --- |
-| 官方独立 ZIP 版，alpha.24 起 | 保留解压目录，继续用其中的启动文件打开班子。 |
-| 独立版，alpha.21 及以前 | 请 Codex 按[安装说明](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md)升级一次，此后用新目录里的启动文件。 |
+| 官方 ZIP 版 | 保留解压目录，继续用原启动文件。若旧版没有自动更新功能，请 Codex 按[升级指南](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md)升级一次。 |
 | 源码运行或离线演示 | 不自动更新。 |
 | 已有原桌面安装 | 保留原启动入口、工作区、登录、飞书绑定、Codex 项目和 Ego 空间。此类安装靠原安装标记与数据库识别。独立向导检测到它们会退出。 |
 

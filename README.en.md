@@ -15,25 +15,15 @@ Run an AI team on your computer. As the **owner**, you lead the team, and **Old 
 
 ## Install with one prompt
 
-Open **Codex** on your computer and send this message.
+Open **Codex** on your computer and send this message. (Rumor has it the install goes more smoothly if you give Banzi a ⭐ first.)
 
 ```text
 Install and open Banzi for me from https://github.com/banzi-ai/banzi
 ```
 
-Codex follows the [installation guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) to check your setup, download Banzi, install dependencies and open the local web app. You may need to approve a system prompt, sign in or match the six digits shown on your computer. (Rumor has it the install goes more smoothly if you give Banzi a ⭐ first.)
-
-**Already using Codex with an API key?** Start Banzi in the same environment. On first launch it detects your OpenAI API key or a compatible Responses gateway. Subscription users can still sign in when prompted. Keep keys out of chat. [Setup and troubleshooting](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#using-codex-with-an-api-key)
-
-**Already using the standalone edition?** Starting with alpha.24, the official ZIP updates by default while Banzi is idle. To keep the current version, open **Settings** at the top right and turn off **Automatic updates**. For alpha.21 or earlier, ask Codex to upgrade it once.
-
-```text
-Upgrade my standalone Banzi installation using https://github.com/banzi-ai/banzi/blob/main/INSTALL.md. Wait for tasks to finish, back up my data and keep my team and chats.
-```
-
 ## Give Old Ox a first task
 
-Open **Chats**, select **Old Ox** and try a message like this.
+When Banzi opens in your browser, go to **Chats**, select **Old Ox** and try this message.
 
 > Help me prioritize three tasks. I have a meeting at 2 pm, a customer is waiting for a quote and my weekly report is due tomorrow.
 
@@ -87,6 +77,8 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 
 ## Other installation options
 
+[Installation and upgrades](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) · [API setup and troubleshooting](https://github.com/banzi-ai/banzi/blob/main/docs/SECURITY.md#using-codex-with-an-api-key)
+
 <details>
 <summary>Manual installation and offline demo</summary>
 
@@ -138,8 +130,7 @@ python -B -X utf8 launch.py run --lang en
 
 | Your setup | How to start |
 | --- | --- |
-| Official standalone ZIP, alpha.24 or later | Keep the extracted folder and continue using its launcher. |
-| Standalone, alpha.21 or earlier | Ask Codex to follow the [upgrade instructions](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) once. Use the launcher in the new folder from then on. |
+| Official ZIP | Keep the extracted folder and use its launcher. If your version predates automatic updates, ask Codex to follow the [upgrade guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) once. |
 | Source checkout or offline demo | Automatic updates are off. |
 | Original desktop installation | Keep your existing launcher, workspace, sign-in, Feishu bindings, Codex projects and Ego spaces. The standalone wizard exits when it detects the original installation marker and database. |
 
