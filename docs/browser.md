@@ -1,5 +1,17 @@
 # 班友如何读取共享网页
 
+### 固定空间丢失时
+
+班子在启动和使用时检查固定空间，不定时轮询。原空间仍在时按登记全名接续，编号变化不影响使用。确认原浏览器实例、有效绑定和稳定清单后，才会补建同名空白空间。升级后首次登记需要至少一个可核验的原空间。重名、实例变化或上次补建结果不明时停止。
+
+补建不会还原标签页、登录或上次操作。请在该空间重新打开需要分享的页面。班友工具不会代为打开链接、登录或提交表单。
+
+### Missing spaces
+
+Banzi checks at launch and on use without periodic scans. It matches the registered full name even when IDs change. It can recreate a blank space only after verifying the browser instance, binding and stable inventory. Initial enrollment after an upgrade requires at least one verifiable existing space. Ambiguity, a different installation or an uncertain creation result stops recovery.
+
+Reopen the approved tab in the replacement space. Recovery cannot restore tabs, sign-in or previous actions. The shared reader never navigates to a site, signs in or submits a form.
+
 班长选择要共享的页面和数据区域。班友在飞书提问时，成员可用 `banzi_page` 从自己的固定 Ego 空间读取指定内容。配置一次即可查询，工具不会弹出逐次批准请求。演示模式使用模拟数据，没有真实浏览器连接。
 
 1. 只从可信来源安装 Skill，检查文件中是否包含凭据或不应共享的资料。将 Skill 绑定给需要它的成员。

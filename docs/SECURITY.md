@@ -2,7 +2,7 @@
 
 ## 适用范围
 
-班子 Banzi **0.2.0-alpha.29** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
+班子 Banzi **0.2.0-alpha.30** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
 
 两种安装共用源码。全新独立安装使用专属数据目录和 Codex 环境。原桌面安装使用原入口、原工作区和本机已有的扩展。发布包不含原桌面团队的任何数据、账号凭据、私有技能或业务扩展。**不要把真实工作区、数据库、安装标记或扩展复制进解压目录。** 数据库中的绝对路径可能仍指向正在使用的文件。独立测试应使用合成数据。
 
@@ -41,7 +41,7 @@ Use the repository's private **Report a vulnerability** feature if the maintaine
 
 Run locally under a trusted OS account. Never expose the administrative UI over a tunnel or a shared reverse proxy. Accept only login prompts you initiated and check the port and digits. Use a separate OS account and browser profile on shared machines.
 
-Banzi **0.2.0-alpha.29** uses the same code for both installation types. Standalone setup has dedicated data and Codex storage. Original desktop installations use their existing launcher, workspace and locally installed extensions. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
+Banzi **0.2.0-alpha.30** uses the same code for both installation types. Standalone setup has dedicated data and Codex storage. Original desktop installations use their existing launcher, workspace and locally installed extensions. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
 
 Windows protects SQLite values with per-user DPAPI. On macOS the encryption key lives in Keychain and keychain.id identifies it. Attachments, outputs, work logs and the separate Codex sign-in and thread files are outside that protection. Treat the entire data folder and backups as sensitive.
 

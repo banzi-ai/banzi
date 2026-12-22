@@ -86,6 +86,8 @@ export async function run({name, id, read, desktop = false}, api) {
   if (desktop && read) throw Error('desktop read unavailable');
   const all = await api.listTaskSpaces();
   if (id != null) {
+    if (read && validId(id) && !all.some(s => s.name === name))
+      throw Object.assign(Error('space mismatch'), {missingBinding:true});
     const entry = resolveSpace(all, name, id);
     id = entry.id;
     if (!read) return 'BANZI_SPACE=' + id;
@@ -121,9 +123,14 @@ export async function run({name, id, read, desktop = false}, api) {
 }
 
 if (globalThis.request && !globalThis.banziInput) {
-  console.log(await run(globalThis.request, {
-    listTaskSpaces: () => listTaskSpaces(),
-    createTaskSpace: name => createTaskSpace(name),
-    claimTaskSpace: id => claimTaskSpace(id)
-  }));
+  try {
+    console.log(await run(globalThis.request, {
+      listTaskSpaces: () => listTaskSpaces(),
+      createTaskSpace: name => createTaskSpace(name),
+      claimTaskSpace: id => claimTaskSpace(id)
+    }));
+  } catch (error) {
+    if (!error?.missingBinding) throw error;
+    console.log('BANZI_PAGE_MISSING');
+  }
 }

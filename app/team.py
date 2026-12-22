@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import threading
 import time
+import sys
 import uuid
 import settings
 import extensions
@@ -19,6 +20,21 @@ from settings import is_guest_enabled, skill_home, tr
 
 BASE = Path(__file__).resolve().parent
 GUIDES = BASE / "guides"
+
+
+def recovery_line():
+    # Use the same interpreter as the app, including its macOS virtualenv.
+    args = [sys.executable, "-I", "-B", "-X", "utf8", str(BASE / "space_guard.py")]
+    if os.name == "nt":
+        args[0] = str(Path(sys.executable).with_name("python.exe"))
+        command = "& " + " ".join("'" + a.replace("'", "''") + "'" for a in args)
+    else:
+        import shlex
+        command = shlex.join(args)
+    return tr(
+        "仅当专属空间全名缺失时，从本会话工作目录自动执行一次下列命令，再重新核对全名。不要自行创建或重放业务操作。",
+        "Only when the exact space is missing, run this once in this chat's working directory and recheck the full name. Never create manually or replay actions.",
+    ) + "\n" + command
 
 TEAM_HELP = (
     "班内协作已获长期授权。执行当前任务时，可直接请其他成员协助，无需另行授权。"
@@ -640,6 +656,9 @@ class Team:
         ensure(check.get("name") == m["name"], "对话名称需核对")
         m["ready"] = True
         self.save(t)
+        if not settings.desktop() and self.ego is space and not self.mockapi:
+            from space_guard import remember_new
+            remember_new(self, m["id"])
 
     def client(self, c):
         if c["uid"] == "owner":
@@ -840,6 +859,10 @@ class Team:
                 content = allowed(cwd, path).read_text("utf8")
                 lines = content.split("\n")
                 updated = "\n".join(replacements.get(line, line) for line in lines)
+                if (str(GUIDES / "ego.md") in content and "space_guard.py" not in content
+                        and 'finish({keep:"all"})' in content):
+                    updated = updated.replace('finish({keep:"all"})',
+                                              'finish({keep:"all"})\n' + recovery_line(), 1)
                 if updated != content:
                     atomic(path, updated)
 
@@ -926,6 +949,7 @@ class Team:
                         "Each time, use listTaskSpaces() to find the unique full name including its suffix. Use the current ID, which can change or be 0. Recheck name and ID after claiming. Never substitute another space. Keep existing tabs.",
                     )
                     + ' finish({keep:"all"})',
+                    recovery_line(),
                 ]
             )
             team = self.get()

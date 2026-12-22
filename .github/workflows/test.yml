@@ -27,4 +27,5 @@ jobs:
       - run: python -B -X utf8 -m unittest discover -s app -v
       - run: npm --prefix app test
       - run: node --check app/ego.mjs
+      - run: node --check app/space_guard.mjs
       - run: python -B -X utf8 tools/release.py --check

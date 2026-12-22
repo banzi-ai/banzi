@@ -254,7 +254,13 @@ def request(team, args):
 
 def open_management(team):
     m = team.get()["members"]["deputy"]
-    current = team.ego(m["spaceName"], m["space"])
+    try:
+        current = team.ego(m["spaceName"], m["space"])
+    except Rejected:
+        if team.mockapi or not settings.desktop() or team.root != ROOT:
+            raise
+        from space_guard import ensure_space
+        current = ensure_space(team.s, "deputy", authorize=lambda: None, expected_name=m["spaceName"])
     # stdin only, never pass a login token via an argument, URL or log
     js = (BASE / "manager.mjs").read_text("utf8")
     vals = json.dumps(

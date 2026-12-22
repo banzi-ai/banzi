@@ -27,7 +27,7 @@ banzi.png avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format
 desktop_steer.ps1 ego.mjs extensions.py feishu.cjs guest_config.py i18n.js index.html install.py isolation.py
 launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json protect.py
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
-skill_api.py skill_api_tool.py provider_config.py updater.py update_source.py
+skill_api.py skill_api_tool.py provider_config.py updater.py update_source.py space_guard.py space_guard.mjs
 """.split()
 APP_FILES.extend(f"avatars/{i:02d}.png" for i in range(1, 65))
 MANIFEST.extend(f"app/{name}" for name in APP_FILES)
@@ -38,7 +38,7 @@ REPO_ONLY = """
 tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
-__init__.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
+__init__.py test_space_guard.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
 test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py test_outgoing.cjs test_pair_window.py
 test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py

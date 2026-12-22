@@ -322,6 +322,25 @@ class Browser(Fixture):
                 pages.read(self.scope, self.record)
             run.assert_not_called()
 
+    def test_only_missing_space_invokes_host_once_without_replaying_read(self):
+        for marker, expected in [(b"BANZI_PAGE_MISSING", 2), (b"busy", 1)]:
+            with (
+                patch.object(pages, "permitted_host", return_value=True),
+                patch.object(pages.shutil, "which", return_value=str(self.root / "mock-ego")),
+                patch.object(pages.subprocess, "run", side_effect=[
+                    SimpleNamespace(returncode=0, stdout=b"", stderr=marker),
+                    SimpleNamespace(returncode=0, stdout=b"BANZI_SPACE_VERIFIED\n"),
+                ]) as run,
+                self.assertRaises(pages.SpaceRestored if expected == 2 else ValueError),
+            ):
+                pages.fetch(self.scope, {"page": "brief.daily"})
+            self.assertEqual(run.call_count, expected)
+            if expected == 2:
+                self.assertEqual(run.call_args.args[0][-1], "--shared")
+                data = json.loads(run.call_args.kwargs["input"])
+                self.assertEqual(data, [self.scope, pages.digest(self.record)])
+                self.assertNotIn(self.record["url"], str(data))
+
     def test_ego_reply_is_scoped_and_decoded(self):
         line = b"BANZI_PAGE=" + base64.b64encode("Visible metric".encode()) + b"\n"
         with (

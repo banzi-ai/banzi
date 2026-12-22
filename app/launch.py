@@ -170,8 +170,11 @@ def serve(team, port, launch_browser):
         jobs = [lambda: app.d.service(stopping), lambda: team.watch_records(stopping)]
         live = not getattr(team, "demo", False)
         if live:
+            from space_guard import startup
+
             jobs.append(app.f.listener)
             jobs.append(lambda: review_service(team, stopping))
+            jobs.append(lambda: startup(team, stopping))
         admitted = threading.Event()
 
         def run(job):
