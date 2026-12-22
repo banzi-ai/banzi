@@ -1008,6 +1008,13 @@ class Native:
         with closing(self._connect()) as api:
             return api.create(m, c)
 
+    def rename(self, m, c):
+        """Check the original thread without resuming or changing its model."""
+        tid = c["thread"]
+        with self._gate(tid):
+            self.read(c, False)
+            self.call("thread/name/set", threadId=tid, name=m["name"])
+
     def update(self, m, c):
         tid = c["thread"]
         with self._gate(tid):

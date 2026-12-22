@@ -16,11 +16,21 @@ CLOSE = "</banzi-plan>"
 MARKER = "\n[Banzi request] "
 PATTERNS = {
     "hire": r"组建|建(?:一?个)?(?:班子|团队)|创建|招(?:聘|募|人|个|一|新|来|位)|增(?:加|设)|新(?:增|建)|搭建|配(?:个|一|齐)|组(?:个|一|团队)|扩充|入职|拉(?:个|一)|\b(?:build|assemble|hire|recruit|add|create|set up|form)\b",
-    "edit": r"改名|更名|改成|改为|调整|改一下|修改|变更|更新|换(?:一下|个|成|头像)|改岗位|改职责|\b(?:edit|rename|change|update|assign a role)\b",
+    "edit": (
+        r"改名|更名|改成|改为|调整|改一下|修改|变更|更新|换(?:一下|个|成|头像)|改岗位|改职责|调岗"
+        r"|(?:切换|转|调|换|改)(?:成|为|到)?\s*[牛马]"
+        r"|\b(?:edit|rename|change|update|assign a role)\b"
+        r"|\b(?:switch|convert)\b.{0,64}(?:\b(?:ox|horse)\b|[牛马])"
+    ),
     "bind": r"(?<!解)绑定|分配|挂上|配上|配[置备]|添加|加上|启用|装上|\b(?:bind|assign|attach|enable|add)\b",
     "unbind": r"解绑|撤下|撤掉|去掉|取消|移除|卸下|停用|\b(?:unbind|detach|unassign|remove|disable)\b",
 }
-DISCUSS = r"暂不|先不|不用|不要|别(?:急|动|建|招|改|绑)|不(?:要|需|做|执行|创建|实际)|仅(?:需|供|做)|只(?:看|要|给|讨论|是|做|说|需)|假设|模拟|举例|示例|怎么|如何|为什么|能否|能不能|[?？]|\b(?:not|don't|no|never|only|example|simulate|pretend|why|how|suggest|plan first|cancel|stop)\b"
+DISCUSS = (
+    r"暂不|先不|不用|不要|(?<!类)别(?:急|动|建|招|改|绑|把|切换|转|调岗|换)"
+    r"|不(?:要|需|做|执行|创建|实际|切换|转成|调岗)|仅(?:需|供|做)|只(?:看|要|给|讨论|是|做|说|需)"
+    r"|假设|模拟|举例|示例|怎么|如何|为什么|能否|能不能|[?？]"
+    r"|\b(?:not|don't|no|never|only|example|simulate|pretend|why|how|suggest|plan first|cancel|stop)\b"
+)
 
 
 def owner_chat(c):
@@ -59,7 +69,7 @@ def intent(c, text, files):
     return None
 
 
-def guidance(team, t, *, live=False):
+def guidance(team, t, *, live=False, cached_models=False):
     # A first-start guide is written before pairing. Do not persist connection
     # snapshots in it: a later bind/unbind can happen during an open turn.
     roster = [
@@ -79,7 +89,7 @@ def guidance(team, t, *, live=False):
         members=roster,
         skills=list(team.available_skills().values()),
         authored=[k.removeprefix("authored:") for k in team.s.keys("authored:")],
-        models=team.model_options(),
+        models=(team.models or {}) if cached_models else team.model_options(),
     )
     return [
         tr(
@@ -282,11 +292,14 @@ def prepare(team, t, plan, req):
             )
             ensure(
                 set(item["changes"])
-                <= {"name", "role", "duty", "avatar", "model", "effort"}
+                <= {"name", "kind", "role", "duty", "avatar", "model", "effort"}
             )
-            changes = team.with_default_effort(item["changes"])
+            # Preview exactly the same type, avatar and model defaults as the
+            # member card. Later steps resolve the new name to the original ID.
+            changes = team.edit_values(state, m, item["changes"])
+            check_model = any(changes[k] != m[k] for k in ("model", "effort") if k in changes)
             m.update(changes)
-            team.validate(state, m)
+            team.validate(state, m, check_model=check_model)
             prepared.append((op, name, m["id"], changes))
         else:
             ensure(op in ("bind", "unbind") and set(item) == {"op", "name", "skill"})
@@ -319,7 +332,8 @@ def summary(team, mid):
             else tr("网页可用", "Web chat ready")
         )
     )
-    return f"- **{m['name']}** · {m['role']} · {skills} · {channel}\n  {m['duty']}"
+    kind = tr(m["kind"], "Ox" if m["kind"] == "牛" else "Horse")
+    return f"- **{m['name']}** · {kind} · {m['role']} · {skills} · {channel}\n  {m['duty']}"
 
 
 def apply_plan(team, c, turn, answer, b):
@@ -403,6 +417,12 @@ def apply_plan(team, c, turn, answer, b):
                             "Could not verify the skill. Check the local folder and skill origin.",
                         )
                     )
+                    break
+                if op in ("bind", "unbind"):
+                    lines.append(tr(
+                        f"{name} 的技能变更未能核验，后续操作已暂停。已完成的操作保留，请核对现有绑定后只补缺项。",
+                        f"Could not verify the skill change for {name}. Earlier steps remain in effect. Check current assignments before retrying missing changes.",
+                    ))
                     break
                 lines.append(
                     tr(

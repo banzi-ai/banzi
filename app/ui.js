@@ -81,6 +81,12 @@ function avatarName(a){
  return ()=>language==='en'&&a.nameEn||a.name||a.no
 }
 function avatarChoices(kind){return data.avatars.filter(a=>a.kind===kind)}
+function preferredAvatar(kind,selected,memberId){
+ const choices=avatarChoices(kind);
+ return choices.find(a=>a.no===selected)||
+  choices.find(a=>!data.rows.some(m=>m.id!==memberId&&m.avatar===a.no))||choices[0]
+}
+function kindSelect(){return select([['牛',msg('牛 · 稳定执行')],['马',msg('马 · 主动策划')]])}
 function chooseAvatar(popup,kind,pic,onPick){
  const group=box('avatars'),close=button(msg('关闭'),()=>popup.close(),'minor');
  let selected;
@@ -300,7 +306,7 @@ function hire(){
  const grid=box('config'),error=el('small',null,'form-error');
  const name=addField(grid,'姓名',el('input')),role=addField(grid,'岗位',el('input'));
  const duty=addField(grid,'职责',el('textarea'),'wide');
- const kind=addField(grid,'选择类型',select([['牛',msg('牛 · 稳定执行')],['马',msg('马 · 主动策划')]]));
+ const kind=addField(grid,'选择类型',kindSelect());
  // Open the full gallery over the form so the draft stays put on small screens.
  const picker=el('dialog'),picks=new Map();
  const portrait=button('',()=>chooseAvatar(picker,kind.value,pic,a=>{
@@ -320,9 +326,7 @@ function hire(){
  }
  let pic;
  function portraits(){
-  const choices=avatarChoices(kind.value);
-  const choice=choices.find(a=>a.no===picks.get(kind.value))||
-   choices.find(a=>!data.rows.some(m=>m.avatar===a.no))||choices[0];
+  const choice=preferredAvatar(kind.value,picks.get(kind.value));
   pic=choice?.no;portrait.disabled=!choice;
   const title=choice?avatarName(choice):msg('头像或类型不可用');
   display(portrait,msg('选择头像 · {0}',title),'aria-label');
@@ -725,7 +729,7 @@ function chat(m,v){
  const head=box('head chat-head',who(m),selector);
  work.append(head,log,composer,reading);
  applyRoster=member=>{
-  const changed=['name','role','avatar','duty'].some(k=>member[k]!==m[k]);
+  const changed=['name','role','kind','avatar','duty'].some(k=>member[k]!==m[k]);
   m=member;
   if(!changed)return;
   head.replaceChildren(who(m),selector);
@@ -747,18 +751,34 @@ function promptBox(title,field,run,ok=msg('确定')){
 }
 function card(m,v){
  const id=m.id,wrap=box('panel'),ctl={},grid=box('config');
- let pic=m.avatar;
- const img=avatar(pic,'portrait'),active=data.avatars.find(a=>a.no===pic);
- if(active)display(img,avatarName(active),'title');
- const pick=button('',()=>chooseAvatar(dialog,m.kind,pic,a=>{
-  pic=a.no;img.src='/'+a.file;display(img,avatarName(a),'title')
+ let pic,alternate;
+ const pick=button('',()=>chooseAvatar(dialog,ctl.kind.value,pic,a=>{
+  if(ctl.kind.value!==m.kind)alternate=a.no;
+  portrait(a.no)
  }),'profile-avatar');
  pick.setAttribute('aria-haspopup','dialog');
- pick.append(img,el('small',msg('选择头像')));display(pick,msg('选择头像'),'aria-label');
+ display(pick,msg('选择头像'),'aria-label');
+ function portrait(no){
+  pic=no;
+  const img=avatar(pic,'portrait'),active=data.avatars.find(a=>a.no===pic);
+  if(active)display(img,avatarName(active),'title');
+  pick.replaceChildren(img,el('small',msg('选择头像')))
+ }
+ portrait(m.avatar);
+ const identity=box('row',pick,who(m));
  function field(k,n,x){x.value=m[k];ctl[k]=addField(grid,n,x,k==='duty'?'wide':'')}
  field('name','姓名',el('input'));field('role','岗位',el('input'));field('duty','职责',el('textarea'));
  field('model','模型',select(Object.keys(data.models).map(x=>[x,x.replace('gpt-','').replace('-astra',' Astra')])));
  field('effort','推理强度',el('select'));
+ field('kind','选择类型',kindSelect());
+ ctl.kind.className='profile-kind';
+ ctl.kind.onchange=()=>{
+  const kind=ctl.kind.value;
+  // Keep legacy portraits intact on a round trip, even if the catalog changed.
+  const no=kind===m.kind?m.avatar:preferredAvatar(kind,alternate,id)?.no;
+  if(!no){ctl.kind.value=m.kind;return toast(msg('头像或类型不可用'))}
+  portrait(no);identity.replaceChildren(pick,who({...m,kind}))
+ };
  // A retired model or effort has no matching option. Keep the selection blank
  // until the owner chooses a replacement, including after reverting a model change.
  if(!Object.hasOwn(data.models,m.model))ctl.model.value='';
@@ -767,10 +787,14 @@ function card(m,v){
   if(!ctl.model.value||(ctl.model.value===m.model&&!data.models[m.model]?.includes(m.effort)))ctl.effort.value=''
  };
  efforts();ctl.model.onchange=efforts;
- const values=()=>({avatar:pic,name:ctl.name.value,role:ctl.role.value,duty:dutyText(ctl.duty),model:ctl.model.value,effort:ctl.effort.value});
+ const values=()=>({kind:ctl.kind.value,avatar:pic,name:ctl.name.value,role:ctl.role.value,duty:dutyText(ctl.duty),model:ctl.model.value,effort:ctl.effort.value});
  const initial=values();
  async function save(){
   const changes=Object.fromEntries(Object.entries(values()).filter(([k,value])=>value!==initial[k]&&value!==m[k]));
+  if(changes.kind){
+   if(!avatarChoices(changes.kind).some(a=>a.no===pic))return toast(msg('头像或类型不可用'));
+   changes.avatar=pic
+  }
   // The blank initial selection for a retired model and a new model's valid
   // default have the same HTML value. Send the default on an explicit switch.
   if(changes.model&&ctl.effort.value!==m.effort)changes.effort=ctl.effort.value;
@@ -780,7 +804,7 @@ function card(m,v){
  const chatButton=button(msg('开始对话'),()=>{tab=0;render()},data.demo?'cta':'minor');
  const cardActions=box('row',button(msg('保存修改'),save,'cta'));
  if(data.role==='owner'&&!data.demo)cardActions.prepend(chatButton);
- wrap.append(box('block',box('row',box('row',pick,who(m)),cardActions),grid),box('block',el('h2',msg('工作环境')),el('p',m.cwd,'path'),el('small',statusLabel(m.permissions))));
+ wrap.append(box('block',box('row',identity,cardActions),grid),box('block',el('h2',msg('工作环境')),el('p',m.cwd,'path'),el('small',statusLabel(m.permissions))));
  if(m.management?.length){
   const manage=box('block',el('h2',msg('副班长的内置能力')),el('p',msg('班长可以在对话里组建团队、调整分工、分配已安装的技能。')));
   for(const s of m.management)manage.append(box('row',el('span',s),el('small',msg('内置'))));

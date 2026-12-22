@@ -234,6 +234,85 @@ class DeputyTest(unittest.TestCase):
         )
         self.assertIn("新运营", (Path(self.c["cwd"]) / "AGENTS.md").read_text("utf8"))
 
+    def test_change_kind_rename_and_bind_use_the_same_member(self):
+        self.post(EXAMPLE)
+        before = self.team.get()
+        old = next(m for m in before["members"].values() if m["name"] == "运营牛")
+        mid = old["id"]
+        change = dict(op="edit", name=old["name"], changes=dict(name="新运营", kind="马"))
+        bind = dict(op="bind", name="新运营", skill="brief")
+        with patch.object(self.team, "ego", side_effect=AssertionError):
+            result = self.post("把运营牛从牛切换为马，改名为新运营并绑定 brief", [change, bind])
+        self.assertIn("新运营", result)
+        self.assertIn("brief", result)
+        after = self.team.get()
+        self.assertEqual(before["members"].keys(), after["members"].keys())
+        self.assertEqual(before["chats"], after["chats"])
+        self.assertEqual(before["apps"], after["apps"])
+        member = after["members"][mid]
+        self.assertEqual((member["kind"], member["name"]), ("马", "新运营"))
+        self.assertEqual(set(member["business"]), {"brief", "operations"})
+        self.assertEqual(old["business"]["operations"], member["business"]["operations"])
+        for field in ("id", "personal", "space", "spaceName", "model", "effort", "role", "duty"):
+            self.assertEqual(member[field], old[field])
+        portraits = {a["no"]: a["kind"] for a in self.team.avatars}
+        self.assertEqual(portraits[member["avatar"]], "马")
+        self.post("把新运营转成牛", [dict(op="edit", name="新运营", changes={"kind": "牛"})])
+        restored = self.team.get()["members"][mid]
+        self.assertEqual(restored["kind"], "牛")
+        self.assertEqual(portraits[restored["avatar"]], "牛")
+        self.assertEqual(restored["business"], member["business"])
+
+    def test_failed_binding_reports_only_missing_step_after_switch(self):
+        self.post(EXAMPLE)
+        edit = dict(op="edit", name="运营牛", changes=dict(name="新运营", kind="马"))
+        bind = dict(op="bind", name="新运营", skill="brief")
+        with patch.object(self.team, "bind", side_effect=OSError("offline")):
+            response = self.post("把运营牛改为马，改名为新运营并绑定 brief", [edit, bind])
+        self.assertIn("只补缺项", response)
+        member = next(m for m in self.team.get()["members"].values() if m["name"] == "新运营")
+        self.assertEqual(member["kind"], "马")
+        self.assertEqual(set(member["business"]), {"operations"})
+        self.post("给新运营绑定 brief", [bind])
+        self.assertIn("brief", self.team.get()["members"][member["id"]]["business"])
+
+    def test_kind_requires_a_current_owner_edit_and_validates_every_step(self):
+        self.post(EXAMPLE)
+        before = self.team.get()
+        edit = dict(op="edit", name="创意马", changes={"kind": "牛"})
+        text = "把创意马从马切换为牛"
+        for phrasing in (text, "创意马改牛", "给创意马调岗", "把创意马的类别换成牛",
+                         "Switch Atlas from horse to ox"):
+            self.assertIn("edit", deputy.intent(self.c, phrasing, [])["actions"])
+        for chat in (dict(self.c, member="other"), dict(self.c, uid="guest")):
+            self.assertIsNone(deputy.intent(chat, text, []))
+        self.assertIsNone(deputy.intent(self.c, text, ["attachment"]))
+        self.assertIsNone(deputy.intent(self.c, "能不能" + text + "？", []))
+        self.assertIsNone(deputy.intent(self.c, "别" + text, []))
+        self.assertIn("未更改", self.post(text, [edit], spoof=True))
+        self.assertIn("未更改", self.post("给创意马绑定 brief", [edit]))
+        horse = next(a["no"] for a in self.team.avatars if a["kind"] == "马")
+        for changes in ({"kind": "other"}, {"kind": False}, {"kind": "牛", "space": 1},
+                        {"kind": "牛", "avatar": horse}):
+            self.assertIn("未更改", self.post(text, [dict(edit, changes=changes)]))
+        stale = dict(op="bind", name="创意马", skill="brief")
+        self.assertIn("未更改", self.post(text, [edit, stale]))
+        renamed = dict(edit, changes=dict(kind="牛", name="新创意"))
+        self.assertIn("未更改", self.post(text + "，改名并绑定 brief", [renamed, stale]))
+        self.assertEqual(before["members"], self.team.get()["members"])
+
+    def test_type_only_preview_never_requires_a_model_refresh(self):
+        self.post(EXAMPLE)
+        req = deputy.intent(self.c, "把创意马改成牛", [])
+        plan = dict(request=req["request"], changes=[
+            dict(op="edit", name="创意马", changes={"kind": "牛"})
+        ])
+        with patch.object(self.team, "model_options", side_effect=AssertionError):
+            steps = deputy.prepare(self.team, self.team.get(), plan, req)
+        self.assertEqual(steps[0][3]["kind"], "牛")
+        self.assertNotIn("model", steps[0][3])
+        self.assertNotIn("effort", steps[0][3])
+
     def test_real_mode_no_auto_binding_and_interrupted_hire(self):
         self.team.demo = False
         try:

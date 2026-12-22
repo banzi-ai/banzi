@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -18,6 +19,8 @@ import guest_config
 import isolation
 import messages
 import native
+import operations
+import reviews
 import sidebar
 from team import Team
 
@@ -36,6 +39,75 @@ class InstalledRuntime(unittest.TestCase):
         self.shared = self.root / "skills" / "example"
         for path in (self.owner, self.guest, self.shared):
             path.mkdir(parents=True)
+
+    def review_fixture(self):
+        team = Team(
+            self.workspace,
+            api=Mock(),
+            codec=SimpleNamespace(protect=bytes, unprotect=bytes),
+        )
+        self.addCleanup(team.s.db.close)
+        mid = self.guest.name
+        cid = self.guest.parent.name + ":" + mid
+        t = team.get()
+        t["members"][mid] = dict(
+            id=mid, name="Example", kind="牛", ready=True, created="2025-01-01",
+            kindHistory={"2025-01-01": "牛", "2025-01-05": "马", "2025-01-07": "牛"},
+        )
+        t["chats"][cid] = dict(cid=cid, member=mid, thread="t", cwd=str(self.guest))
+        team.save(t)
+        folder = self.guest / "工作记录"
+        folder.mkdir()
+        for day in ("03", "05", "07"):
+            (folder / f"2025-01-{day}.md").write_text("任务：核对交付。\n", encoding="utf8")
+        return team, cid, folder
+
+    def test_type_changes_preserve_desktop_reviews_and_plans(self):
+        team, cid, folder = self.review_fixture()
+        today = date(2025, 1, 8)
+        jobs = operations.pending(team, today)
+        self.assertEqual(
+            [(j["key"], j["kind"], j["review"], j["plan"]) for j in jobs],
+            [
+                ("日2025-01-03", "牛", True, False),
+                ("日2025-01-05", "马", True, True),
+                ("周2025-01-05", "马", True, True),
+                ("日2025-01-06", "马", False, True),
+                ("日2025-01-07", "牛", True, False),
+            ],
+        )
+        self.assertEqual(jobs[2]["start"], "2025-01-01")
+        sunday = folder / "2025-01-05.md"
+        original = "任务：核对交付。\n复盘：保留原记录。\n"
+        sunday.write_text(original, encoding="utf8")
+        team.s.put("review:" + cid, {"日2025-01-03": "2025-01-04"})
+        with patch("operations.date", wraps=date) as clock:
+            clock.today.return_value = today
+            operations.review(team, cid, "日2025-01-05", "改写旧记录。")
+            operations.review(team, cid, "周2025-01-05", "保留每周安排。")
+            operations.review(team, cid, "日2025-01-06", "")
+            with self.assertRaises(native.Rejected):
+                operations.review(team, cid, "周2025-01-05", "重复提交。")
+        self.assertEqual(
+            sunday.read_text(encoding="utf8"),
+            original + "复盘（2025-01-01 至 2025-01-05）：保留每周安排。\n",
+        )
+        self.assertEqual([j["key"] for j in operations.pending(team, today)], ["日2025-01-07"])
+        self.assertEqual(team.s.get("review:" + cid)["日2025-01-03"], "2025-01-04")
+
+    def test_type_changes_use_period_end_for_community_catch_up(self):
+        self.desktop.return_value = False
+        team, cid, folder = self.review_fixture()
+        with patch("reviews.observation", wraps=reviews.observation) as note:
+            for _ in range(2):
+                reviews.collect(team, date(2025, 1, 8))
+        self.assertEqual(
+            [(c.args[1], c.args[2]) for c in note.call_args_list],
+            [(False, False), (True, False), (True, True), (False, False)],
+        )
+        self.assertFalse((folder / "2025-01-06.md").exists())
+        self.assertEqual(len(team.s.get("review:" + cid + ":t")), 4)
+        self.assertFalse(team.api.method_calls)
 
     def test_optional_browser_recovery_only_on_installed_desktops(self):
         team = SimpleNamespace(mockapi=None)

@@ -112,6 +112,8 @@ class DemoAgent:
     def update(self, m, c):
         self.threads[c["thread"]]["name"] = m["name"]
 
+    rename = update
+
     def send(self, m, c, payload, client_id):
         tid = secrets.token_hex(8)
         answer = example_plan(c, payload) or tr(

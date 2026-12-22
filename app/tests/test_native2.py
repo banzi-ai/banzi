@@ -393,6 +393,18 @@ class WriterLifecycleTests(unittest.TestCase):
         api.read = Mock(return_value={"status": {"type": "active"}})
         return api
 
+    def test_rename_only_after_verifying_original_thread_without_resume(self):
+        api = self.writer()
+        api.call = Mock()
+        self.client.rename({"name": "New"}, self.chat)
+        api.read.assert_called_once_with(self.chat, False)
+        api.call.assert_called_once_with("thread/name/set", threadId="thread-1", name="New")
+        api.read.side_effect = native.Rejected("wrong project")
+        with self.assertRaises(native.Rejected):
+            self.client.rename({"name": "Other"}, self.chat)
+        api.call.assert_called_once()
+        api.close.assert_not_called()
+
     def watch(self, api, *ticks):
         actions = iter(ticks)
 

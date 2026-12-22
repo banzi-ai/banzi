@@ -64,6 +64,25 @@ class StandaloneModels(TestCase):
         self.t.setup()
         self.assertEqual(self.t.get()["members"]["deputy"]["model"], "custom")
 
+    def test_legacy_generated_profile_keeps_personal_notes_across_role_changes(self):
+        self.t.setup()
+        mid = self.t.hire(dict(name="Finch", role="Editor", duty="Review",
+                               kind="牛", avatar="01", model="custom"))
+        data = self.t.get()
+        cwd = Path(data["chats"]["owner:" + mid]["cwd"])
+        profile = cwd / "guidance" / data["members"][mid]["personal"] / "SKILL.md"
+        note = "## Personal notes\nFinch previously handled reviews as an Ox.\n"
+        before = profile.read_text("utf8").partition("<!-- banzi:personal-notes -->")[0]
+        profile.write_text(before + note, "utf8")
+        for kind in ("马", "牛"):
+            self.t.edit(mid, {"kind": kind})
+            self.t.sync()
+            current = profile.read_text("utf8")
+            self.assertTrue(current.endswith(note))
+            self.assertIn(str(team.GUIDES / "banzi-common" / (kind + ".md")), current)
+            self.assertIn("类型为" + kind, (cwd / "AGENTS.md").read_text("utf8"))
+        self.assertEqual(self.t.get()["chats"], data["chats"])
+
     def test_configured_effort_overrides_medium_when_supported(self):
         self.provider.model = "regular"
         self.provider.effort = "high"
@@ -190,6 +209,136 @@ class Upgrade(TestCase):
 
     def _guide(self, chat):
         return (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
+
+    def _planner(self):
+        self.existing()
+        for kind in ("牛", "马"):
+            rel = "banzi-common/" + kind + ".md"
+            shutil.copyfile(team.GUIDES / rel, self.base / "skills" / rel)
+        avatar = next(x["no"] for x in self.t.avatars if x["kind"] == "马")
+        mid = self.t.hire(dict(name="Before", role="Planner", duty="Plan",
+                               kind="马", avatar=avatar, model="demo", effort="medium"))
+        self.t.bind(mid, "local", str(self.base / "skills/brief/SKILL.md"))
+        data = self.t.get()
+        data["apps"][mid] = {"version": "kept"}
+        uid = "a" * 64
+        data["people"][uid] = dict(name="Guest")
+        self.t.save(data)
+        self.t.chat(data, data["members"][mid], uid)
+        self.ego.reset_mock()
+        path = self.base / "skills" / data["members"][mid]["personal"] / "SKILL.md"
+        self.note = "Before 的历史经验。我的类型是马。../banzi-common/马.md"
+        path.write_text(path.read_text("utf8") + "\n" + self.note + "\n", "utf8")
+        return mid, path
+
+    def test_desktop_switch_keeps_shared_personal_guide_and_separate_chats(self):
+        mid, path = self._planner()
+        before = self.t.get()
+        old = before["members"][mid]
+        original = path.read_bytes()
+        with (
+            patch.object(self.t, "client", side_effect=AssertionError("thread/resume")),
+            patch.object(self.t, "model_options", side_effect=AssertionError("model/list")),
+        ):
+            self.t.edit(mid, {"kind": "牛"})
+            with patch.object(self.t, "save", side_effect=AssertionError("no-op")):
+                self.t.edit(mid, {"kind": "牛"})
+        after = self.t.get()
+        now = after["members"][mid]
+        self.assertEqual(now["kind"], "牛")
+        self.assertEqual(now["kindHistory"][team.date.today().isoformat()], "牛")
+        self.assertEqual(next(x["kind"] for x in self.t.avatars if x["no"] == now["avatar"]), "牛")
+        for k in old.keys() - {"kind", "avatar"}:
+            self.assertEqual(old[k], now[k], k)
+        for k in ("chats", "people", "apps"):
+            self.assertEqual(before[k], after[k])
+        self.assertIn("我的类型是牛。", path.read_text("utf8"))
+        self.assertIn("../banzi-common/牛.md", path.read_text("utf8"))
+        self.assertIn(self.note, path.read_text("utf8"))
+        owners = [c for c in after["chats"].values() if c["member"] == mid]
+        self.assertEqual(len(owners), 2)
+        for c in owners:
+            self.assertIn("类型为牛", self._guide(c))
+            self.assertIn(str(path), self._guide(c))
+            self.assertIn(old["business"]["brief"], self._guide(c))
+        self.t.edit(mid, {"kind": "马", "avatar": old["avatar"]})
+        self.assertEqual(original, path.read_bytes())
+        self.ego.assert_not_called()
+
+    def test_desktop_switch_and_rename_avoids_resuming_or_replacing_threads(self):
+        mid, path = self._planner()
+        before = self.t.get()
+        with (
+            patch("team.is_guest_enabled", return_value=True),
+            patch.object(self.api, "update", side_effect=AssertionError("thread/resume")),
+        ):
+            self.t.edit(mid, dict(kind="牛", name="After", role="Editor", duty="Review"))
+        self.t.bind(mid, "local", str(self.base / "skills/operations/SKILL.md"))
+        after = self.t.get()
+        m = after["members"][mid]
+        self.assertEqual(before["chats"], after["chats"])
+        self.assertEqual(m["spaceName"], before["members"][mid]["spaceName"])
+        self.assertEqual(set(m["business"]), {"brief", "operations"})
+        for c in after["chats"].values():
+            if c["member"] == mid:
+                self.assertEqual(self.api.read(c)["name"], "After")
+                self.assertIn("After · Editor", self._guide(c))
+        self.assertIn(self.note, path.read_text("utf8"))
+        self.assertIn("我的名字是After。我的类型是牛。我的岗位是Editor。", path.read_text("utf8"))
+        self.assertIn("我负责Review。", path.read_text("utf8"))
+        self.assertIn("After", self._guide(after["chats"]["owner:deputy"]))
+        self.ego.assert_not_called()
+
+    def test_rejects_guest_wrong_avatar_and_unverified_role_guide(self):
+        mid, path = self._planner()
+        before = self.t.get()
+        with patch("site_app.Bridge"):
+            app = App(self.t, 19191)
+        with self.assertRaises(Rejected):
+            app.handle("guest", "edit", dict(mid=mid, kind="牛"))
+        with self.assertRaises(Rejected):
+            self.t.edit(mid, dict(kind="牛", avatar=before["members"][mid]["avatar"]))
+        with self.assertRaises(Rejected):
+            self.t.edit(mid, dict(kind="牛", personal="other"))
+        path.write_text(path.read_text("utf8").replace("/马.md", "/牛.md", 1), "utf8")
+        raw = path.read_bytes()
+        with self.assertRaises(Rejected):
+            self.t.edit(mid, dict(kind="牛"))
+        self.assertEqual(before, self.t.get())
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_legacy_header_and_splitting_rename_from_switch(self):
+        mid, path = self._planner()
+        original = path.read_text("utf8")
+        legacy = original.replace("我的名字是Before。我的类型是马。",
+                                  "## 身份\n你的名字是Before。你的类型是马，")
+        path.write_text(legacy, "utf8")
+        with patch.object(self.api, "update", side_effect=AssertionError("thread/resume")):
+            self.t.edit(mid, dict(name="After"))
+            self.t.edit(mid, dict(kind="牛"))
+        saved = path.read_text("utf8")
+        self.assertIn("你的名字是After。你的类型是牛，", saved)
+        self.assertIn(self.note, saved)
+
+    def test_save_failure_rolls_back_all_guides_and_chat_names(self):
+        mid, path = self._planner()
+        before = self.t.get()
+        files = [path, self.base / "skills/banzi-common/SKILL.md"]
+        files += [Path(c["cwd"]) / "AGENTS.md" for c in before["chats"].values()]
+        raw = {f: f.read_bytes() for f in files}
+        with (
+            patch("team.is_guest_enabled", return_value=True),
+            patch.object(self.t, "save", side_effect=OSError("full disk")),
+            self.assertRaises(OSError),
+        ):
+            self.t.edit(mid, dict(kind="牛", name="After", role="Editor"))
+        self.assertEqual(before, self.t.get())
+        for f in files:
+            self.assertEqual(raw[f], f.read_bytes())
+        for c in before["chats"].values():
+            if c["member"] == mid:
+                self.assertEqual(self.api.read(c)["name"], "Before")
+        self.ego.assert_not_called()
 
     def test_owner_guides_allow_direct_help_on_upgrade_and_first_hire(self):
         _, original = self.existing()

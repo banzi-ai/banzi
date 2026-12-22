@@ -10,6 +10,23 @@ from settings import tr
 from team import allowed, ensure, log_entries, log_files, missed, record_times
 
 
+def review_jobs(member, since, today, done, dates):
+    """Use the role at period end, without splitting weeks or changing receipt keys."""
+    history = member.get("kindHistory", {})
+    changes = iter(sorted(history.items()))
+    change = next(changes, None)
+    kind = member["kind"]
+    # missed yields periods in chronological order. Include quiet periods
+    # provisionally so a later change to Ox cannot erase overdue Horse plans.
+    plans = kind == "马" or "马" in history.values()
+    for job in missed(since, today, done, dates, horse=plans):
+        while change and change[0] <= job["end"]:
+            kind = change[1]
+            change = next(changes, None)
+        if job["review"] or kind == "马":
+            yield dict(job, kind=kind, plan=kind == "马")
+
+
 def observation(states, horse, weekly):
     if any(x in states for x in ("回执不明", "核实中", "交付中", "提交中")):
         return tr(
@@ -90,7 +107,7 @@ def collect_one(team, c, m, today, events):
         return
     slot = "review:" + c["cid"] + ":" + c["thread"]
     done = team.s.get(slot, {})
-    for job in missed(when, today, done, days, m["kind"] == "马"):
+    for job in review_jobs(m, when, today, done, days):
         if not job["review"]:
             continue
         weekly = job["key"].startswith("周")
@@ -110,7 +127,7 @@ def collect_one(team, c, m, today, events):
                     continue
             text = observation(
                 {state for stamp, state in events if start <= stamp <= end},
-                m["kind"] == "马",
+                job["kind"] == "马",
                 weekly,
             )
             prefix = "复盘" + ("（" + span + "）" if span else "") + "："

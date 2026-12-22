@@ -406,6 +406,86 @@ test('profile picker filters the catalog by kind, highlights the current choice 
   assert.deepEqual(calls.find(([url])=>url==='/api/edit')[1],{mid:'deputy',avatar:'63'});
 });
 
+test('profile type previews unused matching avatars and saves only the selected pair',async()=>{
+  const {nodes:n,calls,rows}=await fixture({avatars:catalog});
+  rows.push({...rows[0],id:'worker',name:'Alex',avatar:'03',duty:'  Draft  ',model:'retired',effort:'unavailable'},
+            {...rows[0],id:'other',name:'Robin',kind:'马',avatar:'02'});
+  await n['#sign'].click();
+  await n.nav.children[1].click();
+  await n['#people'].children[1].click();
+  const work=n['#work'],kind=work.querySelector('.profile-kind'),pick=work.querySelector('.profile-avatar');
+  const image=()=>pick.querySelector('.portrait').src;
+  const switchTo=value=>{kind.value=value;kind.onchange()};
+  assert.equal(kind.value,'牛');
+  assert.deepEqual(kind.children.map(o=>o.textContent),['牛 · 稳定执行','马 · 主动策划']);
+  switchTo('马');
+  assert.equal(image(),'/avatars/04.png');
+  await n['#language'].click();
+  assert.deepEqual(kind.children.map(o=>o.textContent),['Ox · Execution','Horse · Planning']);
+  assert.ok(work.all().some(x=>x.textContent==='Agent type'));
+  assert.ok(work.all().some(x=>x.textContent==='Horse · editor'));
+  await pick.click();
+  const choices=n['#dialog'].querySelector('.avatars').children;
+  assert.deepEqual(choices.map(b=>b.title),catalog.filter(a=>a.kind==='马').map(a=>a.nameEn));
+  await choices.at(-1).click();
+  assert.equal(image(),'/avatars/64.png');
+  switchTo('牛');
+  assert.equal(image(),'/avatars/03.png');
+  switchTo('马');
+  assert.equal(image(),'/avatars/64.png');
+  assert.ok(!calls.some(([url])=>url==='/api/edit'));
+  await work.button('Save changes').click();
+  assert.deepEqual(calls.filter(([url])=>url==='/api/edit'),[
+    ['/api/edit',{mid:'worker',kind:'马',avatar:'64'}]
+  ]);
+  assert.equal(work.querySelector('.profile-kind').value,'马');
+  assert.equal(work.querySelector('.portrait').src,'/avatars/64.png');
+  assert.equal(rows[1].model,'retired');
+  assert.ok(!calls.some(([url])=>['/api/hire','/api/bind','/api/post'].includes(url)));
+});
+
+test('reverting a type restores the original avatar and does not submit a stale draft',async()=>{
+  const {nodes:n,rows,calls}=await fixture({avatars:catalog});
+  rows.push({...rows[0],id:'worker',name:'Alex',kind:'马',avatar:'42'});
+  await n['#sign'].click();
+  await n.nav.children[1].click();
+  await n['#people'].children[1].click();
+  const work=n['#work'],kind=work.querySelector('.profile-kind');
+  kind.value='牛';kind.onchange();
+  assert.equal(work.querySelector('.portrait').src,'/avatars/03.png');
+  kind.value='马';kind.onchange();
+  assert.equal(work.querySelector('.portrait').src,'/avatars/42.png');
+  await work.button('保存修改').click();
+  assert.ok(!calls.some(([url])=>url==='/api/edit'));
+});
+
+test('the existing management editor can switch type without gaining owner actions',async()=>{
+  const {nodes:n,calls}=await fixture({members:()=>({role:'management',desktop:true})});
+  await n['#sign'].click();
+  await n.nav.children[1].click();
+  const work=n['#work'],kind=work.querySelector('.profile-kind');
+  assert.equal(n['#people'].button('招聘牛马'),undefined);
+  assert.equal(work.button('开始对话'),undefined);
+  kind.value='马';kind.onchange();
+  await work.button('保存修改').click();
+  assert.deepEqual(calls.filter(([url])=>url==='/api/edit'),[
+    ['/api/edit',{mid:'deputy',kind:'马',avatar:'07'}]
+  ]);
+});
+
+test('a missing avatar category keeps the valid type and does not save a mismatch',async()=>{
+  const {nodes:n,calls}=await fixture({avatars:catalog.filter(a=>a.kind==='牛')});
+  await n['#sign'].click();
+  await n.nav.children[1].click();
+  const work=n['#work'],kind=work.querySelector('.profile-kind');
+  kind.value='马';kind.onchange();
+  assert.equal(kind.value,'牛');
+  assert.equal(work.querySelector('.portrait').src,'/avatars/01.png');
+  assert.equal(n.output.textContent,'头像或类型不可用');
+  await work.button('保存修改').click();
+  assert.ok(!calls.some(([url])=>url==='/api/edit'));
+});
+
 test('new agent keeps its draft and its own selection for each kind across a full gallery',async()=>{
   const {nodes:n,calls}=await fixture({avatars:catalog});
   await n['#sign'].click();

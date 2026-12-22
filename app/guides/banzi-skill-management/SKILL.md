@@ -9,8 +9,8 @@ description: Review and assign skills installed in this Banzi instance.
 
 Use the supplied catalog and exact member names. Limit assignments to appropriate skills. If a skill is missing, explain how the owner can review and import a trusted local directory from a member card. Never request passwords, paths to credentials or remote installation commands. Unbinding affects only that member. A question about a skill does not change assignments.
 
-按组建指南返回所请求的操作，bind 表示绑定，unbind 表示解除绑定。
-Use the staffing guide's request format. Choose bind or unbind for existing members.
+按组建指南返回所请求的操作，bind 表示绑定，unbind 表示解除绑定。若本次计划先改名，后续操作使用新名。单独改名或转换牛马类型会保留已有技能，无需重新绑定。
+Use the staffing guide's request format. Choose bind or unbind for existing members. After a rename, use the new name for subsequent steps in the same plan. Renaming or changing the member type preserves current skills.
 
 <banzi-plan>{"request":"CURRENT_REQUEST","changes":[{"op":"bind","name":"Atlas","skill":"brief"}]}</banzi-plan>
 

@@ -1,6 +1,7 @@
 """在副班长自己的班长对话内使用。写操作由本机网站执行，复盘可在网站离线时完成。"""
 
 from team import *
+from reviews import review_jobs
 import settings
 import argparse, urllib.request, urllib.error, sys
 
@@ -19,10 +20,8 @@ def pending(team, today):
         dates = {a["date"] for a in digest(folder, m["id"], "", "任务")}
         start = date.fromisoformat(c.get("since", m["created"]))
         done = team.s.get("review:" + cid, {})
-        for a in missed(start, today, done, dates, m["kind"] == "马"):
-            out.append(
-                dict(member=m["name"], cid=cid, kind=m["kind"], record=str(folder), **a)
-            )
+        for a in review_jobs(m, start, today, done, dates):
+            out.append(dict(member=m["name"], cid=cid, record=str(folder), **a))
     return out
 
 
@@ -37,26 +36,21 @@ def review(team, cid, k, text):
             item["review"] and not re.search(r"[\r\n\d/@<>\\]|[。！？].+", text),
             "复盘只写一句总结和优化，不含原始数据",
         )
-        label = (
-            "复盘"
-            + (
-                "（" + item["start"] + " 至 " + item["end"] + "）"
-                if k[0] == "周"
-                else ""
-            )
-            + "："
-        )
+        span = item["start"] + " 至 " + item["end"] if k[0] == "周" else None
+        label = "复盘" + ("（" + span + "）" if span else "") + "："
         p = Path(item["record"]) / (item["end"] + ".md")
         ensure(p.resolve() == p)
-        content = allowed(p.parent, p).read_text("utf-8-sig") if p.exists() else ""
-        if label + text not in content.splitlines():
+        # The log can already contain a manual review or a write that preceded
+        # a crash. A different role or wording does not start a second period.
+        existing = p.exists() and any(
+            row["kind"] == "复盘" and row["range"] == span
+            for row in log_entries(allowed(p.parent, p), cid.rsplit(":", 1)[-1], metadata=True)
+        )
+        if not existing:
+            content = allowed(p.parent, p).read_text("utf-8-sig") if p.exists() else ""
             atomic(p, content.rstrip() + "\n" + label + text + "\n")
             # Scheduled reviews can run while the website is offline.
-            row = dict(
-                kind="复盘",
-                range=(item["start"] + " 至 " + item["end"]) if k[0] == "周" else None,
-                text=text.strip(),
-            )
+            row = dict(kind="复盘", range=span, text=text.strip())
             record_times(
                 team.s, cid, item["end"], [row], p.stat().st_mtime_ns // 1000000
             )

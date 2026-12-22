@@ -11,6 +11,7 @@ import sys
 import uuid
 import settings
 import extensions
+from copy import deepcopy
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -103,6 +104,50 @@ def atomic(p, s):
     tmp = p.with_name(uuid.uuid4().hex + ".tmp")
     tmp.write_text(s, encoding="utf8")
     os.replace(tmp, p)
+
+
+class _ProfileFiles:
+    """Prepare generated files before touching any live thread or team state."""
+
+    def __init__(self):
+        self.files = {}
+
+    def stage(self, path, text):
+        ensure(path.resolve() == path and path not in self.files)
+        previous = allowed(path.parent, path).read_bytes() if path.exists() else None
+        # Preserve line endings and UTF-8 BOM in existing hand-maintained files.
+        data = text.replace("\r\n", "\n")
+        if previous and b"\r\n" in previous:
+            data = data.replace("\n", "\r\n")
+        self.files[path] = (previous, data.encode("utf8"))
+
+    def install(self, written):
+        for path, (before, after) in self.files.items():
+            if before == after:
+                continue
+            ensure(path.resolve() == path and
+                   (allowed(path.parent, path).read_bytes() if path.exists() else None) == before,
+                   "成员说明已变更，请核对后重试")
+            self.replace(path, after)
+            written.append(path)
+
+    @staticmethod
+    def replace(path, data):
+        path.parent.mkdir(exist_ok=True, parents=True)
+        tmp = path.with_name(uuid.uuid4().hex + ".tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    def restore(self, path):
+        previous, expected = self.files[path]
+        ensure(allowed(path.parent, path).read_bytes() == expected)
+        if previous is None:
+            path.unlink()
+        else:
+            self.replace(path, previous)
 
 
 def load(p):
@@ -449,6 +494,28 @@ class Team:
         m = t["members"].get(mid)
         ensure(m and not m.get("retired"), "成员不存在")
         return m
+
+    def edit_values(self, state, member, changes):
+        """Resolve explicit changes in both the plan preview and the actual edit."""
+        ensure(isinstance(changes, dict))
+        fields = {"name", "kind", "avatar", "role", "duty", "model", "effort"}
+        result = {k: v for k, v in changes.items() if k in fields}
+        if "model" in result and result["model"] != member["model"]:
+            result = self.with_default_effort(result)
+        kind = result.get("kind", member["kind"])
+        switching = kind != member["kind"]
+        if switching:
+            ensure(member.get("ready") is True and not member.get("retired"))
+            ensure(kind in ("牛", "马"), "类型只支持牛或马")
+            ensure(set(changes) <= fields | {"mid"} and changes.get("mid", member["id"]) == member["id"])
+        if switching or result.get("avatar", member["avatar"]) != member["avatar"]:
+            options = [a["no"] for a in self.avatars if a["kind"] == kind]
+            ensure(options, "没有与该类型匹配的头像")
+            if "avatar" not in result and member["avatar"] not in options:
+                used = {p["avatar"] for p in state["members"].values() if not p.get("retired")}
+                result["avatar"] = next((no for no in options if no not in used), options[0])
+            ensure(result.get("avatar", member["avatar"]) in options, "头像与类型不符")
+        return result
 
     def validate(self, t, m, *, check_model=True):
         for field in ("name", "role", "duty"):
@@ -866,15 +933,20 @@ class Team:
                 if updated != content:
                     atomic(path, updated)
 
-    def guide(self, m, c):
+    def guide(self, m, c, *, state=None, batch=None):
         cwd = self.check_path(c)
+        write = batch.stage if batch else atomic
+        approach = (tr("类型为牛，按执行方式工作和复盘。", "Ox · Follow the execution and review guide.")
+                    if m["kind"] == "牛" else
+                    tr("类型为马，按策划方式工作和复盘。", "Horse · Follow the planning and review guide."))
         files = [s for s in m["business"].values() if Path(s).is_file()]
         for p in files:
             skill(p)
         if settings.desktop():
             ensure(len(files) == len(m["business"]), "技能入口不可用")
             personal = BASE / "skills" / m["personal"] / "SKILL.md"
-            info = allowed(BASE / "skills", personal).read_text("utf8")
+            info = (batch.files[personal][1].decode("utf8") if batch and personal in batch.files
+                    else allowed(BASE / "skills", personal).read_text("utf8"))
             ensure(
                 "/" + m["kind"] + ".md" in info and "类型是" + m["kind"] in info,
                 "个人类型与通用 Skill 不符",
@@ -885,7 +957,7 @@ class Team:
             personal = cwd / "guidance" / m["personal"] / "SKILL.md"
             ensure(personal.resolve() == personal and role_guide.is_file())
             # Generated instructions are separate from user-maintained preferences.
-            atomic(
+            write(
                 personal,
                 "\n".join(
                     [
@@ -894,6 +966,7 @@ class Team:
                         "description: Assigned work and member responsibilities.",
                         "---",
                         "# " + m["name"] + " · " + m["role"],
+                        approach,
                         m["duty"],
                         tr(
                             "先读通用规则和本人的工作方式。",
@@ -905,10 +978,11 @@ class Team:
                         *files,
                     ]
                 )
-                + "\n",
+                + "\n" + _personal_notes(personal),
             )
         body = [
             f"# {m['name']} · {m['role']}",
+            approach,
             m["duty"],
             tr(
                 "先读个人技能和本会话的使用偏好.md。",
@@ -952,11 +1026,11 @@ class Team:
                     recovery_line(),
                 ]
             )
-            team = self.get()
+            team = state if state is not None else self.get()
             if m["id"] == "deputy":
                 from deputy import guidance
 
-                body.extend(guidance(self, team))
+                body.extend(guidance(self, team, cached_models=batch is not None))
                 if settings.desktop():
                     body.append(
                         "维护入口见 "
@@ -1018,7 +1092,7 @@ class Team:
                 ),
             ]
         )
-        atomic(cwd / "AGENTS.md", "\n".join(body) + "\n")
+        write(cwd / "AGENTS.md", "\n".join(body) + "\n")
 
     def sync(self, *, profile_mid=None):
         t = self.get()
@@ -1044,15 +1118,16 @@ class Team:
         with self.lock:
             t = self.get()
             m = self.member(t, mid)
-            old = m.copy()
-            fields = {"name", "avatar", "role", "duty", "model", "effort"}
-            if "model" in values and values["model"] != old["model"]:
-                values = self.with_default_effort(values)
-            changed = {k for k in fields if k in values and values[k] != old.get(k)}
+            old = deepcopy(m)
+            values = self.edit_values(t, m, values)
+            changed = {k for k in values if values[k] != old.get(k)}
             if not changed:
                 return
             m.update({k: values[k] for k in changed})
             self.validate(t, m, check_model=bool(changed & {"model", "effort"}))
+            if "kind" in changed:
+                self._switch_kind(t, m, old, changed)
+                return
             # Old clients post the whole form. Only a change to a Codex setting
             # can require a writer; saving a job description never resumes a chat.
             native_change = changed & {"name", "model", "effort"}
@@ -1068,7 +1143,11 @@ class Team:
                         )
                         and c["cid"] not in t["revoked"]
                     ):
-                        self.client(c).update(m, c)
+                        api = self.client(c)
+                        if native_change == {"name"}:
+                            api.rename(m, c)
+                        else:
+                            api.update(m, c)
             if settings.desktop() and changed & {"name", "role", "duty"}:
                 _edit_personal(m, old)
             self.save(t)
@@ -1076,6 +1155,59 @@ class Team:
                 self.sync()
             elif changed & {"role", "duty"}:
                 self.sync(profile_mid=mid)
+
+    def _switch_kind(self, t, member, old, changed):
+        mid = member["id"]
+        history = member.setdefault("kindHistory", {})
+        history.setdefault(member.get("created") or "0001-01-01", old["kind"])
+        history[date.today().isoformat()] = member["kind"]
+        batch = _ProfileFiles()
+        desktop = settings.desktop()
+        if desktop:
+            _edit_personal(member, old, batch=batch)
+            _roster(t, write=batch.stage)
+        chats = []
+        for c in t["chats"].values():
+            if c["cid"] in t["revoked"] or t["members"][c["member"]].get("retired"):
+                continue
+            owner = c["uid"] == "owner"
+            if c["member"] == mid:
+                if not owner and not c.get("verifiedProfile"):
+                    continue
+                if c.get("thread") and (owner or is_guest_enabled()):
+                    chats.append(c)
+            elif not owner or ("name" not in changed and c["member"] != "deputy"):
+                continue
+            self.guide(t["members"][c["member"]], c, state=t, batch=batch)
+        ensure(any(c["uid"] == "owner" for c in chats), "原会话不可用")
+
+        written, touched = [], []
+        try:
+            if changed & {"name", "model", "effort"}:
+                for c in chats:
+                    api = self.client(c)
+                    update = api.update if changed & {"model", "effort"} else api.rename
+                    touched.append((update, c))
+                    update(member, c)
+            batch.install(written)
+            self.save(t)
+        except Exception as exc:
+            # Roll back only our own completed writes. A changed file belongs
+            # to its new writer and must never be overwritten during recovery.
+            uncertain = False
+            for path in reversed(written):
+                try:
+                    batch.restore(path)
+                except Exception:
+                    uncertain = True
+            for update, c in reversed(touched):
+                try:
+                    update(old, c)
+                except Exception:
+                    uncertain = True
+            if uncertain:
+                raise Rejected("调岗回退结果待核，请先检查原会话和个人技能") from exc
+            raise
 
     def bind(self, mid, action, value):
         with self.lock:
@@ -1241,6 +1373,25 @@ class Team:
         return dict(items=items, total=total, page=page, pageSize=page_size)
 
 
+def _personal_notes(path):
+    """Keep an append-only notes section across updates of standalone guides."""
+    marker = "<!-- banzi:personal-notes -->\n"
+    if not path.exists():
+        return marker
+    text = allowed(path.parent, path).read_text("utf8")
+    if marker in text:
+        return marker + text.partition(marker)[2]
+    # Older generated guides ended in the list of absolute business skill paths.
+    match = re.search(r"(?m)^(?:业务技能清单，以本次绑定为准。|Current business skills)\n", text)
+    if match:
+        lines = text[match.end():].splitlines(keepends=True)
+        while lines and Path(lines[0].strip()).is_absolute() and Path(lines[0].strip()).name == "SKILL.md":
+            lines.pop(0)
+        return marker + "".join(lines)
+    ensure(not text.strip(), "个人技能格式无法核对，已保留原文")
+    return marker
+
+
 def _personal(m, cfg):
     """Only desktop installations have a hand-edited, persistent member Skill."""
     cfg = {
@@ -1271,7 +1422,7 @@ def _personal(m, cfg):
     m["collaboration"] = {k: cfg[k] for k in ("when", "output", "check", "input")}
 
 
-def _roster(t):
+def _roster(t, *, write=None):
     p = BASE / "skills/banzi-common/SKILL.md"
     tag = "<!-- members -->"
     roster = []
@@ -1284,7 +1435,7 @@ def _roster(t):
     s = p.read_text("utf8")
     if roster or tag in s:
         section = tag + "\n" + "\n".join(roster) + "\n<!-- /members -->"
-        atomic(
+        (write or atomic)(
             p,
             re.sub(tag + r".*?<!-- /members -->", lambda _: section, s, flags=re.S)
             if tag in s
@@ -1292,9 +1443,31 @@ def _roster(t):
         )
 
 
-def _edit_personal(m, old):
+def _edit_personal(m, old, *, batch=None):
     changed = BASE / "skills" / m["personal"] / "SKILL.md"
-    s = changed.read_text("utf8")
+    s = allowed(BASE / "skills", changed).read_text("utf8")
+    # Personal methods and retrospective examples can quote old names and
+    # types. Only change the declaration and guide in the generated header.
+    if old["kind"] != m["kind"]:
+        common = BASE / "skills" / "banzi-common"
+        allowed(common, common / (m["kind"] + ".md"))
+        end = re.search(r"(?m)^## (?:我的职责与目标|我怎样工作|我的个人做法|我的个人复盘)", s)
+        pos = end.start() if end else len(s)
+        header = s[:pos]
+        for pattern in (
+            r"类型是([牛马])(?=[，。；、,.！!\s]|$)",
+            r"(?<![\w.-])banzi-common/([牛马])\.md(?![\w./\\])",
+        ):
+            found = list(re.finditer(pattern, header))
+            ensure(len(found) == 1 and found[0][1] == old["kind"],
+                   "个人技能类型或路径不唯一，请先核对原资料")
+            a, b = found[0].span(1)
+            header = header[:a] + m["kind"] + header[b:]
+        s = header + s[pos:]
+    notes = re.search(r"(?m)^## (?:我怎样工作|我的个人做法|我的个人复盘)", s)
+    tail = s[notes.start():] if notes else ""
+    if notes:
+        s = s[:notes.start()]
     # Only touch the generated fields, never the member's personal notes.
     def description(row):
         value = row["name"] + "在" + row["role"] + "工作时读取本人的职责、做法与复盘要求。"
@@ -1303,7 +1476,10 @@ def _edit_personal(m, old):
         s = s.replace(description(old), description(m), 1)
     if old["name"] != m["name"]:
         s = s.replace("\n# " + old["name"] + "\n", "\n# " + m["name"] + "\n", 1)
-        s = s.replace("我的名字是" + old["name"] + "。", "我的名字是" + m["name"] + "。", 1)
+        s = re.sub(
+            r"((?:我的|你的)名字是)" + re.escape(old["name"]) + "。",
+            lambda r: r[1] + m["name"] + "。", s, count=1,
+        )
     if old["role"] != m["role"]:
         s = re.sub(
             r"((?:我的|你的)岗位是)[^。]+。",
@@ -1323,4 +1499,4 @@ def _edit_personal(m, old):
             s = s.replace(prefix, new, 1)
         else:
             s = re.sub(r"(?m)^我负责.*?。遇到", lambda _: new, s, count=1)
-    atomic(changed, s)
+    (batch.stage if batch else atomic)(changed, s + tail)

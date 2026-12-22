@@ -15,10 +15,17 @@ Only return a plan for actions listed in the latest appended [Banzi request]. Us
 
 <banzi-plan>{"request":"CURRENT_REQUEST","changes":[{"op":"hire","name":"Atlas","role":"Coordinator","kind":"牛","duty":"Plan delivery and verify the checklist.","skills":["operations"]}]}</banzi-plan>
 
-调岗、改名和更换头像使用 edit，name 为现名。可改字段为 name、role、duty、avatar、model、effort。请勿更改身份、空间编号或凭据。
-For an existing member, address the current name and change only the requested fields.
+调岗、改名和更换头像使用 edit，name 为现名。changes 只填本次明确要求的字段，可选 name、kind、role、duty、avatar、model、effort。只有班长明确要求转换类型时才填 kind，值为“牛”或“马”。改名和调岗本身不改变类型。转换类型时，未指定头像就省略 avatar，由班子自动选用匹配的头像。沿用原成员、对话、空间和已有技能，不要重新招聘。
+
+For an existing member, use edit with their current name. Only include requested fields from name, kind, role, duty, avatar, model and effort in changes. Set kind to 牛 or 马 only when the owner explicitly requests a type change. A new name or role alone does not change the type. Omit avatar to select a matching portrait automatically. Keep the existing member, conversations, space and skill assignments.
 
 <banzi-plan>{"request":"CURRENT_REQUEST","changes":[{"op":"edit","name":"Atlas","changes":{"role":"Lead","duty":"Coordinate delivery and check milestones."}}]}</banzi-plan>
+
+班长同时要求改名、转换类型和绑定技能时，先用原名 edit，再用新名 bind。本轮 actions 必须同时允许 edit 和 bind。原有技能无需重复绑定。
+
+If the owner also requests a rename and a new skill, edit the original name first, then bind the skill using the new name. Both edit and bind must be authorized in the same request. Skip skills the member already has.
+
+<banzi-plan>{"request":"CURRENT_REQUEST","changes":[{"op":"edit","name":"Atlas","changes":{"name":"Nova","kind":"马"}},{"op":"bind","name":"Nova","skill":"brief"}]}</banzi-plan>
 
 班子会核验 Codex 会话和固定 Ego 空间，并将结果返回原入口。班长可直接使用网页。如需飞书，再到成员名片扫码绑定。平台授权及站点登录需分别核实。新建失败可用相同姓名和岗位重试，禁止新建重复账号。
 Banzi verifies the Codex thread and assigned Ego space. The owner can work directly in the web app. Feishu is optional and can be linked from an agent's profile. Check provider authorization and site sign-in separately. Retry an interrupted hire with the same details.

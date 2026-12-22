@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.31 | 用模拟成员验证牛马类型切换、改名后绑定、权限拒绝、个人经验保留、复盘周期及写入失败回退。 |
 | 班子 Banzi 0.2.0-alpha.30 | 用模拟清单验证启动和使用前检查、并发补建、编号变化、重名及回执不明时停止。 |
 | 班子 Banzi 0.2.0-alpha.29 | 验证 Ego 直连、班友会话工具更新和授权隔离。 |
 | 班子 Banzi 0.2.0-alpha.28 | 验证会话目录迁移后的原会话核验、权限隔离和待处理附件状态。 |
@@ -50,6 +51,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.31** uses synthetic members to check type changes, skill assignment after a rename, access controls, preserved notes, review periods and rollback on write failure.
 
 **Banzi 0.2.0-alpha.30** uses synthetic inventories to check startup and on-demand recovery, concurrent requests, changed IDs, duplicate names and uncertain creation results.
 
