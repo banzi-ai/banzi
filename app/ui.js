@@ -11,6 +11,21 @@ function resumeView(){
 document.addEventListener('visibilitychange',resumeView);
 globalThis.addEventListener?.('focus',resumeView);
 const drafts=new Map();
+// Only paged, server-identified chats may reuse a recent first page. Keep raw
+// rows in this logged-in tab, never DOM nodes, credentials or persistent data.
+const latestCount=16,olderCount=40,recentPages=new Map();
+function rememberPage(key,page){
+ if(!key)return;
+ recentPages.delete(key);
+ if(!page.items.length||page.items.length>latestCount||JSON.stringify(page).length>512*1024)return;
+ recentPages.set(key,{page,at:Date.now()});
+ if(recentPages.size>12)recentPages.delete(recentPages.keys().next().value)
+}
+function recentPage(key){
+ const cached=recentPages.get(key);
+ if(cached&&Date.now()>=cached.at&&Date.now()-cached.at<120000)return cached.page;
+ recentPages.delete(key)
+}
 document.addEventListener('paste',e=>pasteToChat?.(e));
 const el=(tag,txt,cls)=>{let x=document.createElement(tag);if(txt!=null)display(x,txt);if(cls)x.className=cls;return x};
 const safe=f=>async(...args)=>{try{await f(...args)}catch(e){toast(errorLabel(e))}};
@@ -68,8 +83,10 @@ function updateSettings(){
  }).catch(()=>{/* The settings form remains usable while the service reconnects. */})
 }
 const error=async r=>{if(!r.ok)throw Object.assign(Error((await r.json()).error||'未能完成操作'),{status:r.status});return r};
-async function api(name,x={}){
- let r=await error(await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Banzi':token},body:JSON.stringify(x)}));
+async function api(name,x={},signal){
+ const response=await fetch('/api/'+name,{method:'POST',headers:{'Content-Type':'application/json','X-Banzi':token},body:JSON.stringify(x),signal});
+ if(response.status===401||response.status===403)recentPages.clear();
+ let r=await error(response);
  return name==='file'?r.blob():r.json();
 }
 function avatar(id,cls){
@@ -132,6 +149,7 @@ display($('#language'),msg('语言'),'title');
 setLanguage(localPreference()||(/^zh/i.test(navigator.language)?'zh':'en'));
 const sign=$('#sign'),code=$('#code'),loginError=$('#login-error');
 async function login(){
+ recentPages.clear();
  sign.disabled=true;loginError.hidden=true;
  try{
   let r=await api('check');
@@ -189,7 +207,8 @@ async function syncMembers(){
  rosterRequest=v;
  try{
   const next=await api('members');
-  if(v!==version||blocked()||next.role!=='owner'||!next.rows.some(r=>r.id===mid))return;
+  if(v!==version||blocked())return;
+  if(next.role!=='owner'||!next.rows.some(r=>r.id===mid)){recentPages.clear();return}
   const signature=rows=>JSON.stringify(rows.map(r=>[r.id,r.name,r.role,r.kind,r.avatar]));
   const changed=signature(next.rows)!==signature(data.rows);
   const settingsChanged=validSetting(data.autoUpdate)!==validSetting(next.autoUpdate)||data.desktop!==next.desktop||data.demo!==next.demo;
@@ -397,7 +416,10 @@ function chat(m,v){
  drafts.set(id,draft);
  area.value=draft.text;area.oninput=()=>{draft.text=area.value};
  draft.area=area;
- disposeView=()=>{draft.text=area.value;delete draft.area;delete draft.redraw};
+ disposeView=()=>{
+  draft.text=area.value;delete draft.area;delete draft.redraw;
+  cancelHistory();menuRequest?.abort()
+ };
  const selector=box('conversation-picker'),note=el('span'),returnMine=button(msg('回到我的会话'),()=>choose(''),'minor');
  const editName=button(msg('备注名'),()=>{
   const row=entries.find(x=>x.key===selected);
@@ -407,7 +429,7 @@ function chat(m,v){
   const save=button(msg('保存'),async()=>{
    if(save.disabled||version!==v||row.key!==selected)return;
    save.disabled=true;
-   try{await api('view-name',{mid:id,conversation:row.key,name:field.value.trim()});dialog.close();await users()}
+   try{await api('view-name',{mid:id,conversation:row.key,name:field.value.trim()});dialog.close();await users(true)}
    catch(e){display(err,errorLabel(e))}finally{save.disabled=false}
   },'cta');
   field.onkeydown=e=>{if(!e.isComposing&&e.key==='Enter')save.click()};
@@ -416,9 +438,26 @@ function chat(m,v){
   dialog.showModal();field.focus()
  },'edit-alias');
  const reading=box('reading',box('viewer-label',note,editName),returnMine);
+ const syncing=el('small',null,'history-sync');
+ syncing.setAttribute('role','status');syncing.hidden=true;
  reading.hidden=true;note.setAttribute('aria-live','polite');
- const pageSize=40;
  let feed=null,pending=null,selected='',generation=0,menuVersion='',menuTime=0;
+ let ownerKey=m.ownerChatKey||'',menuRequest,loadingMenu=false;
+ const controller=()=>typeof AbortController==='function'?new AbortController():null;
+ const pageKey=(key=selected)=>data.role==='owner'&&(key||ownerKey)
+  ?JSON.stringify([id,key?'viewer':'owner',key||ownerKey]):'';
+ function cancelHistory(){
+  pending?.controller?.abort();pending=null;
+  feed?.paging?.abort()
+ }
+ function ownerChanged(key,withPage=false){
+  if(key===ownerKey)return;
+  recentPages.delete(pageKey(''));
+  m.ownerChatKey=ownerKey=key;
+  if(selected)return;
+  if(withPage)feed=null;
+  else openFeed()
+ }
  let entries=[{key:'',name:'班长',mine:true,state:''}];
  const label=x=>x.mine?msg('班长（我）'):()=>x.label()+(x.state?' · '+valueOfLabel(statusLabel(x.state)):'');
  function menu(){
@@ -438,11 +477,12 @@ function chat(m,v){
   display(note,selectedRow?msg('只读查看 · {0} 与 {1} 的会话',selectedRow.label,m.name):msg('当前会话已变更，请重新选择'));
   editName.hidden=!selectedRow||selectedRow.mine;
  }
- async function users(){
-  if(v!==version)return;
-  const epoch=++menuTime;
+ async function users(force=false){
+  if(v!==version||document.hidden||(loadingMenu&&force!==true))return;
+  menuRequest?.abort();menuRequest=controller();loadingMenu=true;
+  const epoch=++menuTime,startedOn=ownerKey;
   try{
-   const {items}=await api('conversations',{mid:id});
+   const {items}=await api('conversations',{mid:id},menuRequest?.signal);
    if(v!==version||epoch!==menuTime||JSON.stringify(items)===menuVersion)return;
    menuVersion=JSON.stringify(items);
    const counts=new Map(),shown=new Map();
@@ -451,21 +491,23 @@ function chat(m,v){
     const name=x.alias||x.name,n=(shown.get(name)||0)+1;shown.set(name,n);
     return {...x,label:()=>(x.alias||valueOfLabel(userLabel(x.name)))+(counts.get(name)>1?' · '+n:'')}
    });
+   const mine=entries.find(x=>x.mine);
+   if(mine?.ownerChatKey&&startedOn===ownerKey)ownerChanged(mine.ownerChatKey);
    if(!entries.some(x=>x.key===selected)){
-    generation++;feed=null;log.replaceChildren(el('p',msg('会话已变更，请重新选择。'),'empty'))
+    recentPages.delete(pageKey());
+    cancelHistory();generation++;feed=null;syncing.hidden=true;log.replaceChildren(el('p',msg('会话已变更，请重新选择。'),'empty'))
    }
    menu()
   }catch(e){
    if(v===version&&epoch===menuTime&&!menuVersion)
     selector.replaceChildren(button(msg('重新加载会话对象'),users,'minor'))
-  }
+  }finally{if(epoch===menuTime){loadingMenu=false;menuRequest=null}}
  }
  function choose(k){
   if(v!==version||selected===k||!entries.some(x=>x.key===k))return;
-  selected=k;generation++;feed=null;
+  selected=k;
   toggleComposer();
-  log.replaceChildren(el('p',msg('正在加载会话…'),'empty'));
-  menu();update()
+  menu();openFeed()
  }
  display(area,msg('给{0}发消息…',m.name),'placeholder');file.type='file';file.multiple=true;file.hidden=true;
  async function download(path,mine){
@@ -499,8 +541,8 @@ function chat(m,v){
   return d
  }
  // Older servers send the entire list. Slice before rendering or comparing it.
- function localPage(items,end=items.length){
-  const start=Math.max(0,end-pageSize);
+ function localPage(items,end=items.length,count=latestCount){
+  const start=Math.max(0,end-count);
   return {items:items.slice(start,end).map((x,i)=>({...x,key:start+i})),next:start}
  }
  function segment(next){
@@ -511,23 +553,43 @@ function chat(m,v){
   log.append(part.more,part.older,part.latest);
   return part
  }
- function historyError(e){
-  if(!feed||e.status===403){
-   feed=null;
-   log.replaceChildren(el('p',errorLabel(e),'empty'))
+ function openFeed(){
+  if(v!==version)return;
+  cancelHistory();generation++;feed=null;
+  const cached=recentPage(pageKey());
+  syncing.hidden=!cached;
+  if(cached){
+   display(syncing,msg('正在同步最新消息…'));
+   showLatest(cached)
   }
-  if(e.status===403)users()
+  else{
+   const loading=el('p',msg('正在加载会话…'),'empty');
+   loading.setAttribute('role','status');log.replaceChildren(loading)
+  }
+  update()
+ }
+ function historyError(e){
+  if(!feed||e.status===401||e.status===403){
+   syncing.hidden=true;
+   feed=null;
+   const error=box('empty',el('p',errorLabel(e)),button(msg('重试'),openFeed,'minor'));
+   error.setAttribute('role','status');
+   log.replaceChildren(error)
+  }else if(!syncing.hidden)display(syncing,msg('暂时显示上次的消息，正在重试…'));
+  if(e.status===403)users(true)
  }
  async function earlier(part){
   if(v!==version||!feed||feed.busy||!part.next)return;
-  pending=null;
+  cancelHistory();
   const active=feed;
   active.busy=part.more.disabled=true;
+  active.paging=controller();
   display(part.more,msg('正在加载…'));
   try{
-   const {items,next}=active.local?localPage(active.local,part.next):
-    await api('history',{mid:id,conversation:selected,pageSize,before:part.next});
+   const {items,next,ownerChatKey}=active.local?localPage(active.local,part.next,olderCount):
+    await api('history',{mid:id,conversation:selected,pageSize:olderCount,before:part.next},active.paging?.signal);
    if(v!==version||active!==feed)return;
+   if(!selected&&ownerChatKey&&ownerChatKey!==ownerKey)return ownerChanged(ownerChatKey);
    // If the service rolled back during paging, let the next poll switch formats.
    if(!active.local&&typeof next!=='string')return;
    const rows=items.filter(x=>!active.seen.has(x.key));
@@ -542,8 +604,9 @@ function chat(m,v){
    log.scrollTop=top+log.scrollHeight-height
   }catch(e){
    if(v!==version||active!==feed)return;
-   if(e.status===403)historyError(e);else toast(errorLabel(e))
+   if(e.status===403||e.status===401)historyError(e);else toast(errorLabel(e))
   }finally{
+   active.paging=null;
    active.busy=part.more.disabled=false;
    display(part.more,msg('加载更早消息'))
   }
@@ -552,25 +615,53 @@ function chat(m,v){
   if(feed?.first?.next&&log.scrollTop<=2&&log.scrollHeight>log.clientHeight)earlier(feed.first)
  };
  async function update(afterPost=false){
-  if(version!==v||feed?.busy||!entries.some(x=>x.key===selected))return;
+  if(version!==v||feed?.busy||document.hidden||!entries.some(x=>x.key===selected))return;
   // Focus, visibility and timer events can arrive while a slow response is in flight.
   if(pending?.generation===generation){
    if(afterPost)pending.again=true;
    return
   }
-  const conversation=selected,request=pending={generation};
+  const conversation=selected,request=pending={generation,controller:controller()};
   const live=()=>v===version&&request.generation===generation&&pending===request;
+  const timeout=request.controller&&setTimeout(()=>request.controller.abort(),30000);
   try{
-   const query={mid:id,conversation,pageSize};
+   const query={mid:id,conversation,pageSize:latestCount};
    if(feed?.revision)query.known=feed.revision;
-   const result=await api('history',query);
-   if(!live()||result.unchanged)return;
+   const result=await api('history',query,request.controller?.signal);
+   if(!live())return;
+   syncing.hidden=true;
+   if(!conversation&&result.ownerChatKey&&result.ownerChatKey!==ownerKey){
+    if(result.unchanged)return ownerChanged(result.ownerChatKey);
+    ownerChanged(result.ownerChatKey,true)
+   }
+   const key=pageKey();
+   if(result.unchanged){
+    const recent=recentPages.get(key);
+    if(recent&&recent.page.revision===feed?.revision)recent.at=Date.now();
+    return
+   }
+   const previous=feed?.signature;
+   showLatest(result);
+   if(typeof result.next!=='string')recentPages.delete(key);
+   else if(previous!==feed.signature||!recentPages.has(key))
+    rememberPage(key,{items:result.items,next:result.next,revision:result.revision});
+   if(id==='deputy'&&!conversation&&result.items.length&&previous!==feed.signature)syncMembers()
+  }catch(e){
+   if(live())historyError(e.name==='AbortError'?Error('会话加载超时'):e)
+  }finally{
+   clearTimeout(timeout);
+   if(pending===request){
+    pending=null;
+    if(request.again&&request.generation===generation)update()
+   }
+  }
+ }
+ function showLatest(result){
    const local=typeof result.next==='string'?null:result.items;
    const {items,next}=local?localPage(local):result;
    const revision=result.revision||'';
    const signature=revision||JSON.stringify(items);
    if(feed?.signature===signature&&!!feed.local===!!local){feed.local=local;return}
-   if(id==='deputy'&&!conversation&&items.length)syncMembers();
    const scroll=!feed||log.scrollHeight-log.scrollTop-log.clientHeight<95;
    if(!feed||!items.length||!feed.head.length||(!next&&feed.expanded)||
       !!feed.local!==!!local||(local&&local.length<feed.local.length)){
@@ -604,14 +695,6 @@ function chat(m,v){
    });
    feed.part.latest.replaceChildren(...feed.head.map(row=>row.node));
    if(scroll)log.scrollTop=log.scrollHeight
-  }catch(e){
-   if(live())historyError(e)
-  }finally{
-   if(pending===request){
-    pending=null;
-    if(request.again&&request.generation===generation)update()
-   }
-  }
  }
  const activeDraft=()=>v===version&&tab===0&&mid===id&&data.role==='owner'&&!selected&&!composer.hidden&&!dialog.open;
  const drop=item=>{const i=files.indexOf(item);if(i>=0)files.splice(i,1)};
@@ -727,10 +810,11 @@ function chat(m,v){
  }
  toggleComposer();
  const head=box('head chat-head',who(m),selector);
- work.append(head,log,composer,reading);
+ work.append(head,syncing,log,composer,reading);
  applyRoster=member=>{
   const changed=['name','role','kind','avatar','duty'].some(k=>member[k]!==m[k]);
   m=member;
+  ownerChanged(m.ownerChatKey||'');
   if(!changed)return;
   head.replaceChildren(who(m),selector);
   display(area,msg('给{0}发消息…',m.name),'placeholder');
@@ -738,8 +822,10 @@ function chat(m,v){
   if(feed&&!feed.head.length)log.replaceChildren(welcome())
  };
  selector.append(el('small',msg('正在加载会话对象…')));
- resumeChat=()=>{users();update()};
- (function loop(){if(v===version){update();setTimeout(loop,2800)}})();
+ resumeChat=()=>{update();users()};
+ openFeed();
+ function loop(){if(v===version){update();setTimeout(loop,2800)}}
+ setTimeout(loop,2800);
  (async function menuLoop(){await users();if(v===version)setTimeout(menuLoop,15000)})()
 }
 function promptBox(title,field,run,ok=msg('确定')){
@@ -845,7 +931,9 @@ function card(m,v){
  };
  const sharing=el('p',msg('应用可见范围内通过飞书核验的班友可通过单聊发起任务，班长可查看这些会话。请确认应用的可见范围。'),'sharing-note');
  if(data.guests&&!data.demo&&data.role==='owner')conn.append(sharing);
- conn.append(status,actions);wrap.append(b,conn);
+ const warning=el('p',null,'form-error');
+ warning.setAttribute('role','status');warning.hidden=true;
+ conn.append(status,warning,actions);wrap.append(b,conn);
  work.append(wrap);
  if(data.demo){display(status,msg('模拟连接'));actions.append(chatButton);return}
  if(data.role!=='owner')return;
@@ -922,6 +1010,8 @@ function card(m,v){
   const waiting=x.waiting&&!x.pending&&!x.bound;
   display(status,!x.bound&&!x.waiting&&!x.pending&&x.state==='未绑定'
    ?msg('网页可直接使用。需要在飞书收发消息时，再绑定应用。'):statusLabel(x.state));
+  warning.textContent=typeof x.mediaWarning==='string'?x.mediaWarning.trim():'';
+  warning.hidden=!warning.textContent;
   sharing.hidden=!!x.bound;
   if(waiting){
    display(hint,x.qr?msg('请用飞书扫码绑定「{0}」',m.name):msg('正在获取{0}的二维码…',m.name));

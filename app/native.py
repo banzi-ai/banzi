@@ -8,7 +8,7 @@ import subprocess
 import threading
 import tomllib
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from queue import Empty, Queue
 
@@ -334,6 +334,7 @@ class _Connection:
         self.lock = threading.RLock()
         self.start_lock = threading.RLock()
         self.shared_reader = False
+        self._history = threading.local()
         self.executable = None
         self.wait = {}
         self.proc = None
@@ -631,16 +632,29 @@ class _Connection:
             self._wait_closed(p)
         self.wake.set()
 
+    @contextmanager
+    def history_process(self):
+        # Pin only this caller. The general reader can also serve unrelated
+        # requests while delivery polls use a short page.
+        self._history.process = None
+        try:
+            yield
+        finally:
+            del self._history.process
+
     def call(self, method, **params):
         # Reserve the connection before another caller can rotate it.
         # Never hold either lock while waiting for a protocol response.
         with self.start_lock:
-            if method != "initialize":
+            expected = getattr(self._history, "process", None)
+            if method != "initialize" and expected is None:
                 self.start()
             with self.lock:
                 proc = self.proc
-                if proc is None:
+                if proc is None or (expected is not None and proc is not expected):
                     raise Unknown(tr("Codex 连接中断", "Codex connection interrupted."))
+                if method == "thread/read" and hasattr(self._history, "process"):
+                    self._history.process = proc
                 uid = uuid.uuid4().hex
                 self.wait[uid] = q = Queue()
         try:
@@ -975,6 +989,10 @@ class Native:
         self.writers = {}
         self.gates = {}
         self.lock = threading.Lock()
+        self._history_gate = threading.Condition()
+        self._history_free = []
+        self._history_active = 0
+        self._history_closed = False
 
     def _connect(self):
         return _Connection(self.root, self.guest, self.profile)
@@ -1069,57 +1087,206 @@ class Native:
                 self._release(tid, api)
             return t
 
-    def history_revision(self, c):
-        """Only a verified, idle thread with a persisted items revision is reusable."""
+    @property
+    def history_busy(self):
+        with self._history_gate:
+            return bool(self._history_active)
+
+    @contextmanager
+    def _history_slot(self):
+        # A large thread/read on the general reader can hold up unrelated
+        # pages. Reuse a hot reader, with one extra slot for overlapping reads.
+        # An injected transport owns its own connection lifecycle.
+        if not isinstance(self.reader, _Connection):
+            yield self.reader
+            return
+        with self._history_gate:
+            self._history_gate.wait_for(
+                lambda: self._history_closed or self._history_active < 2
+            )
+            if self._history_closed:
+                raise Unknown(tr("Codex 连接中断", "Codex connection interrupted."))
+            api = self._history_free.pop() if self._history_free else self._connect()
+            api.shared_reader = True
+            self._history_active += 1
+        try:
+            yield api
+        finally:
+            with self._history_gate:
+                self._history_free.append(api)
+                self._history_active -= 1
+                self._history_gate.notify_all()
+
+    @contextmanager
+    def _history_scope(self, c, *, delivery=False):
         tid = c["thread"]
+        # A second request for the same thread must not occupy a free
+        # reader while waiting for the first. Writers never need a slot.
         with self._gate(tid):
-            api = self.writers.get(tid, self.reader)
-            meta = api.read(c, False)
-            if tid in self.writers or meta.get("status", {}).get("type") not in ("idle", "notLoaded"):
+            writer = self.writers.get(tid)
+            slot = nullcontext(writer or self.reader) if writer or delivery else self._history_slot()
+            with slot as api:
+                # turns/list lacks cwd/project. Always verify the same thread
+                # and app-server process, including for unchanged responses.
+                scope = api.history_process() if isinstance(api, _Connection) else nullcontext()
+                with scope:
+                    yield api, api.read(c, False)
+
+    @staticmethod
+    def _history_status(meta):
+        status = meta.get("status")
+        return status.get("type") if isinstance(status, dict) else None
+
+    def _history_stamp(self, api, tid, meta):
+        """Only a verified, idle thread with a persisted items revision is reusable."""
+        if tid in self.writers or self._history_status(meta) not in ("idle", "notLoaded"):
+            return None, None
+        try:
+            page = api.call(
+                "thread/turns/list", threadId=tid, limit=1,
+                sortDirection="desc", itemsView="notLoaded",
+            )
+        except Busy:
+            raise
+        except Rejected:
+            return None, None
+        if not isinstance(page, dict) or not page.get("itemsRevision"):
+            return None, None
+        head = page.get("data")
+        if not isinstance(head, list) or len(head) > 1:
+            return None, None
+        if head and (not isinstance(head[0], dict) or not head[0].get("id")
+                     or head[0].get("status") != "completed"):
+            return None, None
+        return key(page["itemsRevision"], meta.get("updatedAt"), head), head
+
+    def history_revision(self, c):
+        with self._history_scope(c) as (api, meta):
+            return self._history_stamp(api, c["thread"], meta)[0]
+
+    def history_contains(self, c, turn_ids):
+        """Prove older job references without requesting any turn items."""
+        if not turn_ids or isinstance(turn_ids, str):
+            return False
+        missing = set()
+        for tid in turn_ids:
+            if not isinstance(tid, str) or not tid.strip():
+                return False
+            missing.add(tid)
+            if len(missing) > 500:
+                return False
+        if not missing:
+            return False
+        with self._history_scope(c) as (api, _):
+            cursor, seen = None, set()
+            for _ in range(5):
+                try:
+                    page = api.call(
+                        "thread/turns/list", threadId=c["thread"], cursor=cursor,
+                        limit=100, sortDirection="desc", itemsView="notLoaded",
+                    )
+                except Rejected:
+                    return False
+                rows = page.get("data") if isinstance(page, dict) else None
+                if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
+                    return False
+                for row in rows:
+                    if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                            or not row["id"] or row.get("itemsView", "notLoaded") != "notLoaded"
+                            or row.get("items")):
+                        return False
+                    missing.discard(row["id"])
+                if not missing:
+                    return True
+                cursor = page.get("nextCursor")
+                if not isinstance(cursor, str) or not cursor or cursor in seen:
+                    return False
+                seen.add(cursor)
+        return False
+
+    @staticmethod
+    def _history_page(api, tid, cursor, limit):
+        try:
+            page = api.call(
+                "thread/turns/list", threadId=tid, cursor=cursor, limit=limit,
+                sortDirection="desc", itemsView="full",
+            )
+        except Busy:
+            raise
+        except Rejected:
+            # Older app servers need a full read, with its own scope checks.
+            return None
+        if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+            return None
+        if any(
+            not isinstance(t, dict) or t.get("itemsView", "full") != "full"
+            or not isinstance(t.get("items"), list) for t in page["data"]
+        ):
+            return None
+        return page
+
+    def history_head(self, c, *, limit=21):
+        """Get a first page and the same stamp used by history_revision."""
+        tid = c["thread"]
+        with self._history_scope(c) as (api, meta):
+            revision, head = self._history_stamp(api, tid, meta)
+            page = self._history_page(api, tid, None, limit)
+            if page is None:
                 return None
-            try:
-                page = api.call(
-                    "thread/turns/list", threadId=tid, limit=1,
-                    sortDirection="desc", itemsView="notLoaded",
-                )
-            except Busy:
-                raise
-            except Rejected:
-                return None
-            if not isinstance(page, dict) or not page.get("itemsRevision"):
-                return None
-            head = page.get("data") or []
-            if head and head[0].get("status") != "completed":
-                return None
-            return key(page["itemsRevision"], meta.get("updatedAt"), head)
+            # itemsRevision differs between full and notLoaded. Never cache
+            # a page if the newest turn changed between the two calls.
+            def identity(rows):
+                return [(t.get("id"), t.get("status"), t.get("completedAt")) for t in rows[:1]]
+
+            if head is not None and identity(page["data"]) != identity(head):
+                revision = None
+            return dict(page, revision=revision)
 
     def history_turns(self, c, *, cursor=None, limit=21):
         """Read-only, newest first. Never resume or release a writer on a partial page."""
+        with self._history_scope(c) as (api, _):
+            return self._history_page(api, c["thread"], cursor, limit)
+
+    def delivery_turns(self, c, jobs):
+        """Use a short page only when it proves every pending turn by ID."""
         tid = c["thread"]
+        jobs = list(jobs)
+        if not jobs or any(
+            not isinstance(j.get("turn"), str) or not j["turn"]
+            or j.get("thread", tid) != tid for j in jobs
+        ):
+            return self.read(c)["turns"]
+        ids = {j["turn"] for j in jobs}
+        if len(ids) > 5:
+            return self.read(c)["turns"]
         with self._gate(tid):
-            api = self.writers.get(tid, self.reader)
-            # turns/list lacks cwd/project, so verify against the very same
-            # connection before reading *any* items, including on cache hits.
-            api.read(c, False)
-            try:
-                page = api.call(
-                    "thread/turns/list", threadId=tid, cursor=cursor, limit=limit,
-                    sortDirection="desc", itemsView="full",
-                )
-            except Busy:
-                raise
-            except Rejected:
-                # Older app servers do not implement turns/list. A full read
-                # still checks the original thread, project and working directory.
-                return None
-            if not isinstance(page, dict) or not isinstance(page.get("data"), list):
-                return None
-            if any(
-                t.get("itemsView", "full") != "full" or not isinstance(t.get("items"), list)
-                for t in page["data"]
-            ):
-                return None
-            return page
+            with self._history_scope(c, delivery=True) as (api, meta):
+                state = self._history_status(meta)
+                writer = tid in self.writers
+                # Only a full read may prove the writer can be released.
+                if state == "active" or (not writer and state in ("idle", "notLoaded")):
+                    page = self._history_page(api, tid, None, min(5, len(ids) + 1))
+                    if page and self._delivery_matches(page["data"], ids, state):
+                        if not writer or not api.turn or api.turn == page["data"][0]["id"]:
+                            return list(reversed(page["data"]))
+            return self.read(c)["turns"]
+
+    @staticmethod
+    def _delivery_matches(turns, ids, state):
+        if not turns or len(turns) > 5 or any(
+            not isinstance(t.get("id"), str) or not t["id"]
+            or t.get("status") not in ("completed", "failed", "interrupted", "inProgress")
+            for t in turns
+        ):
+            return False
+        found = {t["id"] for t in turns}
+        if len(found) != len(turns) or not ids.issubset(found):
+            return False
+        # A desktop writer may look interrupted on another process while
+        # the thread itself is notLoaded. Only the newest turn can be live.
+        if any(in_progress(t) for t in turns[1:]):
+            return False
+        return state == "notLoaded" or (state == "active") == in_progress(turns[0])
 
     def _watch(self, c, api):
         # Delivery, revocation and the message queue may stop polling independently.
@@ -1317,6 +1484,13 @@ class Native:
                     api.close()
 
     def close(self):
+        with self._history_gate:
+            self._history_closed = True
+            self._history_gate.notify_all()
+            self._history_gate.wait_for(lambda: not self._history_active)
+            readers, self._history_free = self._history_free, []
+        for reader in readers:
+            reader.close()
         for tid in list(self.writers):
             with self._gate(tid):
                 if tid in self.writers:

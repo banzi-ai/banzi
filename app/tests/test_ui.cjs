@@ -61,7 +61,7 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
     model:'local',effort:'medium',feishu:{state:bound?'已连接':'未绑定',bound}
   };
   const rows=[first];
-  const fetch=async (url,{body,headers})=>{
+  const fetch=async (url,{body,headers,signal})=>{
     if(url==='/upload'){
       calls.push([url,{name:decodeURIComponent(headers['X-Name']),mid:headers['X-Member']}]);
       return {ok:true,json:async()=>({file:'demo/'+body.name})}
@@ -74,8 +74,8 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
         case '/api/check':return {role,demo,links,language,version:typeof version==='function'?version():version};
         case '/api/login':signedIn=true;return {token:'fake-token'};
         case '/api/members':return {role,demo,links,rows,guests,skills,skillHints,models,avatars,...members?.()};
-        case '/api/conversations':return {items:conversations||[{key:'',mine:true,name:'班长',state:''}]};
-        case '/api/history':return historyPage?historyPage(args):{items:history?history(args):[{mine:true,text:'保存',state:'排队',files:[]}]};
+        case '/api/conversations':return typeof conversations==='function'?conversations(args,signal):{items:conversations||[{key:'',mine:true,name:'班长',state:''}]};
+        case '/api/history':return historyPage?historyPage(args,signal):{items:history?history(args):[{mine:true,text:'保存',state:'排队',files:[]}]};
         case '/api/auto-update':return autoUpdate(args);
         case '/api/summary':return summary?summary(args):{users:[{name:'班长',key:'owner'}],items:[{date:'2026-01-01',kind:'任务',member:'deputy',text:'保存'}]};
         case '/api/bind':first.feishu=qr;return {};
@@ -89,7 +89,7 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
     return {ok:true,json:async()=>structuredClone(await result)};
   };
   const c=vm.createContext({
-    navigator:{language:'zh-CN'},document,crypto,fetch,URL,sessionStorage:{},
+    navigator:{language:'zh-CN'},document,crypto,fetch,URL,AbortController,sessionStorage:{},
     setTimeout(fn,ms){timers.set(fn,ms);return fn},clearTimeout(fn){timers.delete(fn)},
     localStorage:{getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v)}
   });
@@ -823,7 +823,7 @@ test('slow requests coalesce across focus and timers without blocking a new conv
   const pending=[];
   const {nodes:n,tick,events,calls}=await fixture({conversations,historyPage:x=>{
     if(!x.conversation)return new Promise(resolve=>pending.push(resolve));
-    return pageOf(messages(40,60),x)
+    return pageOf(messages(16,60),x)
   }});
   await n['#sign'].click();
   const work=n['#work'],log=work.querySelector('.log');
@@ -847,6 +847,147 @@ function pageOf(rows,{pageSize,before,known}){
   if(known===revision)return {unchanged:true,revision};
   return {items:rows.slice(first,end),next:first?'p'+first:'',revision}
 }
+test('an initial history request paints immediately, independently of the picker and retries',async()=>{
+  let tries=0,finish,menuCalls=0;
+  const f=await fixture({
+    conversations:()=>{menuCalls++;return new Promise(()=>{})},
+    historyPage:x=>{
+      if(!tries++)return new Promise((_,reject)=>{finish=reject});
+      return pageOf(messages(1),x)
+    }
+  });
+  await f.nodes['#sign'].click();
+  const log=f.nodes['#work'].querySelector('.log');
+  assert.ok(log.all().some(e=>e.attrs.role==='status'&&e.textContent==='正在加载会话…'));
+  f.events.visibilitychange();await f.tick(2800);
+  assert.equal(tries,1);assert.equal(menuCalls,1);
+  finish(Error('Test offline'));await flush();
+  await log.button('重试').click();
+  assert.equal(bubbles(log)[0].textContent,'row 0');
+  f.c.document.hidden=true;
+  await f.tick(2800);await f.tick(15000);
+  assert.equal(tries,2);assert.equal(menuCalls,1)
+});
+
+test('a stalled first request times out with a localized retry instead of an empty pane',async()=>{
+  let stalled=true;
+  const {nodes:n,tick}=await fixture({language:'en',historyPage:(x,signal)=>{
+    if(stalled)return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(signal.reason)));
+    return pageOf(messages(2),x)
+  }});
+  await n['#sign'].click();
+  const log=n['#work'].querySelector('.log');
+  await tick(30000);
+  assert.ok(log.all().some(e=>e.textContent==='Chat loading timed out.'));
+  stalled=false;await log.button('Retry').click();
+  assert.equal(bubbles(log).length,2)
+});
+
+test('returning to a chat reuses only that member’s latest page and verifies its revision',async()=>{
+  const deferred=[];
+  const {nodes:n,rows,calls,memory,c}=await fixture({
+    historyPage:(x,signal)=>x.mid!=='deputy'||x.known
+      ?new Promise(resolve=>deferred.push({signal,resolve})):pageOf(messages(60),x)
+  });
+  rows[0].ownerChatKey='first';
+  rows.push({...rows[0],name:'Second',id:'second',ownerChatKey:'second'});
+  await n['#sign'].click();
+  const people=n['#people'],log=()=>n['#work'].querySelector('.log');
+  await log().button('加载更早消息').click();
+  assert.equal(bubbles(log()).length,56);
+  await log().button('加载更早消息').click();
+  assert.equal(bubbles(log()).length,60);
+  await people.children[1].click();assert.equal(bubbles(log()).length,0);
+  await people.children[0].click();
+  assert.ok(deferred[0].signal.aborted);
+  assert.equal(bubbles(log()).length,16);
+  assert.equal(bubbles(log())[0].textContent,'row 44');
+  assert.equal(calls.filter(([url])=>url==='/api/history').at(-1)[1].known,'r60');
+  assert.ok(!JSON.stringify([...memory,...Object.entries(c.sessionStorage)]).includes('row '));
+  deferred[0].resolve({items:messages(1,999),next:'',revision:'other'});await flush();
+  assert.equal(bubbles(log()).at(-1).textContent,'row 59');
+  deferred[1].resolve({items:messages(1,61),next:'',revision:'new'});await flush();
+  assert.equal(bubbles(log()).at(-1).textContent,'row 61')
+});
+
+test('same-named guests never share cached history, and their attachments stay read-only',async()=>{
+  const conversations=[{key:'',mine:true,name:'班长'},{key:'a',name:'Taylor'},{key:'b',name:'Taylor'}];
+  const {nodes:n,rows}=await fixture({conversations,historyPage:x=>{
+    if(x.known||x.conversation==='b')return new Promise(()=>{});
+    return {items:[{text:x.conversation||'owner',key:'row',files:['file/demo.pdf']}],next:'',revision:'rev'}
+  }});
+  rows[0].ownerChatKey='mine';
+  await n['#sign'].click();
+  const work=n['#work'],log=work.querySelector('.log');
+  await work.button('Taylor · 1').click();
+  await work.button('Taylor · 2').click();
+  assert.equal(bubbles(log).length,0);
+  await work.button('Taylor · 1').click();
+  assert.equal(bubbles(log)[0].textContent,'a');
+  assert.ok(!log.button('↓ demo.pdf'));
+  assert.ok(work.querySelector('.composer').hidden);
+  await work.button('回到我的会话').click();
+  assert.equal(bubbles(log)[0].textContent,'owner');
+  assert.ok(log.button('↓ demo.pdf'))
+});
+
+test('a changed owner thread invalidates the feed even without visible roster changes',async()=>{
+  let ownerChatKey='thread-1',resolve;
+  const {nodes:n,rows,tick,calls}=await fixture({
+    historyPage:x=>ownerChatKey==='thread-1'?pageOf(messages(3),x):new Promise(r=>resolve=r),
+    conversations:()=>({items:[{key:'',name:'班长',mine:true,ownerChatKey}]})
+  });
+  rows[0].ownerChatKey=ownerChatKey;
+  await n['#sign'].click();
+  const log=n['#work'].querySelector('.log');
+  assert.equal(bubbles(log).length,3);
+  rows[0].ownerChatKey=ownerChatKey='thread-2';
+  await tick(15000);
+  assert.equal(bubbles(log).length,0);
+  const queries=calls.filter(([url])=>url==='/api/history');
+  assert.equal(queries.length,2);
+  assert.equal(queries.at(-1)[1].known,undefined);
+  resolve({items:messages(1,45),revision:'fresh',next:''});await flush();
+  assert.equal(bubbles(log)[0].textContent,'row 45')
+});
+test('history replaces a rebound owner thread even with the same revision and drops cached pages on denial',async()=>{
+  let ownerChatKey='first';
+  const {nodes:n,tick,rows,c}=await fixture({historyPage:()=>({
+    items:messages(1,ownerChatKey==='first'?1:2),next:'',revision:'same',ownerChatKey
+  })});
+  rows[0].ownerChatKey=ownerChatKey;
+  await n['#sign'].click();
+  const log=()=>n['#work'].querySelector('.log');
+  assert.equal(bubbles(log())[0].textContent,'row 1');
+  rows[0].ownerChatKey=ownerChatKey='second';
+  await tick(2800);
+  assert.equal(bubbles(log())[0].textContent,'row 2');
+  const fetch=c.fetch;
+  let denied=true;
+  c.fetch=(url,args)=>url!=='/api/history'?fetch(url,args):denied
+    ?{ok:false,status:403,json:async()=>({error:'Denied'})}:new Promise(()=>{});
+  await tick(2800);
+  assert.equal(bubbles(log()).length,0);
+  denied=false;
+  await n['#people'].children[0].click();
+  assert.equal(bubbles(log()).length,0)
+});
+
+test('the Feishu connection warning is literal text and clears on the next roster update',async()=>{
+  const {nodes:n,rows,tick}=await fixture();
+  rows[0].feishu.mediaWarning=' <b>media</b> ';
+  await n['#sign'].click();
+  await n.nav.children[1].click();
+  const warning=n['#work'].all().find(x=>x.className==='form-error'&&x.attrs.role==='status');
+  assert.equal(warning.hidden,false);
+  assert.equal(warning.textContent,'<b>media</b>');
+  assert.equal(warning.children.length,0);
+  delete rows[0].feishu.mediaWarning;
+  await tick(15000);
+  assert.ok(warning.hidden);
+  assert.equal(warning.textContent,'')
+});
+
 test('history pages keep scroll position, rendered messages and drafts while polling only the newest page',async()=>{
   const rows=messages(102);
   const {nodes:n,calls,tick,c}=await fixture({historyPage:x=>pageOf(rows,x)});
@@ -858,18 +999,19 @@ test('history pages keep scroll position, rendered messages and drafts while pol
   Object.defineProperty(log,'scrollHeight',{get:()=>bubbles(log).length*50});
   log.clientHeight=240;log.scrollTop=0;
   area.value='draft';area.oninput();
-  assert.equal(renders,40);
-  assert.deepEqual(requests(),[{mid:'deputy',conversation:'',pageSize:40}]);
-  assert.equal(bubbles(log)[0].textContent,'row 62');
+  assert.equal(renders,16);
+  assert.deepEqual(requests(),[{mid:'deputy',conversation:'',pageSize:16}]);
+  assert.equal(bubbles(log)[0].textContent,'row 86');
   const first=bubbles(log)[0],tail=log.querySelector('.history-latest');
   let redraws=0;const replace=tail.replaceChildren.bind(tail);
   tail.replaceChildren=(...nodes)=>{redraws++;replace(...nodes)};
   await tick(2800);
   assert.equal(redraws,0);
   assert.equal(requests().at(-1).known,'r102');
+  assert.equal(requests().at(-1).pageSize,16);
   log.onscroll();log.onscroll();await flush();
   assert.equal(requests().filter(x=>x.before).length,1);
-  assert.deepEqual(requests().at(-1),{mid:'deputy',conversation:'',pageSize:40,before:'p62'});
+  assert.deepEqual(requests().at(-1),{mid:'deputy',conversation:'',pageSize:40,before:'p86'});
   assert.equal(log.scrollTop,2000);
   assert.equal(bubbles(log)[40],first);
   const earliest=bubbles(log)[0];
@@ -879,11 +1021,13 @@ test('history pages keep scroll position, rendered messages and drafts while pol
   assert.equal(log.scrollTop,2000);
   assert.equal(bubbles(log)[0],earliest);
   assert.equal(bubbles(log)[40],first);
-  assert.equal(renders,82);
+  assert.equal(renders,58);
   assert.equal(bubbles(log).at(-2).children[0].textContent,'已连接');
   assert.equal(bubbles(log).at(-1).textContent,'row 102');
   await log.button('加载更早消息').click();
-  assert.equal(requests().at(-1).before,'p22');
+  assert.equal(requests().at(-1).before,'p46');
+  await log.button('加载更早消息').click();
+  assert.equal(requests().at(-1).before,'p6');
   assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.map(x=>x.text));
   assert.ok(log.button('加载更早消息').hidden);
   assert.equal(work.all().find(x=>x.tag==='textarea'),area);
@@ -907,16 +1051,16 @@ test('a late earlier page cannot leak to a different chat, and guest attachments
   area.value='private draft';area.oninput();
   const loading=log.button('加载更早消息').click();
   await work.button('Taylor').click();
-  assert.deepEqual(calls.filter(([url])=>url==='/api/history').at(-1)[1],{mid:'deputy',conversation:'a',pageSize:40});
+  assert.deepEqual(calls.filter(([url])=>url==='/api/history').at(-1)[1],{mid:'deputy',conversation:'a',pageSize:16});
   resolve({items:messages(2),next:'',revision:'old'});await loading;
-  assert.equal(bubbles(log)[0].textContent,'row 102');
+  assert.equal(bubbles(log)[0].textContent,'row 126');
   assert.ok(work.querySelector('.composer').hidden);
   await log.button('加载更早消息').click();
   assert.equal(bubbles(log)[0].textContent,'row 100');
   assert.ok(log.all().some(x=>x.textContent==='附件 · demo.txt'));
   assert.equal(log.button('↓ demo.txt'),undefined);
   await work.button('回到我的会话').click();
-  assert.equal(bubbles(log)[0].textContent,'row 2');
+  assert.equal(bubbles(log)[0].textContent,'row 26');
   assert.equal(area.value,'private draft');
   assert.ok(!work.querySelector('.composer').hidden)
 });
@@ -933,6 +1077,7 @@ test('a suspended page can fill a gap without duplicating messages or losing old
   await gaps[1].click();
   assert.ok(gaps[1].hidden);
   await gaps[0].click();
+  await gaps[0].click();
   assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.map(x=>x.text))
 });
 
@@ -943,8 +1088,9 @@ test('removing a pending row does not display the page boundary twice or lose th
   const log=n['#work'].querySelector('.log');
   await log.button('加载更早消息').click();
   rows.pop();await tick(2800);
-  assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.slice(24).map(x=>x.text));
+  assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.slice(48).map(x=>x.text));
   rows.push(...messages(2,104));await tick(2800);
+  await log.button('加载更早消息').click();
   await log.button('加载更早消息').click();
   assert.deepEqual(bubbles(log).map(x=>x.textContent),rows.map(x=>x.text))
 });
@@ -957,28 +1103,28 @@ test('a rollback during an older-page request never inserts an unpaginated respo
   const log=n['#work'].querySelector('.log');
   rollback=true;
   await log.button('加载更早消息').click();
-  assert.equal(bubbles(log).length,40);
+  assert.equal(bubbles(log).length,16);
   await tick(2800);
-  assert.equal(bubbles(log).length,40);
+  assert.equal(bubbles(log).length,16);
   await log.button('加载更早消息').click();
-  assert.equal(bubbles(log).length,80)
+  assert.equal(bubbles(log).length,56)
 });
 
-test('legacy responses render only the newest 40 rows and page locally without losing repeated texts',async()=>{
+test('legacy responses render only the newest 16 rows and page locally without losing repeated texts',async()=>{
   const rows=messages(3000).map(()=>({text:'same text',mine:false,files:[]}));
   const {nodes:n,calls,tick,c}=await fixture({history:()=>rows});
   let renders=0;
   c.renderAnswer=(node,text)=>{node.textContent=text;renders++};
   await n['#sign'].click();
   const log=n['#work'].querySelector('.log');
-  assert.equal(renders,40);
+  assert.equal(renders,16);
   await log.button('加载更早消息').click();
   assert.equal(calls.filter(([url])=>url==='/api/history').length,1);
   await tick(2800);
-  assert.equal(renders,80);
+  assert.equal(renders,56);
   rows.push(...messages(1,3000));await tick(2800);
-  assert.equal(bubbles(log).length,81);
-  assert.equal(renders,81);
+  assert.equal(bubbles(log).length,57);
+  assert.equal(renders,57);
   assert.equal(bubbles(log).at(-1).textContent,'row 3000')
 });
 

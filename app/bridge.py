@@ -329,6 +329,20 @@ def discard_duplicates(stage, files):
                 pass
 
 
+MEDIA_ISSUES = {"deleted", "changed", "unverified"}
+
+
+def media_check_fields(source):
+    """The proof is produced by the receiving pipe. Never reconstruct it from a filename."""
+    if not source.get("files"):
+        return {}
+    fields = {"hasMedia": True}
+    origin = source.get("origin") or source
+    if "mediaProof" in origin:
+        fields["mediaProof"] = origin["mediaProof"]
+    return fields
+
+
 class Bridge:
     UPDATE_TIMEOUT = 2.0
 
@@ -340,6 +354,7 @@ class Bridge:
         self.pipes = {}
         self.status = {}
         self.inbox = Queue()
+        self._media_due = {}
         self.tickets = {}
         self.name_queue = Queue()
         self.name_due = {}
@@ -362,7 +377,7 @@ class Bridge:
             # unfinished_tasks includes the interval from get() through the
             # directory lookup and durable insertion of either msg: or hold:.
             return bool(
-                self.inbox.unfinished_tasks or self.name_queue.unfinished_tasks
+                self.inbox.unfinished_tasks or self.name_queue.unfinished_tasks or self._media_due
                 or self.tickets or t["pending"] or set(t["apps"]) != set(pipes)
                 or any(th.is_alive() for th in self._resuming)
                 or (self._paused and (
@@ -848,12 +863,57 @@ class Bridge:
         names.start()
         for mid, a in self.team.get()["apps"].items():
             self.connect(mid, a)
+        for k in self.s.keys("media-pending:"):
+            item = self.s.get(k)
+            if item:
+                self._media_due[k] = item["due"]
         while not self.stopping.is_set():
+            self._retry_media()
             self._consume()
         names.join()
 
+    def _retry_media(self):
+        # The initial access check precedes chat creation. Persist transient
+        # failures until the original pipe can verify them, without keeping
+        # other members waiting in the inbox or granting an unverified DM.
+        now = time.time()
+        for k, due in list(self._media_due.items()):
+            if due > now:
+                continue
+            with self.s.lock:
+                row = self.s.get(k)
+                if not row:
+                    self._media_due.pop(k, None)
+                    continue
+                mid, version, event = row["mid"], row["version"], row["event"]
+                app = self.team.get()["apps"].get(mid)
+                if not app or app["version"] != version:
+                    discard_duplicates(self.s.root / "接收" / version, event["files"])
+                elif mid not in self.pipes and now < row["expires"]:
+                    self._media_due[k] = now + 2
+                    continue
+                elif now >= row["expires"]:
+                    self._reject_media(mid, version, event, "unavailable")
+                else:
+                    self._media_due.pop(k, None)
+                    self.inbox.put((mid, app, event))
+                    continue
+                self._media_due.pop(k, None)
+                self.s.put(k, None)
+
+    def _reject_media(self, mid, version, event, reason):
+        k = "media-rejected:" + key(mid, version, event["message"])
+        self.s.put(k, dict(reason=reason, created=time.time()))
+        self.status.setdefault(mid, dict(state="已连接"))["mediaWarning"] = tr(
+            "有附件未通过核验，未提交。", "An attachment could not be verified and was not submitted."
+        )
+        discard_duplicates(self.s.root / "接收" / version, event["files"])
+
     def _consume(self):
-        item = self.inbox.get()
+        try:
+            item = self.inbox.get(timeout=1 if self._media_due else None)
+        except Empty:
+            return
         try:
             if isinstance(item, threading.Event):
                 return
@@ -871,6 +931,10 @@ class Bridge:
                     dict(mid=mid, event=x, version=a["version"]),
                 )
                 self.status[mid] = dict(state="消息待核验，请检查飞书连接")
+            if x.get("files"):
+                k = "media-pending:" + key(mid, a["version"], x["message"])
+                if k not in self._media_due and (self.s.get(k) or {}).get("event") == x:
+                    self.s.put(k, None)
         finally:
             self.inbox.task_done()
             if isinstance(item, threading.Event):
@@ -939,7 +1003,13 @@ class Bridge:
         cid = uid + ":" + mid
         stage = self.s.root / "接收" / a["version"]
         rid = "msg:" + key(cid, "飞书", x["message"])
-        if cid in t["revoked"] or self.s.get(rid):
+        rejected = "media-rejected:" + key(mid, a["version"], x["message"])
+        waiting = "media-pending:" + key(mid, a["version"], x["message"])
+        retry = self.s.get(waiting) if x["files"] else None
+        if retry and retry["event"] != x:
+            discard_duplicates(stage, [f for f in x["files"] if f not in retry["event"]["files"]])
+            return
+        if cid in t["revoked"] or self.s.get(rid) or self.s.get(rejected):
             discard_duplicates(stage, x["files"])
             return
         if not owner:
@@ -954,20 +1024,25 @@ class Bridge:
                         "access",
                         timeout=12,
                         includeName=first,
+                        **media_check_fields(x),
                         **{k: x.get(k) for k in ("from", "chat", "message", "at")},
                     )
+                    if x["files"] and access.get("mediaIssue") in MEDIA_ISSUES:
+                        break
                     ensure(type(access.get("ok")) is bool, "分享状态待核验")
                     break
                 except (Rejected, Unknown, OSError):
-                    if attempt or self.pipes.get(mid) is not p:
+                    if self.pipes.get(mid) is not p or (attempt and not x["files"]):
                         raise
+                    if attempt:
+                        access = dict(ok=None, mediaIssue="unavailable")
         with self.s.lock:
             t = self.team.get()
             ensure(t["apps"].get(mid) == a)
             if (
                 not permitted_sender(a, x["from"])
                 or cid in t["revoked"]
-                or self.s.get(rid)
+                or self.s.get(rid) or self.s.get(rejected)
             ):
                 discard_duplicates(stage, x["files"])
                 return
@@ -975,6 +1050,22 @@ class Bridge:
                 ensure(pid in t["owners"] and (scanner or additional_owner(t, a, pid)))
             else:
                 ensure(pid not in t["owners"] and self.pipes.get(mid) is p)
+                if x["files"] and access.get("mediaIssue"):
+                    # An unverified first contact must never open a chat, revoke
+                    # another DM, trigger a reply, or block the entire inbox.
+                    issue = access["mediaIssue"]
+                    if issue == "unavailable":
+                        now = time.time()
+                        retry = retry or dict(mid=mid, version=a["version"], event=x,
+                                              attempts=0, expires=now + 180)
+                        if retry["attempts"] < 3 and now < retry["expires"]:
+                            retry["attempts"] += 1
+                            retry["due"] = now + 4 ** retry["attempts"]
+                            self.s.put(waiting, retry)
+                            self._media_due[waiting] = retry["due"]
+                            return
+                    self._reject_media(mid, a["version"], x, issue)
+                    return
                 if access["ok"] is False:
                     discard_duplicates(stage, x["files"])
                     self.revoke(t, cid)
@@ -1002,8 +1093,10 @@ class Bridge:
                 **{k: x[k] for k in ("from", "chat", "message")},
             }
             external = not owner and access.get("direct") is True
-            if external or (owner and not scanner):
+            if external or (owner and not scanner) or x["files"]:
                 origin["at"] = x["at"]
+            if x["files"] and "mediaProof" in x:
+                origin["mediaProof"] = x["mediaProof"]
             paths = receive_files(c, stage, x["files"], x.get("fileNames"))
             self.d.accept(c, x["message"], x["text"], paths, "飞书", origin)
             if external:
@@ -1094,6 +1187,7 @@ class Bridge:
         try:
             result = p.call(
                 "access",
+                **media_check_fields(b),
                 **({"readRevision": True} if pending_text else {}),
                 **({"boundDirect": self.bound_dm(b)} if pending_text or b.get("editedDM") else {}),
                 **({"confirmedRevision": b["text"]} if b.get("editedDM") else {}),
@@ -1104,10 +1198,13 @@ class Bridge:
                 },
             )
             ok = result["ok"]
-        except (Unknown, Rejected):
+        except (Unknown, Rejected, OSError):
             return False
         with self.s.lock:
             if self.pipes.get(mid) is not p or not self.destination(b):
+                return False
+            if b.get("files") and result.get("mediaIssue") in MEDIA_ISSUES:
+                self.d.fail_check(b, result["mediaIssue"])
                 return False
             if "revision" in result:
                 text = result["revision"]
@@ -1138,6 +1235,7 @@ class Bridge:
             message=o["message"],
             token=key(b["id"], "ack")[:32],
             text=receipt,
+            **media_check_fields(b),
             **({"confirmedRevision": b["text"], "boundDirect": self.bound_dm(b)} if b.get("editedDM") else {}),
             **({"at": o["at"]} if "at" in o else {}),
         )
@@ -1162,6 +1260,7 @@ class Bridge:
                     chat=origin["chat"],
                     message=origin["message"],
                     token=key(b["id"], i)[:32],
+                    **media_check_fields(b),
                     **({"confirmedRevision": b["text"], "boundDirect": self.bound_dm(b)} if b.get("editedDM") else {}),
                     **({"at": origin["at"]} if "at" in origin else {}),
                     **part,

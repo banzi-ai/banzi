@@ -113,6 +113,7 @@ header{flex:none}
 .update-setting input:before{content:"";display:block;border-radius:50%;width:20px;height:20px;background:white}
 .update-setting input:checked:before{transform:translateX(18px)}
 .log{overflow-anchor:none}
+.history-sync{flex:none;text-align:center;padding:6px 12px;background:#fafcf9}
 .history-more{display:block;margin:0 auto 18px;color:var(--sea);font-size:14px}
 #links,#language{padding:6px 12px;font-size:14px;font-weight:500;color:var(--sea)}
 #language{border:1px solid #cdded4}

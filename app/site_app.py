@@ -118,6 +118,12 @@ def skill_hint(path):
     return "\n".join(dict.fromkeys(v for v in (name, description) if v))
 
 
+def owner_chat_key(mid, chat):
+    if not chat.get("thread") or not chat.get("cid"):
+        return ""
+    return key("owner-history", mid, chat["cid"], chat["thread"])
+
+
 class App:
     def __init__(self, team, port):
         self.t = team
@@ -195,7 +201,8 @@ class App:
         ensure(m.get("ready"), "成员创建尚未完成")
         owner = t["chats"]["owner:" + mid]
         ensure(owner["uid"] == "owner" and owner["member"] == mid)
-        rows = {"": (owner, dict(key="", name="班长", mine=True, state=""))}
+        rows = {"": (owner, dict(key="", name="班长", mine=True, state="",
+                                  ownerChatKey=owner_chat_key(mid, owner)))}
         for saved, c in [
             *t["chats"].items(),
             *((None, c) for c in t.get("archived", [])),
@@ -348,6 +355,8 @@ class App:
                         },
                         management=management,
                         feishu=info,
+                        **({"ownerChatKey": owner_chat_key(m["id"], c)}
+                           if role == "owner" else {}),
                         cwd="Demo / " + m["name"] if self.demo else c["cwd"],
                         permissions=permissions,
                     )
@@ -470,9 +479,12 @@ class App:
             ensure(type(size) is int and 1 <= size <= 100)
             ensure(all(isinstance(v, str) and len(v) <= 512 for v in (before, known)))
             ensure(not (before and known))
-            return self.d.history_page(
+            page = self.d.history_page(
                 chat, owner_view=owner_view, page_size=size, before=before, known=known
             )
+            if not owner_view and role == "owner":
+                return dict(page, ownerChatKey=owner_chat_key(mid, chat))
+            return page
 
         if act == "history" and selection != "":
             ensure(

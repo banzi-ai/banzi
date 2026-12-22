@@ -44,13 +44,13 @@ async function setup(t,{get,list,dialogues=[],reply,upload,visible=()=>true,deta
  const run=vm.compileFunction(source+'\nreturn run;',['require','process'])(n=>modules[n]||channelRequire(n),
   {env:{BANZI_ALLOW_GUESTS:'1'},stdin:null,stdout:{write:s=>events.push(JSON.parse(s))}});
  await run({cmd:'connect',principal:'on_self',app:{client_id:'cli_app',client_secret:'demo',user_info:{open_id:'ou_self'}},stage,dialogues});
- const push=(message_type,data,id='om_test')=>handlers.message({
-  senderType:'user',senderId:'ou_self',messageId:id,chatId:'oc_one',chatType:'p2p',
-  raw:{app_id:'cli_app',sender:{sender_type:'user',sender_id:{open_id:'ou_self'}},
-   message:{chat_type:'p2p',chat_id:'oc_one',message_id:id,message_type,content:JSON.stringify(data)}}});
+ const push=(message_type,data,id='om_test',senderId='ou_self')=>handlers.message({
+  senderType:'user',senderId,messageId:id,chatId:'oc_one',chatType:'p2p',
+  raw:{app_id:'cli_app',sender:{sender_type:'user',sender_id:{open_id:senderId}},
+   message:{chat_type:'p2p',chat_id:'oc_one',message_id:id,message_type,create_time:'321',content:JSON.stringify(data)}}});
  const write=(name,data,size)=>{const f=path.join(stage,name);fs.writeFileSync(f,data);if(size)fs.truncateSync(f,size);return f};
  const send=(file,opts)=>run({cmd:'send',to:'ou_self',message:'om_source',chat:'oc_one',token:'stable',file,...opts});
- return {stage,calls,events,uploads,sent,push,write,send};
+ return {stage,calls,events,uploads,sent,push,write,send,run};
 }
 test('media and video, file originals and rich-text attachments use the owning message and correct resource type',async t=>{
  const f=await setup(t);
@@ -312,4 +312,129 @@ test('external DM allows the matching reply, never a blind send or a different D
  assert.equal((await f.send(null,{...reply,text:'done'})).state,'飞书已接受');
  assert.equal(f.sent.length,2);
  assert.ok(f.sent.every(x=>x.path.message_id==='om_source'));
+});
+
+function mediaItem(msg_type,content,who='ou_guest'){
+ return {message_id:'om_source',chat_id:'oc_one',sender:{sender_type:'user',id_type:'open_id',id:who},
+  create_time:'321',msg_type,body:{content:JSON.stringify(content)},deleted:false,updated:true};
+}
+const lookup=(...items)=>({code:0,data:{items}});
+async function inbound(f,item){
+ await f.push(item.msg_type,JSON.parse(item.body.content),item.message_id,item.sender.id);
+ const {type,message,from,at,chat,mediaProof,media}=f.events.at(-1);
+ assert.equal(type,'in');
+ assert.match(mediaProof,/^[a-f0-9]{64}$/);
+ assert.equal(media,undefined);
+ return {cmd:'access',message,from,at,chat,mediaProof,hasMedia:true};
+}
+test('a verified image survives a metadata-only update at intake, dispatch, ACK and reply',async t=>{
+ for(const who of ['ou_guest','ou_listed','ou_self']){
+  const item=mediaItem('image',{image_key:'img_photo'},who);
+  let reads=0;
+  const f=await setup(t,{visible:()=>who==='ou_listed',black:false,detail:async q=>{
+   assert.equal(q.path.message_id,item.message_id);
+   reads++;return lookup(item);
+  }});
+  const row=await inbound(f,item);
+  for(const boundDirect of [false,true]){
+   const access=await f.run({...row,boundDirect});
+   assert.equal(access.ok,true);
+   assert.equal(!!access.direct,who==='ou_guest');
+  }
+  for(const text of ['收到','done']){
+   const ack=await f.send(null,{...row,cmd:'send',to:who,text});
+   assert.equal(ack.state,'飞书已接受');
+  }
+  assert.equal(reads,4);
+  assert.equal(f.sent.length,2);
+  assert.equal(f.calls.length,1);
+  assert.ok(!JSON.stringify(f.events).includes('img_photo'));
+  assert.ok(!JSON.stringify(f.sent).includes(row.mediaProof));
+ }
+});
+test('updated original files, videos and rich posts bind every resource, name and caption',async t=>{
+ const post={zh_cn:{title:'sample',content:[[{tag:'text',text:'initial'},{tag:'img',image_key:'img_picture'}]]},
+  files:[sheet.node,video]};
+ const get=q=>q.path.file_key==='file_video'?resource(mp4):
+  q.path.file_key.startsWith('img_')?resource(png):documentResource(q);
+ for(const [type,raw] of [['media',video],['video',video],['file',sheet.node],['post',post]]){
+  const row=mediaItem(type,raw);
+  const f=await setup(t,{get,visible:()=>false,black:false,detail:async()=>lookup(row)});
+  const dm=await inbound(f,row);
+  row.body.content=JSON.stringify(Object.fromEntries(Object.entries(raw).reverse()),null,2);
+  assert.equal((await f.run({...dm})).ok,true);
+  const changes=type==='post'?[
+   {...post,files:[video,sheet.node]},
+   {...post,files:[sheet.node]},
+   {...post,zh_cn:{...post.zh_cn,title:'different'}},
+   {...post,zh_cn:{content:[[{tag:'text',text:'replaced'}]]}}
+  ]:[{...raw,file_key:'file_other'},{...raw,file_name:'renamed.xlsx'}];
+  for(const replacement of changes){
+   row.body.content=JSON.stringify(replacement);
+   assert.deepEqual(await f.run({...dm}),{ok:null,mediaIssue:'changed'});
+   assert.deepEqual(await f.send(null,{...dm,cmd:'send',to:dm.from,text:'收到'}),{state:'已停止',mediaIssue:'changed'});
+  }
+  assert.equal(f.sent.length,0);
+ }
+});
+test('missing signatures, deletion or mismatched routes cannot authorize stale media or revoke a teammate',async t=>{
+ const item=mediaItem('image',{image_key:'img_original'});
+ let reply=lookup(item);
+ const f=await setup(t,{visible:()=>false,black:false,detail:async()=>reply});
+ const dm=await inbound(f,item);
+ for(const change of [{message_id:'om_other'},{chat_id:'oc_other'},{create_time:'322'},{chat_type:'group'},
+    {sender:{...item.sender,id:'ou_other'}},{sender:null},{updated:undefined},{deleted:undefined},
+    {body:{}},{body:{content:'not JSON'}}]){
+  reply=lookup({...item,...change});
+  assert.deepEqual(await f.run({...dm}),{ok:null,mediaIssue:'unverified'});
+ }
+ reply=lookup(item);
+ for(const change of [{mediaProof:undefined},{mediaProof:'wrong'},{at:0},{readRevision:true}]){
+  assert.deepEqual(await f.run({...dm,...change}),{ok:null,mediaIssue:'unverified'});
+ }
+ reply=lookup({...item,deleted:true});
+ assert.deepEqual(await f.run({...dm}),{ok:null,mediaIssue:'deleted'});
+ reply=lookup({...item,updated:false});
+ assert.equal((await f.run({...dm,mediaProof:undefined})).ok,true);
+ reply=lookup({...item,updated:false,msg_type:'text'});
+ assert.deepEqual(await f.run({...dm,mediaProof:undefined}),{ok:null,mediaIssue:'unverified'});
+ reply=lookup({...item,updated:false,msg_type:'file'});
+ assert.deepEqual(await f.run({...dm}),{ok:null,mediaIssue:'changed'});
+ reply=lookup({...item,message_id:'om_other'});
+ assert.deepEqual(await f.run({...dm,message:'om_other'}),{ok:null,mediaIssue:'changed'});
+ reply={code:503};
+ assert.deepEqual(await f.run({...dm}),{ok:null});
+});
+test('blocked sender and a media change during upload prevent actual sends',async t=>{
+ const item=mediaItem('image',{image_key:'img_original'});
+ let reads=0;
+ const detail=async()=>{reads++;return lookup(item)};
+ const blocked=await setup(t,{black:true,detail});
+ const dm=await inbound(blocked,item);
+ assert.deepEqual(await blocked.run({...dm}),{ok:false});
+ assert.equal(reads,0);
+ const f=await setup(t,{visible:()=>false,black:false,detail,upload:async()=>{
+  item.deleted=true;
+  return {file_key:'file_new'};
+ }});
+ const reply=await f.send(f.write('outgoing.mp4',mp4),{...dm,cmd:'send',to:dm.from});
+ assert.deepEqual(reply,{state:'已停止',mediaIssue:'deleted'});
+ assert.equal(f.sent.length,0);
+ assert.equal(reads,2);
+});
+test('a restricted single-message endpoint uses only a unique, verified history entry',async t=>{
+ const item=mediaItem('image',{image_key:'img_original'},'ou_self');
+ let rows=[item],more=false;
+ const f=await setup(t,{detail:async()=>{throw {response:{data:{code:99991672}}}},list:async({params})=>{
+  assert.deepEqual(params,{container_id_type:'chat',container_id:'oc_one',start_time:'0',end_time:'1',page_size:50});
+  return {code:0,data:{items:rows,has_more:more}};
+ }});
+ const dm=await inbound(f,item);
+ assert.equal((await f.run({...dm})).ok,true);
+ rows=[item,item];
+ assert.deepEqual(await f.run({...dm}),{ok:null,mediaIssue:'unverified'});
+ rows=[{...item,message_id:'om_different'}];
+ assert.deepEqual(await f.run({...dm}),{ok:null,mediaIssue:'unverified'});
+ rows=[item];more=true;
+ assert.deepEqual(await f.run({...dm}),{ok:null,mediaIssue:'unverified'});
 });

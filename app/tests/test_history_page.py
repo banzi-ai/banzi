@@ -33,6 +33,10 @@ class HistoryPage(TestCase):
             self.assertEqual(job["status"], "排队")
             later, = self.d._render(self.c, {}, True, [], [dict(job, ack="飞书已接受", client="new")])
             self.assertTrue(later["state"].endswith(" · 排队"))
+            hidden, = self.d._render(self.c, {}, True, [], [
+                dict(job, text="withdrawn", mediaIssue="deleted", status="附件无法访问")])
+            self.assertEqual((hidden["files"], hidden["text"]), ([], "【飞书】"))
+            self.assertIn("已撤回", hidden["state"])
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -63,6 +67,37 @@ class HistoryPage(TestCase):
             earlier = self.d.history_page(self.c, before=older["next"])
             self.assertEqual(earlier["items"][-1]["text"], "A1959")
             self.assertEqual(len({i["key"] for p in (head, older, earlier) for i in p["items"]}), 120)
+
+    def test_recent_head_joins_revision_then_older_pages_and_confirmed_failures(self):
+        self.turns.extend(map(turn, range(2000)))
+        for n in (5, 100, 900, 1977):
+            self.d.accept(self.c, str(n), f"Q{n}")
+            job = next(b for b in self.d.batch() if b["text"] == f"Q{n}")
+            self.d.change(job, "明确失败", turn=str(n), client=f"c{n}")
+        self.api.history_revision = Mock(return_value="r1")
+        def head(api, chat, *, limit):
+            return dict(self.fetch(chat, cursor=None, limit=limit), revision="r1")
+        contains = Mock(return_value=True)
+        with (
+            patch.object(type(self.api), "history_head", create=True, new=head),
+            patch.object(type(self.api), "history_contains", create=True, new=contains),
+            patch.object(self.api, "read", side_effect=AssertionError("full thread read")),
+        ):
+            page = self.d.history_page(self.c, page_size=16)
+            contains.assert_called_once_with(self.api, self.c, {"5", "100", "900", "1977"})
+            self.api.history_revision.assert_not_called()
+            self.assertTrue(self.d.history_page(self.c, page_size=16, known=page["revision"])["unchanged"])
+            self.assertEqual(self.requests, [(None, 10)])
+            older = self.d.history_page(self.c, page_size=40, before=page["next"])
+            items = older["items"] + page["items"]
+            self.assertEqual([i["text"] for i in items],
+                             [f"{prefix}{n}" for n in range(1972, 2000) for prefix in "QA"])
+        with (
+            patch.object(type(self.api), "history_contains", create=True, return_value=False),
+            patch.object(self.api, "read", wraps=self.api.read) as read,
+        ):
+            self.d.history_page(self.c, page_size=16)
+            read.assert_called_once_with(self.c)
 
     def test_no_skips_in_long_turn_hidden_turns_or_legacy_read(self):
         self.turns.extend(map(turn, range(9)))

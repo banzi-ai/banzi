@@ -5,8 +5,10 @@ import json
 import os
 import socket
 import subprocess
+import threading
 import tomllib
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -372,6 +374,252 @@ class Browser(Fixture):
                 ),
             )
             self.assertNotIn("other", str(data))
+
+
+class HistoryReaders(unittest.TestCase):
+    def setUp(self):
+        self.client = native.Native(Path("."))
+        self.addCleanup(self.client.close)
+        self.chat = dict(thread="chat", project="project", cwd=str(Path(".").resolve()))
+        self.meta = dict(id="chat", projectId="project", cwd=self.chat["cwd"],
+                         updatedAt=5, status=dict(type="notLoaded"))
+        self.head = dict(id="new", status="completed", items=[])
+        self.page = dict(data=[self.head], itemsRevision="full", nextCursor="next")
+        self.stamp = dict(data=[dict(self.head, itemsView="notLoaded")], itemsRevision="meta")
+
+    def test_head_checks_scope_once_and_probes_once_on_hot_process(self):
+        api = self.client._connect()
+        api.close = Mock()
+        api.call = Mock(side_effect=[
+            dict(thread=self.meta), self.stamp, self.page,
+            dict(thread=self.meta), self.stamp,
+        ])
+        with patch.object(native.settings, "desktop", return_value=True), \
+                patch.object(self.client, "_connect", return_value=api) as connect, \
+                patch.object(self.client.reader, "call") as general:
+            page = self.client.history_head(self.chat, limit=6)
+            self.assertEqual(page["revision"], native.key("meta", 5, self.stamp["data"]))
+            self.assertEqual(self.client.history_revision(self.chat), page["revision"])
+            self.assertEqual(page["nextCursor"], "next")
+            self.assertNotIn("revision", self.page)
+            general.assert_not_called()
+            connect.assert_called_once()
+            self.assertEqual([x.args[0] for x in api.call.call_args_list], [
+                "thread/read", "thread/turns/list", "thread/turns/list",
+                "thread/read", "thread/turns/list",
+            ])
+            self.assertFalse(api.call.call_args_list[0].kwargs["includeTurns"])
+            self.assertEqual(api.call.call_args_list[1].kwargs,
+                             dict(threadId="chat", itemsView="notLoaded", limit=1, sortDirection="desc"))
+            self.assertEqual(api.call.call_args_list[2].kwargs,
+                             dict(threadId="chat", itemsView="full", limit=6, cursor=None, sortDirection="desc"))
+        self.assertFalse(self.client.history_busy)
+        self.client.close()
+        api.close.assert_called_once()
+        with self.assertRaises(native.Unknown):
+            self.client.history_head(self.chat)
+
+    def test_head_rejects_unverified_scope_and_never_caches_a_changed_head(self):
+        api = self.client._connect()
+        api.call = Mock(side_effect=[
+            dict(thread=dict(self.meta, projectId="other")),
+            dict(thread=dict(self.meta, cwd="elsewhere")),
+            dict(thread=dict(self.meta, id="other")),
+            dict(thread=self.meta), self.stamp, dict(data=[dict(self.head, id="changed")]),
+            dict(thread=self.meta), native.Rejected("unsupported"), self.page,
+        ])
+        with patch.object(native.settings, "desktop", return_value=True), \
+                patch.object(self.client, "_connect", return_value=api):
+            for _ in range(3):
+                with self.assertRaises(native.Rejected):
+                    self.client.history_head(self.chat)
+            self.assertEqual(api.call.call_count, 3)
+            self.assertIsNone(self.client.history_head(self.chat)["revision"])
+            self.assertIsNone(self.client.history_head(self.chat)["revision"])
+
+    def test_process_replaced_after_scope_check_never_receives_page_rpc(self):
+        api = self.client._connect()
+        api.start = Mock()
+        api.close = Mock()
+        api.proc = Mock()
+
+        def write(proc, req):
+            api.wait[req["id"]].put(dict(result=dict(thread=self.meta)))
+            api.proc = Mock()
+
+        api._write = Mock(side_effect=write)
+        with patch.object(native.settings, "desktop", return_value=True), \
+                patch.object(self.client, "_connect", return_value=api):
+            with self.assertRaises(native.Unknown):
+                self.client.history_head(self.chat)
+        api._write.assert_called_once()
+        api.start.assert_called_once()
+        self.assertFalse(self.client.history_busy)
+        self.assertFalse(hasattr(api._history, "process"))
+
+    def test_history_contains_only_checks_ids_in_verified_metadata_pages(self):
+        api = self.client._connect()
+        api.call = Mock(side_effect=[
+            dict(thread=self.meta),
+            dict(data=[dict(id="a", itemsView="notLoaded", items=[])], nextCursor="older"),
+            dict(data=[dict(id="b")]),
+            dict(thread=dict(self.meta, projectId="wrong")),
+        ])
+        with patch.object(native.settings, "desktop", return_value=True), \
+                patch.object(self.client, "_connect", return_value=api):
+            self.assertTrue(self.client.history_contains(self.chat, ["a", "b", "a"]))
+            with self.assertRaises(native.Rejected):
+                self.client.history_contains(self.chat, ["a"])
+        self.assertEqual(api.call.call_count, 4)
+        for i, cursor in enumerate([None, "older"], start=1):
+            call = api.call.call_args_list[i]
+            self.assertEqual(call.args, ("thread/turns/list",))
+            self.assertEqual(call.kwargs, dict(threadId="chat", cursor=cursor,
+                             itemsView="notLoaded", sortDirection="desc", limit=100))
+
+    def test_history_contains_requires_complete_proof_within_five_pages(self):
+        api = self.client.reader = Mock()
+        for ids in ([], [None], [""], "a", (str(i) for i in range(501))):
+            self.assertFalse(self.client.history_contains(self.chat, ids))
+        api.read.assert_not_called()
+        for pages in (
+            [native.Rejected("unsupported")],
+            [dict(data=[dict(id="a")])],
+            [dict(data=[dict(id="a"), dict(id="b", itemsView="full")])],
+            [dict(data=[dict(id="a"), {}])],
+            [dict(data=[dict(id="a")], nextCursor="loop")] * 2,
+            [dict(data=[dict(id=str(i))], nextCursor=str(i)) for i in range(5)],
+        ):
+            api.call.reset_mock()
+            api.call.side_effect = pages
+            self.assertFalse(self.client.history_contains(self.chat, ["a", "b"]))
+            self.assertEqual(api.call.call_count, len(pages))
+        api.read.assert_called_with(self.chat, False)
+
+    def test_parallel_reads_are_bounded_independent_and_closed(self):
+        release = threading.Event()
+        entered = [threading.Event(), threading.Event()]
+        readers = []
+
+        def connect():
+            api = native._Connection(self.client.root)
+            index = len(readers)
+            readers.append(api)
+
+            def read(c, full):
+                self.assertFalse(full)
+                entered[index].set()
+                self.assertTrue(release.wait(5))
+                return self.meta
+
+            api.read = read
+            api.call = Mock(return_value=self.stamp)
+            api.close = Mock()
+            return api
+
+        with patch.object(self.client, "_connect", side_effect=connect), \
+                ThreadPoolExecutor(max_workers=3) as pool:
+            a = pool.submit(self.client.history_revision, self.chat)
+            try:
+                self.assertTrue(entered[0].wait(2))
+                b = pool.submit(self.client.history_revision, dict(self.chat, thread="b"))
+                self.assertTrue(entered[1].wait(2))
+                self.assertTrue(self.client.history_busy)
+                c = pool.submit(self.client.history_revision, dict(self.chat, thread="c"))
+            finally:
+                release.set()
+            self.assertTrue(a.result() and b.result() and c.result())
+        self.assertFalse(self.client.history_busy)
+        self.assertEqual(len(readers), 2)
+        self.client.close()
+        for api in readers:
+            api.close.assert_called_once()
+
+    def test_delivery_short_page_needs_exact_turn_ids_in_time_order(self):
+        old = dict(self.head, id="old")
+        latest = dict(self.head, status="interrupted", completedAt=None)
+        api = self.client.reader
+        api.read = Mock(return_value=self.meta)
+        api.call = Mock(return_value=dict(data=[latest, old]))
+        jobs = [dict(turn="old"), dict(turn="new")]
+        self.assertEqual(self.client.delivery_turns(self.chat, jobs), [old, latest])
+        api.read.assert_called_once_with(self.chat, False)
+        api.call.assert_called_once_with("thread/turns/list", threadId="chat", cursor=None,
+                                         limit=3, sortDirection="desc", itemsView="full")
+
+    def test_shutdown_drains_active_read_and_rejects_new_leases(self):
+        api = self.client._connect()
+        entered, release = threading.Event(), threading.Event()
+
+        def read(c, full):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return self.meta
+
+        api.read = read
+        api.call = Mock(return_value=self.stamp)
+        api.close = Mock()
+        with patch.object(self.client, "_connect", return_value=api), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            current = pool.submit(self.client.history_revision, self.chat)
+            try:
+                self.assertTrue(entered.wait(2))
+                closing = pool.submit(self.client.close)
+                with self.client._history_gate:
+                    self.assertTrue(self.client._history_gate.wait_for(
+                        lambda: self.client._history_closed, timeout=2))
+                self.assertFalse(closing.done())
+                with self.assertRaises(native.Unknown):
+                    self.client.history_revision(dict(self.chat, thread="other"))
+                api.close.assert_not_called()
+            finally:
+                release.set()
+            self.assertTrue(current.result())
+            closing.result()
+        api.close.assert_called_once()
+
+    def test_delivery_falls_back_on_unknown_job_missing_turn_or_stale_status(self):
+        api = self.client.reader
+        full = [dict(self.head, id="full")]
+        api.read = Mock(side_effect=lambda c, all=True: dict(turns=full) if all else
+                        dict(status=dict(type="idle")))
+        api.call = Mock()
+        for jobs in ([], [dict(client="client")], [dict(turn="new"), dict(client="missing")],
+                     [dict(turn=str(i)) for i in range(6)]):
+            self.assertEqual(self.client.delivery_turns(self.chat, jobs), full)
+        api.call.assert_not_called()
+        for page in (
+            dict(data=[]), dict(data=[dict(self.head, id="other")]),
+            dict(data=[self.head, self.head]), dict(data=[dict(self.head, status="inProgress")]),
+            dict(data=[dict(self.head, itemsView="notLoaded")]), native.Rejected("unsupported"),
+        ):
+            api.call.side_effect = [page]
+            self.assertEqual(self.client.delivery_turns(self.chat, [dict(turn="new")]), full)
+        api.read.side_effect = native.Rejected("wrong scope")
+        with self.assertRaises(native.Rejected):
+            self.client.delivery_turns(self.chat, [dict(turn="new")])
+
+    def test_active_writer_never_released_by_page_or_cached_as_idle(self):
+        writer = self.client._connect()
+        self.client.writers["chat"] = writer
+        writer.read = Mock(return_value=dict(status=dict(type="active")))
+        writer.close = Mock()
+        turn = dict(self.head, status="inProgress")
+        writer.call = Mock(return_value=dict(data=[turn]))
+        self.assertIsNone(self.client.history_head(self.chat)["revision"])
+        self.assertEqual(self.client.delivery_turns(self.chat, [dict(turn="new")]), [turn])
+        writer.close.assert_not_called()
+        self.assertEqual(writer.call.call_count, 2)
+        writer.turn = "different"
+        writer.read.return_value = dict(status=dict(type="active"), turns=[self.head, turn])
+        self.assertEqual(self.client.delivery_turns(self.chat, [dict(turn="new")]), [self.head, turn])
+        writer.close.assert_not_called()
+        writer.turn = "new"
+        writer.read.return_value = dict(status=dict(type="idle"), turns=[self.head])
+        self.assertEqual(self.client.delivery_turns(self.chat, [dict(turn="new")]), [self.head])
+        writer.read.assert_called_with(self.chat, True)
+        writer.close.assert_called_once()
+        self.assertNotIn("chat", self.client.writers)
 
 
 class WriterLifecycleTests(unittest.TestCase):

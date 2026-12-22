@@ -25,18 +25,81 @@ async function proof(){
  check(/^on_[\w-]+$/.test(u?.ownerId));
  return u.ownerId;
 }
+// An SDK event verified by parse() binds the entire message, including the
+// resource keys, file names, captions, locale variants and attachment order.
+// Object key order and JSON whitespace can differ in the subsequent GET.
+function mediaProof(who,dm,type,body){
+ const canonical=JSON.stringify(['banzi-media-v1',app.client_id,'p2p',who,dm.chat,dm.message,dm.at,type,body],
+  (_,v)=>v&&typeof v==='object'&&!Array.isArray(v)
+   ?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
+ return crypto.createHmac('sha256',app.client_secret).update(canonical).digest('hex');
+}
+function hasMedia(dm){return dm?.hasMedia===true||dm?.mediaProof!==undefined}
+async function readMedia(dm){
+ const messages=ch.rawClient.im.v1.message;
+ let result;
+ try{
+  result=await messages.get({path:{message_id:dm.message},params:{user_id_type:'open_id'}});
+ }catch(error){
+  if((error?.response?.data?.code??error?.code)!==99991672)throw error;
+  result={code:99991672};
+ }
+ // Some apps have history access but cannot fetch an individual message.
+ // Never use a different chat, a neighbouring message or locally cached data.
+ if(result?.code===99991672){
+  const second=Math.floor(dm.at/1000);
+  result=await messages.list({params:{container_id_type:'chat',container_id:dm.chat,
+   start_time:String(second),end_time:String(second+1),page_size:50}});
+  if(result?.code!==0)return;
+  if(result.data?.has_more)return null;
+  const matches=result?.data?.items?.filter(item=>item?.message_id===dm.message);
+  return matches?.length===1?matches[0]:null;
+ }
+ if(result?.code!==0)return;
+ const rows=result.data?.items;
+ return Array.isArray(rows)&&rows.length===1?rows[0]:null;
+}
+async function verifyMedia(who,dm){
+ const reject=reason=>{dm.mediaIssue=reason;return null};
+ if(!/^ou_[\w-]+$/.test(who)||!/^oc_[\w-]+$/.test(dm.chat)||!/^om_[\w-]+$/.test(dm.message)
+    ||!Number.isSafeInteger(dm.at)||dm.at<=0||dm.confirmedRevision!==undefined||dm.readRevision)
+  return reject('unverified');
+ const item=await readMedia(dm);
+ if(item===undefined)return null; // Transient API error. Let the host bound retries.
+ if(item?.message_id!==dm.message||item.chat_id!==dm.chat||Number(item.create_time)!==dm.at
+    ||(item.chat_type!=null&&item.chat_type!=='p2p'))return reject('unverified');
+ if(item.deleted===true)return reject('deleted');
+ const sender=item.sender;
+ if(item.deleted!==false||typeof item.updated!=='boolean'||sender?.sender_type!=='user'
+    ||sender.id_type!=='open_id'||sender.id!==who)return reject('unverified');
+ // Legacy inbox entries have no signed original. They can never establish that
+ // an edited attachment is unchanged. A non-edited DM keeps the previous rule.
+ if(dm.mediaProof===undefined)
+  return item.updated===false&&['image','file','video','media','post'].includes(item.msg_type)?true:reject('unverified');
+ if(typeof dm.mediaProof!=='string'||!/^[a-f0-9]{64}$/.test(dm.mediaProof)
+    ||typeof item.msg_type!=='string'||typeof item.body?.content!=='string')return reject('unverified');
+ let expected;
+ try{expected=mediaProof(who,dm,item.msg_type,JSON.parse(item.body.content))}
+ catch{return reject('unverified')}
+ return expected===dm.mediaProof?true:reject('changed');
+}
 async function visible(who,dm){
- if(who===app.user_info.open_id)return (await proof())===principal;
+ if(who===app.user_info.open_id){
+  if((await proof())!==principal)return false;
+  return hasMedia(dm)?verifyMedia(who,dm):true;
+ }
  if(!allowGuests)return false;
  const r=await ch.rawClient.application.v6.applicationVisibility.checkWhiteBlackList({
   data:{user_ids:[who]},params:{user_id_type:'open_id'},path:{app_id:app.client_id}});
  check(r?.code===0);
  let a=r.data.user_visibility_list.find(x=>x.user_id===who);check(a);
  if(a.in_black_list===true)return false;
- if(a.in_white_list===true&&dm?.confirmedRevision===undefined)return true;
+ if(a.in_white_list===true&&dm?.confirmedRevision===undefined)
+  return hasMedia(dm)?verifyMedia(who,dm):true;
  // The tenant directory doesn't list external personal accounts. A real
  // inbound DM, not an arbitrary open_id, scopes access to this conversation.
- if((a.in_white_list===false||a.in_white_list===true)&&a.in_black_list===false&&await verifiedDmSender(who,dm)){
+ if((a.in_white_list===false||a.in_white_list===true)&&a.in_black_list===false&&
+    (hasMedia(dm)?await verifyMedia(who,dm):await verifiedDmSender(who,dm))){
   dm.verifiedDirect=true;
   return true;
  }
@@ -96,6 +159,7 @@ function parse(m){
  const raw=m?.raw,s=raw?.sender?.sender_id,p=raw?.message;
  check(m.chatType==='p2p'&&m.senderType==='user'&&!m.senderIsBot&&raw?.sender?.sender_type==='user');
  check((!raw.app_id||raw.app_id===app.client_id)&&p?.chat_type==='p2p'&&s?.open_id===m.senderId&&m.messageId===p.message_id);
+ check(!p.deleted);
  check(/^om_[\w-]+$/.test(m.messageId)&&/^ou_[\w-]+$/.test(m.senderId)&&/^oc_[\w-]+$/.test(p.chat_id));
  check(!m.chatId||m.chatId===p.chat_id);
  let text='',media=[];
@@ -147,7 +211,9 @@ function parse(m){
   default:throw Error('unsupported');
  }
  check(typeof text==='string'&&(text.trim()||media.length));
- return {type:'in',message:m.messageId,chat:p.chat_id,from:m.senderId,union:s.union_id||'',at:Number(p.create_time||m.createTime||0),name:m.senderName||'',text,media};
+ const row={type:'in',message:m.messageId,chat:p.chat_id,from:m.senderId,union:s.union_id||'',at:Number(p.create_time||m.createTime||0),name:m.senderName||'',text,media};
+ if(media.length)row.mediaProof=mediaProof(row.from,row,p.message_type,data);
+ return row;
 }
 function mediaExtension(fd,image){
  const h=Buffer.alloc(12);
@@ -265,6 +331,7 @@ async function incoming(m){
    r.files.push(name);seen.add(key);
    if(doc?.name)(r.fileNames??={})[name]=doc.name;
   }
+  delete r.media;
   emit(r);
  }catch(e){
   for(const f of r.files)discard(path.join(stage,f));
@@ -358,7 +425,12 @@ function* messageParts(j,msg_type,value){
 }
 async function send(j){
  check(await proof()===principal);
- check(/^ou_[\w-]+$/.test(j.to)&&await visible(j.to,j)===true);
+ check(/^ou_[\w-]+$/.test(j.to));
+ const stopped=()=>({state:'已停止',...(j.mediaIssue?{mediaIssue:j.mediaIssue}:{})});
+ if(await visible(j.to,j)!==true){
+  if(hasMedia(j))return stopped();
+  throw Error('unverified');
+ }
  let msg_type='text',value={text:j.text};
  const im=ch.rawClient.im.v1;
  if(j.file){
@@ -369,12 +441,12 @@ async function send(j){
    return {state:'明确失败',reason:e instanceof MediaError?e.message:denied?'mediaDenied':'uploadFailed'};
   }
   // Sharing may have changed while a large upload was in flight.
-  if(await visible(j.to,j)!==true)return {state:'已停止'};
+  if(await visible(j.to,j)!==true)return stopped();
  }
  const reply=!!j.message;
  let receipt;
  for(const data of messageParts(j,msg_type,value)){
-  if(receipt&&((await proof())!==principal||await visible(j.to,j)!==true))return {state:'已停止'};
+  if(receipt&&((await proof())!==principal||await visible(j.to,j)!==true))return stopped();
   let r;
   try{
    r=reply?await im.message.reply({path:{message_id:j.message},data}):
@@ -464,6 +536,7 @@ async function run(j){
  if(j.cmd==='access'){
   const from=j.from,ok=await visible(from,j);
   const status=ok===true&&j.verifiedDirect?{ok,direct:true}:{ok};
+  if(ok===null&&j.mediaIssue)status.mediaIssue=j.mediaIssue;
   if(ok===true&&j.verifiedRevision!==undefined)status.revision=j.verifiedRevision;
   if(ok!==true||j.includeName!==true||!guestId(from))return status;
   // Limit the first-message lookup. A slow or unavailable directory must

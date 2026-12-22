@@ -373,7 +373,41 @@ class Dispatcher:
     def check_access(self, b):
         if b["via"] == "web":
             return True
-        return self.check and self.check(b)
+        if b.get("retryCheckAt", 0) > time.time():
+            return False
+        try:
+            ok = self.check and self.check(b)
+        except (OSError, Unknown, Rejected):
+            ok = False
+        if ok:
+            if "checkAttempts" in b:
+                with self.s.lock:
+                    if self.s.get(b["id"]) != b:
+                        return False
+                    b.pop("checkAttempts")
+                    b.pop("retryCheckAt", None)
+                    self.s.put(b["id"], b)
+            return True
+        # Never time out actual Codex work or replay an uncertain submission.
+        # Back off only failed read checks on intake / completed-turn delivery.
+        if b.get("files") and b["status"] in ("排队", "已提交", "插话"):
+            self.fail_check(b)
+        return False
+
+    def fail_check(self, b, issue=None, *, ack_stopped=False):
+        with self.s.lock:
+            if (b.get("via") != "飞书" or not b.get("files")
+                    or b["status"] not in ("排队", "已提交", "插话")
+                    or self.s.get(b["id"]) != b):
+                return
+            attempts = b.get("checkAttempts", 0) + 1
+            if not issue and attempts < 7:
+                self.change(b, b["status"], checkAttempts=attempts,
+                            retryCheckAt=time.time() + 2 ** attempts)
+                return
+            self.change(b, "附件无法访问" if b["status"] == "排队" else "明确失败",
+                        mediaIssue=issue or "unavailable",
+                        **({"ack": "已停止"} if ack_stopped or b.get("ack") == "待发送" else {}))
 
     def acknowledge(self, b):
         if b.get("ack") != "待发送" or not self.ack:
@@ -388,6 +422,9 @@ class Dispatcher:
             self.change(b, "排队", ack="回执不明")
         try:
             r = self.ack(b)
+            if b.get("files") and r.get("state") == "已停止":
+                self.fail_check(b, r.get("mediaIssue") or "unverified", ack_stopped=True)
+                return
             self.change(b, "排队", ack=r["state"], ackReceipt=r.get("receipt"))
         except (KeyError, OSError, ValueError, Unknown, Rejected):
             pass
@@ -618,7 +655,12 @@ class Dispatcher:
             if b["status"] not in ("提交中", "核实中", "已提交", "插话"):
                 continue
             if turns is None:
-                turns = api.read(c)["turns"]
+                active_jobs = [j for j in todo if j["status"] in ("提交中", "核实中", "已提交", "插话")]
+                recent = getattr(type(api), "delivery_turns", None)
+                if recent and all(j.get("turn") for j in active_jobs):
+                    turns = recent(api, c, active_jobs)
+                else:
+                    turns = api.read(c)["turns"]
             turn = find_turn(turns, b)
             if not turn:
                 # A queued submission is not a turn. Match the original client id
@@ -714,23 +756,29 @@ class Dispatcher:
         for b in todo:
             if b["status"] == "排队" and self.check_access(b):
                 self.acknowledge(b)
-                pending.append(b)
+                if b["status"] == "排队":
+                    pending.append(b)
         if not pending or any(
             b["status"] == "核实中" and not b.get("queue_id") for b in todo
         ):
             return
-        payload = []
+        payload, accepted = [], []
         for b in pending:
             try:
                 note = self.note(c, b)
             except (OSError, Rejected):
                 self.change(b, "附件无法访问")
-                return
+                continue
+            accepted.append(b)
             payload.append(dict(type="text", text=note, text_elements=[]))
+        pending = accepted
+        if not pending:
+            return
         client = str(uuid.uuid4())
         with self.s.lock:
             fresh = self.team.get()
-            if not all(self.valid(fresh, b) for b in pending):
+            if not all(self.valid(fresh, b) and b["status"] == "排队"
+                       and self.s.get(b["id"]) == b for b in pending):
                 return
             for b in pending:
                 self.change(b, "提交中", client=client)
@@ -812,10 +860,23 @@ class Dispatcher:
         with self.s.lock:
             cursor, revision = self._anchors.get((scope, before), (None, ""))
         probe = getattr(reader, "history_revision", None)
-        if not before and probe and isinstance(stamp := probe(c), str) and stamp:
+        head = getattr(type(reader), "history_head", None)
+        limit = page_size // 2 + 2
+        prefetched = not before and not known and head is not None
+        page, stamp = None, None
+        if not before:
             with self.s.lock:
                 self._index_jobs()
                 jobs_stamp = self._job_versions.get((c["cid"], c["thread"]))
+            if prefetched:
+                # Verify ownership and fetch the first chunk on one connection.
+                # The queue stamp predates the read so a racing edit is never lost.
+                page = head(reader, c, limit=limit)
+                if isinstance(page, dict):
+                    stamp = page.get("revision")
+            elif probe:
+                stamp = probe(c)
+        if isinstance(stamp, str) and stamp:
             revision = key(
                 scope, page_size, stamp, jobs_stamp, c["cid"] in cfg["revoked"],
                 cfg["members"][c["member"]].get("retired"),
@@ -832,7 +893,9 @@ class Dispatcher:
             if cursor in seen:
                 break
             seen.add(cursor)
-            page = fetch(c, cursor=cursor, limit=page_size // 2 + 2)
+            if not prefetched:
+                page = fetch(c, cursor=cursor, limit=limit)
+            prefetched = False
             if not isinstance(page, dict):
                 break
             turns = list(reversed(page["data"]))
@@ -848,13 +911,18 @@ class Dispatcher:
             jobs = self._page_jobs(c, turns, not cursor, owner_view)
             if jobs is None:
                 break
-            if not cursor and older and any(
-                b["status"] in self.UNMATCHED and (b.get("turn") or b.get("client"))
-                and not find_turn(turns, b) for b in jobs
-            ):
-                # Never turn a failed delivery on an older turn into a new,
-                # unmatched request just because it is outside this chunk.
-                break
+            if not cursor and older:
+                # Historical delivery failures belong on their original page.
+                # Confirm those IDs without retrieving every tool call and
+                # attachment. Keep the full fallback for any missing proof.
+                outside = [b for b in jobs if b["status"] in self.UNMATCHED
+                           and (b.get("turn") or b.get("client")) and not find_turn(turns, b)]
+                if outside:
+                    contains = getattr(type(reader), "history_contains", None)
+                    ids = {b.get("turn") for b in outside}
+                    if not all(ids) or not contains or contains(reader, c, ids) is not True:
+                        break
+                    jobs = [b for b in jobs if b.get("turn") not in ids]
             items = self._render(c, cfg, owner_view, turns, jobs, paged=True, first=not cursor)
             for item in reversed(items):
                 if anchor:
@@ -1117,6 +1185,12 @@ class Dispatcher:
                 else b["status"]
             )
             prefix = "【飞书】" if b["via"] == "飞书" else ""
+            if b.get("mediaIssue") and state == "附件无法访问":
+                state = {
+                    "deleted": tr("飞书消息已撤回，未提交", "Feishu message withdrawn. Not submitted."),
+                    "changed": tr("飞书附件内容已变更，未提交", "Feishu attachment changed. Not submitted."),
+                }.get(b["mediaIssue"], tr("飞书附件未通过核验，未提交",
+                                          "Could not verify the Feishu attachment. Not submitted."))
             if owner_view and prefix:
                 # Pending items appear below the transcript even if they arrived
                 # much earlier. Distinguish intake from the actual Codex queue.
@@ -1128,8 +1202,8 @@ class Dispatcher:
             out.append(
                 dict(
                     mine=True,
-                    text=prefix + b["text"],
-                    files=visible(b["files"]),
+                    text=prefix + ("" if b.get("mediaIssue") else b["text"]),
+                    files=[] if b.get("mediaIssue") else visible(b["files"]),
                     state=state,
                 )
             )

@@ -199,6 +199,23 @@ class WebModes(TestCase):
             app.handle("owner", "maintain", {"cmd": "list"})
         app.d.accept.assert_not_called()
 
+    def test_owner_history_cache_key_tracks_thread_identity(self):
+        app = make_app(True)
+        t = app.t.get()
+        t["revoked"] = {}
+        c = t["chats"]["owner:deputy"]
+        c.update(thread="thread-one", cid="owner:deputy", member="deputy", uid="owner")
+        app.t.get = lambda: t
+        app.d.history_page.return_value = dict(items=[], revision="r", next="")
+        first = app.handle("owner", "members", {})["rows"][0]["ownerChatKey"]
+        self.assertRegex(first, "^[0-9a-f]{64}$")
+        self.assertNotIn("ownerChatKey", app.handle("management", "members", {})["rows"][0])
+        self.assertEqual(app.handle("owner", "conversations", dict(mid="deputy"))["items"][0]["ownerChatKey"], first)
+        page = dict(mid="deputy", pageSize=16)
+        self.assertEqual(app.handle("owner", "history", page)["ownerChatKey"], first)
+        c.update(thread="thread-two")
+        self.assertNotEqual(app.handle("owner", "history", page)["ownerChatKey"], first)
+
     def test_unlinked_owner_can_chat_in_both_modes(self):
         req = dict(mid="deputy", text="test", files=[], id="request")
         app = make_app(True)

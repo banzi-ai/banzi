@@ -338,6 +338,148 @@ class ChannelTest(TestCase):
         self.assertEqual((cwd / "附件" / f).read_bytes(), b"test")
         self.assertEqual(keep.read_bytes(), b"keep")
 
+    def media(self, **extra):
+        stage = self.team.s.root / "接收" / self.binding["version"]
+        stage.mkdir(parents=True, exist_ok=True)
+        tmp = stage / (str(uuid.uuid4()) + ".jpg")
+        tmp.write_bytes(b"synthetic")
+        self.receive(text="", files=[tmp.name], mediaProof="a"*64, **extra)
+
+    def test_media_identity_binds_checks_ack_and_send(self):
+        self.media()
+        job, = self.d.batch()
+        for _ in range(3):
+            self.d.pump(job["cid"])
+        calls = self.pipe.call.call_args_list
+        self.assertEqual(sum(c.args == ("send",) for c in calls), 2)
+        for c in calls:
+            if c.args[0] in ("access", "send"):
+                self.assertEqual(c.kwargs["mediaProof"], "a"*64)
+                self.assertTrue(c.kwargs["hasMedia"])
+                self.assertEqual(c.kwargs["at"], 1000)
+        self.assertEqual(self.team.s.get(job["id"])["status"], "飞书已接受")
+
+    def test_changed_media_cannot_block_or_revoke_next_message(self):
+        self.media()
+        job, = self.d.batch()
+        self.receive(message="om_next")
+        self.pipe.call.side_effect = lambda op, **kw: (
+            dict(ok=None, mediaIssue="changed") if kw.get("hasMedia") else self.call(op, **kw)
+        )
+        for _ in range(3):
+            self.d.pump(job["cid"])
+        failed = self.team.s.get(job["id"])
+        self.assertEqual((failed["status"], failed["ack"]), ("附件无法访问", "已停止"))
+        self.assertNotIn("client", failed)
+        self.assertNotIn(job["cid"], self.team.get()["revoked"])
+        other, = [b for b in self.d.batch() if b["id"] != job["id"]]
+        self.assertEqual(other["status"], "飞书已接受")
+        self.assertTrue(all(c.kwargs["message"] == "om_next"
+                            for c in self.pipe.call.call_args_list if c.args == ("send",)))
+
+    def test_withdrawn_before_ack_cannot_reach_codex(self):
+        self.media()
+        job, = self.d.batch()
+        self.pipe.call.side_effect = [dict(ok=True), dict(state="已停止", mediaIssue="deleted")]
+        self.d.pump(job["cid"])
+        row = self.team.s.get(job["id"])
+        self.assertEqual(row["status"], "附件无法访问")
+        self.assertEqual(row["ack"], "已停止")
+        self.assertEqual(row["mediaIssue"], "deleted")
+        self.assertNotIn("client", row)
+        self.assertFalse(self.d.batch(states=self.d.IN_FLIGHT))
+
+    def test_media_read_errors_back_off_recover_or_stop(self):
+        self.media()
+        job, = self.d.batch()
+        self.pipe.call.side_effect = Unknown()
+        with patch("messages.time.time", return_value=500):
+            self.d.pump(job["cid"])
+            count = self.pipe.call.call_count
+            self.d.pump(job["cid"])
+            self.assertEqual(self.pipe.call.call_count, count)
+        self.assertGreater(self.team.s.get(job["id"])["retryCheckAt"], 500)
+        self.pipe.call.side_effect = self.call
+        self.d.pump(job["cid"])
+        self.assertNotIn("retryCheckAt", self.team.s.get(job["id"]))
+        self.d.pump(job["cid"])
+        self.assertEqual(self.team.s.get(job["id"])["status"], "飞书已接受")
+        self.media(message="om_second")
+        self.pipe.call.side_effect = Unknown()
+        for moment in range(7):
+            with patch("messages.time.time", return_value=600+100*moment):
+                self.d.pump(job["cid"])
+        failed, = [b for b in self.d.batch() if b["id"] != job["id"]]
+        self.assertEqual((failed["status"], failed["ack"]), ("附件无法访问", "已停止"))
+        self.assertFalse(self.d.batch(states=self.d.IN_FLIGHT))
+
+    def test_stale_worker_cannot_submit_an_ignored_picture(self):
+        self.media()
+        job, = self.d.batch()
+        def stop(op, **kwargs):
+            self.team.s.put(job["id"], dict(job, status="已停止", ack="已停止"))
+            return dict(ok=True)
+        self.pipe.call.side_effect = stop
+        with patch.object(self.team.mockapi, "send", side_effect=AssertionError("submitted")):
+            self.d.pump(job["cid"])
+        self.assertEqual(self.team.s.get(job["id"])["status"], "已停止")
+
+    def test_initial_withdrawal_never_creates_account_or_hold(self):
+        self.pipe.call.side_effect = lambda op, **kwargs: dict(ok=None, mediaIssue="deleted")
+        self.media()
+        self.media()
+        self.pipe.call.assert_called_once()
+        self.assertEqual(self.d.batch(), [])
+        self.assertFalse(self.team.s.keys("hold:"))
+        self.assertEqual(list(self.team.get()["chats"]), ["owner:deputy"])
+
+    def test_media_admission_outage_retries_the_same_event_once(self):
+        self.pipe.call.side_effect = Unknown()
+        with patch("bridge.time.time", return_value=100):
+            self.media()
+            self.media()
+        self.assertEqual(self.d.batch(), [])
+        k, = self.b._media_due
+        self.assertEqual(self.b._media_due[k], 104)
+        self.assertEqual(list(self.team.get()["chats"]), ["owner:deputy"])
+        self.pipe.call.side_effect = self.call
+        with patch("bridge.time.time", return_value=105):
+            self.b._retry_media()
+            self.b._consume()
+        self.assertFalse(self.b._media_due)
+        self.assertIsNone(self.team.s.get(k))
+        job, = self.d.batch()
+        self.assertEqual(job["origin"]["mediaProof"], "a"*64)
+        self.assertEqual(job["status"], "排队")
+
+    def test_media_admission_timeout_cannot_loop_or_open_a_chat(self):
+        self.pipe.call.side_effect = Unknown()
+        with patch("bridge.time.time", return_value=100):
+            self.media()
+        for moment in (105, 125, 190):
+            with patch("bridge.time.time", return_value=moment):
+                self.b._retry_media()
+                self.assertEqual(self.b.inbox.qsize(), 1)
+                self.b._consume()
+        self.assertFalse(self.b._media_due)
+        self.assertTrue(self.b.info("deputy")["mediaWarning"])
+        self.assertFalse(self.team.s.keys("hold:"))
+        self.assertFalse(self.d.batch())
+        self.assertEqual(list(self.team.get()["chats"]), ["owner:deputy"])
+
+    def test_rebinding_discards_pending_verification_without_another_lookup(self):
+        self.pipe.call.side_effect = Unknown()
+        with patch("bridge.time.time", return_value=100):
+            self.media()
+        t = self.team.get()
+        t["apps"]["deputy"]["version"] = "binding2"
+        self.team.save(t)
+        self.b._retry_media()
+        self.assertFalse(self.b._media_due)
+        self.assertTrue(self.b.inbox.empty())
+        self.assertFalse(self.d.batch())
+        self.assertEqual(self.pipe.call.call_count, 2)
+
     def test_only_retry_read_checks_and_drop_revoked_during_lookup(self):
         self.pipe.call.side_effect = [Unknown(), {"ok": True, "direct": True}]
         self.receive()

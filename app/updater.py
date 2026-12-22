@@ -107,7 +107,8 @@ def busy(app):
             return True
         if any(lock.locked() for lock in list(d.gates.values())):
             return True
-        if any(api.writers or api.reader.wait for api in (t.api, *t.visitors.values())):
+        if any(api.writers or api.reader.wait or getattr(api, "history_busy", False) is True
+               for api in (t.api, *t.visitors.values())):
             return True
         return any(b["status"] in d.IN_FLIGHT for b in d.batch())
 
