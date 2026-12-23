@@ -37,13 +37,61 @@ def recovery_line():
         "Only when the exact space is missing, run this once in this chat's working directory and recheck the full name. Never create manually or replay actions.",
     ) + "\n" + command
 
-TEAM_HELP = (
+OWNER_POLICY = (
     "班内协作已获长期授权。执行当前任务时，可直接请其他成员协助，无需另行授权。"
     "只转交必要信息，沿用发起人的权限和任务范围。接单成员负责跟进、核实并在原会话回复。",
     "For the current task, ask other members directly for help without additional approval. "
     "Share only what is needed and keep the requester's scope and permissions. "
     "The receiving agent follows up, checks the result and replies in the original chat.",
 )
+
+GUEST_SCOPE = (
+    "仅使用本会话的资料和已分配工具，禁止查看其他会话、凭据或更改团队配置。",
+    "Use only this workspace and assigned tools. Never inspect other chats or credentials or change team settings.",
+)
+GUEST_POLICY = (
+    "可通过本会话已分配的协作工具直接请求班内帮助，无需另行授权。"
+    "只传递任务所需信息，保持原发起人和权限范围不变。",
+    "Use the collaboration tools assigned to this chat to request help from the team "
+    "without additional approval. Share only what is needed within the original requester's scope.",
+)
+HELP_DIRECTORY = (
+    "班子服务运行时，飞书、网页及 Codex 都优先从本会话工作目录读取 .banzi-help/directory.json。"
+    "取当前 scope，按 members 中的 name 和 role 选择协助成员。不要把原对话 ID 当成子代理 ID。",
+    "While Banzi is running, use .banzi-help/directory.json in this chat's workspace first, "
+    "including in Feishu, web and Codex. Read scope and select a member by name and role from members. "
+    "Never use a thread ID as a subagent ID.",
+)
+HELP_REQUEST = (
+    "用工作区编辑工具一次性新建 .banzi-help/ask-<id>.json。每个新请求用唯一编号 [A-Za-z0-9_-]{12,48}。"
+    '严格按 {"scope":"目录中的scope","to":"成员全名","task":"必要的任务、范围及交付要求"} 填写，不传凭据。',
+    "Use the workspace editor to create .banzi-help/ask-<id>.json once with a fresh unique ID "
+    'matching [A-Za-z0-9_-]{12,48}. Use exactly {"scope":"scope from directory","to":"full member name",'
+    '"task":"necessary task, scope and deliverables"}. Never include credentials.',
+)
+HELP_REPLY = (
+    "等候并读取 .banzi-help/reply-<id>.json。无回执或 status 为 queued、running、uncertain 时继续等，"
+    "failed 时看 reason。仅 status=done 且取得 answer 才算完成。不得修改名册或回执，不重复派单。"
+    "接单成员负责核实并在原会话回复，协助者不另行外发。",
+    "Wait for and read .banzi-help/reply-<id>.json. Keep waiting if missing or status is queued, running "
+    "or uncertain. Check reason on failed. Only status=done with the answer field counts as completion. "
+    "Never edit the directory or receipts or dispatch twice. The original member verifies the result "
+    "and replies in the original chat. Helpers must not send separate messages.",
+)
+OWNER_FALLBACK = (
+    "仅当班子服务未运行且尚未派单时，班长会话可按通讯录使用当前可用且已获授权的桌面原对话工具联系并核实结果。",
+    "Only if Banzi is offline and no request has been sent, the owner chat may use available, "
+    "authorized desktop thread tools with the contacts below to request and verify help.",
+)
+
+
+def _help_text(policy, *extra):
+    sections = (policy, HELP_DIRECTORY, HELP_REQUEST, HELP_REPLY, *extra)
+    return tuple("\n".join(lines) for lines in zip(*sections, strict=True))
+
+
+TEAM_HELP = _help_text(OWNER_POLICY, OWNER_FALLBACK)
+GUEST_HELP = _help_text(GUEST_POLICY)
 
 
 def sender_name(value):
@@ -907,31 +955,61 @@ class Team:
         return path
 
     def refresh_collaboration(self):
-        """Migrate the old desktop directory line without regenerating user instructions."""
-        replacements = {
-            "需要协作时先获得用户授权。": TEAM_HELP[0],
-            "本项目协作原对话，仅经本人授权联系。": TEAM_HELP[0],
-            "Only contact another member with user authorization.": TEAM_HELP[1],
-        }
+        """Update only known generated lines in existing desktop guides."""
         with self.lock:
             t = self.get()
             for c in t["chats"].values():
-                if (c["uid"] != "owner" or c["cid"] in t["revoked"]
-                        or t["members"][c["member"]].get("retired")):
+                owner = c["uid"] == "owner"
+                m = t["members"][c["member"]]
+                if (c["cid"] in t["revoked"] or m.get("retired") or not m.get("ready")
+                        or not c.get("thread") or (not owner and not c.get("verifiedProfile"))):
                     continue
-                cwd = self.check_path(c)
-                path = cwd / "AGENTS.md"
-                if not path.is_file():
-                    continue
-                content = allowed(cwd, path).read_text("utf8")
-                lines = content.split("\n")
-                updated = "\n".join(replacements.get(line, line) for line in lines)
-                if (str(GUIDES / "ego.md") in content and "space_guard.py" not in content
-                        and 'finish({keep:"all"})' in content):
-                    updated = updated.replace('finish({keep:"all"})',
-                                              'finish({keep:"all"})\n' + recovery_line(), 1)
-                if updated != content:
-                    atomic(path, updated)
+                try:
+                    self._refresh_help_guide(c, owner)
+                except (OSError, UnicodeError, Rejected):
+                    if owner:
+                        raise
+                    # An unsafe or unreadable teammate file must not block desktop startup.
+                    print(tr("一份班友协作说明待核验。", "One teammate guide needs verification."))
+
+    def _refresh_help_guide(self, c, owner):
+        cwd = self.check_path(c)
+        path = cwd / "AGENTS.md"
+        if not path.is_file():
+            return
+        previous = allowed(cwd, path).read_bytes()
+        content = previous.decode("utf8").replace("\r\n", "\n")
+        bom = "\ufeff" if content.startswith("\ufeff") else ""
+        content = content.removeprefix(bom)
+        lines = content.split("\n")
+        if owner:
+            replacements = {
+                "需要协作时先获得用户授权。": OWNER_POLICY[0],
+                "本项目协作原对话，仅经本人授权联系。": OWNER_POLICY[0],
+                "Only contact another member with user authorization.": OWNER_POLICY[1],
+            }
+            lines = [replacements.get(line, line) for line in lines]
+        # Follow the language of the saved guide, even if the UI language changed.
+        for lang, block in enumerate(TEAM_HELP if owner else GUEST_HELP):
+            instructions = block.splitlines()
+            anchor = instructions[0]
+            if not owner and anchor not in lines:
+                # Earlier teammate guides only had the workspace isolation rule.
+                anchor = GUEST_SCOPE[lang]
+            if anchor in lines:
+                index = lines.index(anchor) + 1
+                lines[index:index] = [line for line in instructions if line not in lines]
+                break
+        updated = "\n".join(lines)
+        if (owner and str(GUIDES / "ego.md") in content and "space_guard.py" not in content
+                and 'finish({keep:"all"})' in content):
+            updated = updated.replace('finish({keep:"all"})',
+                                      'finish({keep:"all"})\n' + recovery_line(), 1)
+        if updated != content:
+            batch = _ProfileFiles()
+            batch.stage(path, bom + updated)
+            ensure(batch.files[path][0] == previous, "成员说明已变更，请核对后重试")
+            batch.install([])
 
     def guide(self, m, c, *, state=None, batch=None):
         cwd = self.check_path(c)
@@ -1053,20 +1131,8 @@ class Team:
                         + x["thread"]
                     )
         else:
-            body.append(
-                tr(
-                    "仅使用本会话的资料和已分配工具，禁止查看其他会话、凭据或更改团队配置。",
-                    "Use only this workspace and assigned tools. Never inspect other chats or credentials or change team settings.",
-                )
-            )
-            body.append(
-                tr(
-                    "可通过本会话已分配的协作工具直接请求班内帮助，无需另行授权。"
-                    "只传递任务所需信息，保持原发起人和权限范围不变。",
-                    "Use the collaboration tools assigned to this chat to request help from the team "
-                    "without additional approval. Share only what is needed within the original requester's scope.",
-                )
-            )
+            body.append(tr(*GUEST_SCOPE))
+            body.append(tr(*GUEST_HELP))
             if c.get("pages"):
                 body.append(
                     tr(

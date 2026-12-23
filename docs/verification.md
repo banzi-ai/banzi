@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.33 | 用模拟团队验证飞书、网页、Codex 的班内协作、班友独立会话、并发、回执核对、防止重复派单和新成员接入。 |
 | 班子 Banzi 0.2.0-alpha.32 | 用模拟对话验证首屏与历史翻页、快速切换、历史失败记录、附件内容核验、撤回和网络异常重试。 |
 | 班子 Banzi 0.2.0-alpha.31 | 用模拟成员验证牛马类型切换、改名后绑定、权限拒绝、个人经验保留、复盘周期及写入失败回退。 |
 | 班子 Banzi 0.2.0-alpha.30 | 用模拟清单验证启动和使用前检查、并发补建、编号变化、重名及回执不明时停止。 |
@@ -52,6 +53,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.33** uses a synthetic team to check collaboration across Feishu, the web and Codex, isolated teammate chats, concurrent requests, receipt matching, duplicate prevention and new hires.
 
 **Banzi 0.2.0-alpha.32** uses synthetic conversations to check paging, rapid switching, older delivery failures, attachment verification, withdrawals and retries after network errors.
 

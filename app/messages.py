@@ -13,7 +13,7 @@ from urllib.parse import unquote
 import deputy
 from native import Busy, GuidePending, Rejected, Unknown, find_turn, in_progress, key
 from settings import tr
-from team import Team as Team, allowed, ensure
+from team import Team as Team, allowed, atomic, ensure
 
 LEGACY_HINTS = (
     "【渠道提示】业务提问请用本轮最终答复列出问题和编号选项，等待飞书回复，不用桌面提问卡。",
@@ -237,6 +237,218 @@ def feishu_delivery(c, answer):
     return body, files, False
 
 
+class Collaboration:
+    """A chat-local inbox. Only the dispatcher selects identities and submits turns."""
+
+    NAME = re.compile(r"ask-([A-Za-z0-9_-]{12,48})\.json")
+    VIA = "协作"
+
+    def __init__(self, dispatcher):
+        self.d = dispatcher
+        self.team = dispatcher.team
+        self.s = dispatcher.s
+        self.finished = {}
+        self.directories = {}
+
+    @staticmethod
+    def enabled(t, c):
+        return bool(
+            # Old chats can retain creating=True after a verified thread was linked.
+            c and c.get("thread")
+            and c["cid"] == c["uid"] + ":" + c["member"]
+            and c["cid"] not in t["revoked"]
+            and t["chats"].get(c["cid"]) == c
+            and (m := t["members"].get(c["member"]))
+            and m.get("ready") and not m.get("retired")
+            and (c["uid"] == "owner" or (
+                settings.is_guest_enabled() and c.get("verifiedProfile")
+                and c["uid"] in t["people"]
+            ))
+        )
+
+    @staticmethod
+    def scope(c):
+        return key("help-v1", c["cid"], c["thread"], c.get("project"), c.get("verifiedProfile"))
+
+    def valid(self, t, b):
+        ref = b["help"]
+        src = t["chats"].get(ref["source"])
+        dst = t["chats"].get(b["cid"])
+        return bool(
+            self.enabled(t, src) and self.enabled(t, dst)
+            and src["uid"] == dst["uid"] and src["member"] != dst["member"]
+            and self.scope(src) == ref["scope"] and self.scope(dst) == ref["destination"]
+            and b["thread"] == dst["thread"]
+        )
+
+    def directory(self, c):
+        folder = self.team.check_path(c) / ".banzi-help"
+        if not folder.exists():
+            folder.mkdir(mode=0o700, exist_ok=True)
+        ensure(folder.is_dir() and not folder.is_symlink() and folder.resolve(strict=True) == folder)
+        return folder
+
+    @staticmethod
+    def publish(folder, name, data):
+        path = folder / name
+        ensure(folder.resolve(strict=True) == folder and not path.is_symlink())
+        if path.exists():
+            allowed(folder, path)
+        body = json.dumps(data, ensure_ascii=False) + "\n"
+        if path.exists() and path.stat().st_size <= 256000 and path.read_bytes() == body.encode():
+            return
+        atomic(path, body)
+
+    @staticmethod
+    def roster(t, source):
+        return [m for m in t["members"].values()
+                if m["id"] != source["member"] and m.get("ready") and not m.get("retired")
+                and source["uid"] + ":" + m["id"] not in t["revoked"]]
+
+    def scan(self):
+        t = self.team.get()
+        for c in t["chats"].values():
+            if not self.enabled(t, c):
+                continue
+            try:
+                folder = self.directory(c)
+                directory = dict(scope=self.scope(c), members=[
+                    dict(name=m["name"], role=m["role"]) for m in self.roster(t, c)
+                ])
+                path = folder / "directory.json"
+                if self.directories.get(path) != directory or not path.is_file():
+                    self.publish(folder, path.name, directory)
+                    self.directories[path] = directory
+                for ask in folder.glob("ask-*.json"):
+                    match = self.NAME.fullmatch(ask.name)
+                    if match:
+                        self.handle(c, folder, ask, match[1])
+            except (OSError, Rejected, ValueError, RuntimeError):
+                # A broken or replaced workspace cannot hold up other members.
+                continue
+
+    def handle(self, c, folder, ask, tag):
+        reply = "reply-" + tag + ".json"
+        stamp = None
+        try:
+            stamp = (self.scope(c), ask.stat().st_mtime_ns, ask.stat().st_size)
+            if self.finished.get(ask) == stamp and (folder / reply).is_file():
+                return
+            allowed(folder, ask)
+            ensure(0 < stamp[2] <= 32768)
+            with ask.open("rb") as file:
+                raw = file.read(32769)
+            ensure(len(raw) == stamp[2])
+            request = json.loads(raw.decode("utf-8-sig"))
+            ensure(isinstance(request, dict) and set(request) == {"scope", "to", "task"}
+                   and request["scope"] == stamp[0] and isinstance(request["to"], str)
+                   and isinstance(request["task"], str) and request["task"].strip()
+                   and len(request["task"]) <= 8000 and "\x00" not in request["task"])
+            rid = "msg:" + key(self.VIA, stamp[0], tag.lower())
+            b = self.s.get(rid)
+            if b is None:
+                ensure(not self.s.get("help-failed:" + rid))
+                try:
+                    b = self.accept(c, request, rid, tag)
+                except (OSError, Rejected, Unknown, KeyError, ValueError):
+                    self.s.put("help-failed:" + rid, True)
+                    raise
+            ensure(b["via"] == self.VIA and b["help"]["source"] == c["cid"]
+                   and b["help"]["tag"] == tag
+                   and b["help"]["scope"] == stamp[0] and b["help"]["to"] == request["to"]
+                   and b["text"] == request["task"])
+            result = self.result(b)
+        except (OSError, ValueError, Rejected, Unknown, KeyError, RecursionError) as exc:
+            result = dict(status="failed", reason=tr(
+                "请核对成员全名、当前会话、请求编号和内容。", "Check the name, chat, request ID and content."))
+            if isinstance(exc, Rejected) and str(exc) == "Circular collaboration":
+                result["reason"] = tr("这次转交会产生循环，请直接返回已有结果。",
+                                      "This handoff would form a loop. Return your findings directly.")
+        try:
+            with self.s.lock:
+                fresh = self.team.get()
+                if not self.enabled(fresh, c) or self.directory(c) != folder:
+                    return
+                if result["status"] == "done" and not self.valid(fresh, b):
+                    result = dict(status="failed", reason=tr("会话已变更。", "Chat changed."))
+                self.publish(folder, reply, result)
+                if stamp and result["status"] in ("done", "failed"):
+                    self.finished[ask] = stamp
+        except (OSError, Rejected, ValueError, RuntimeError):
+            return
+
+    def accept(self, c, request, rid, tag):
+        with self.s.lock:
+            t = self.team.get()
+            ensure(self.enabled(t, c))
+            self.team.check_path(c)
+            targets = [m for m in self.roster(t, c) if m["name"] == request["to"]]
+            ensure(len(targets) == 1)
+            m = targets[0]
+            dest = c["uid"] + ":" + m["id"]
+            # Reject A -> B -> ... -> A without restricting independent work.
+            graph = defaultdict(set)
+            for row in self.d.batch(states=self.d.IN_FLIGHT):
+                if row["via"] == self.VIA:
+                    graph[row["help"]["source"]].add(row["cid"])
+            seen, todo = set(), [dest]
+            while todo:
+                node = todo.pop()
+                ensure(node != c["cid"], "Circular collaboration")
+                if node not in seen:
+                    seen.add(node)
+                    todo.extend(graph[node])
+            dst = t["chats"].get(dest)
+            if dst is None:
+                # Only the requester's own isolated chat may be provisioned.
+                # Never fall back to the owner's credentials or grant Feishu visibility.
+                ensure(c["uid"] != "owner")
+                dst = self.team.chat(t, m, c["uid"])
+            ensure(self.enabled(t, dst) and dst["uid"] == c["uid"] and dst["member"] == m["id"])
+            self.team.check_path(dst)
+            ref = dict(source=c["cid"], scope=self.scope(c), destination=self.scope(dst),
+                       name=t["members"][c["member"]]["name"], to=m["name"], tag=tag)
+            b = dict(id=rid, via=self.VIA, cid=dest, thread=dst["thread"], origin=None,
+                     help=ref, text=request["task"], files=[], status="排队", created=time.time())
+            ensure(self.valid(t, b) and self.s.get(rid) is None)
+            self.s.put(rid, b)
+            self.d.wake.set()
+            return b
+
+    def result(self, b):
+        state = b["status"]
+        if state == "完成" and b.get("answer"):
+            return dict(status="done", answer=b["answer"])
+        if state in self.d.IN_FLIGHT:
+            return dict(status={"排队": "queued", "核实中": "uncertain", "提交中": "uncertain"}.get(state, "running"))
+        return dict(status="failed", reason=b.get("helpError") or tr(
+            "协作已停止或无法核实独立答复。", "Stopped or could not verify the separate reply."))
+
+    @staticmethod
+    def note(b):
+        ref = b["help"]
+        return ("【协作】" + b["text"] + "\n" + tr(
+            f"【班内协作】来自{ref['name']}，编号 {ref['tag']}。沿用原发起人和任务范围，"
+            "只在本轮最终答复中返回可交接的结果。由发起成员回复用户，不另行发送、转派回发起人或执行管理计划。",
+            f"[Team help] From {ref['name']}, request {ref['tag']}. Keep the original scope. "
+            "Return a final answer for the requesting member. Do not contact the user separately, "
+            "delegate back to the sender or execute a management plan.",
+        ))
+
+    def complete(self, b, turn):
+        # An unrelated steer or a mixed turn must never be relayed as a result.
+        inputs = [x for x in turn["items"] if x["type"] == "userMessage"]
+        finals = [x for x in turn["items"] if x["type"] == "agentMessage"
+                  and x.get("phase") in (None, "final_answer") and content(x)]
+        if (not self.valid(self.team.get(), b) or len(inputs) != 1 or not finals
+                or content(inputs[0]) != b.get("submittedText")
+                or inputs[0].get("clientId") not in (None, b.get("client"))
+                or is_question(finals[-1]) or deputy.OPEN in content(finals[-1])):
+            self.d.change(b, "明确失败")
+            return
+        self.d.change(b, "完成", answer=content(finals[-1]))
+
+
 class Dispatcher:
     IN_FLIGHT = frozenset(("排队", "提交中", "核实中", "已提交", "插话", "交付中"))
     UNMATCHED = frozenset(("排队", "提交中", "核实中", "明确失败", "回执不明", "附件无法访问"))
@@ -255,6 +467,7 @@ class Dispatcher:
         self._job_versions = {}
         self._last_row = 0
         self._anchors = OrderedDict()
+        self.help = Collaboration(self)
 
     def accept(self, c, request, text, files=(), via="web", origin=None):
         ensure(
@@ -310,6 +523,8 @@ class Dispatcher:
             return False
         if b["via"] == "web":
             return c["uid"] == "owner"
+        if b["via"] == Collaboration.VIA:
+            return self.help.valid(t, b)
         a = t["apps"].get(c["member"])
         o = b.get("origin")
         if (
@@ -371,6 +586,8 @@ class Dispatcher:
                 self.change(b, "已停止")
 
     def check_access(self, b):
+        if b["via"] == Collaboration.VIA:
+            return self.help.valid(self.team.get(), b)
         if b["via"] == "web":
             return True
         if b.get("retryCheckAt", 0) > time.time():
@@ -498,6 +715,8 @@ class Dispatcher:
             self.change(b, b["status"], guideReason=reason)
 
     def note(self, c, b):
+        if b["via"] == Collaboration.VIA:
+            return self.help.note(b)
         if b.get("queue_id") and b.get("queue_text"):
             return b["queue_text"]
         lines = ["【" + b["via"] + "】" + b["text"]] + [
@@ -704,6 +923,9 @@ class Dispatcher:
             if turn["status"] != "completed":
                 self.change(b, "明确失败")
                 continue
+            if b["via"] == Collaboration.VIA:
+                self.help.complete(b, turn)
+                continue
             result = self.resolve_plan(c, turn, todo)
             if b["via"] == "web":
                 self.change(b, "完成")
@@ -754,7 +976,8 @@ class Dispatcher:
                 self.change(b, "回执不明")
         pending = []
         for b in todo:
-            if b["status"] == "排队" and self.check_access(b):
+            if (b["status"] == "排队" and b.get("helpRetryAt", 0) <= time.time()
+                    and self.check_access(b)):
                 self.acknowledge(b)
                 if b["status"] == "排队":
                     pending.append(b)
@@ -762,6 +985,19 @@ class Dispatcher:
             b["status"] == "核实中" and not b.get("queue_id") for b in todo
         ):
             return
+        # Keep the target's own work and each helper request on distinct turns.
+        # A direct user can still get the Feishu acknowledgement while waiting.
+        ongoing = [j for j in todo if j["status"] in ("提交中", "核实中", "已提交", "插话")]
+        if any(j["via"] == Collaboration.VIA for j in ongoing):
+            return
+        ordinary = [j for j in pending if j["via"] != Collaboration.VIA]
+        if ordinary:
+            pending = ordinary
+        elif ongoing:
+            return
+        else:
+            pending = pending[:1]
+        helping = pending[0]["via"] == Collaboration.VIA
         payload, accepted = [], []
         for b in pending:
             try:
@@ -781,12 +1017,31 @@ class Dispatcher:
                        and self.s.get(b["id"]) == b for b in pending):
                 return
             for b in pending:
-                self.change(b, "提交中", client=client)
+                if helping:
+                    self.change(b, "提交中", client=client, submittedText=payload[0]["text"])
+                else:
+                    self.change(b, "提交中", client=client)
         try:
-            tid, action = api.send(m, c, payload, client)
+            if helping:
+                send = getattr(api, "send_collaboration", None)
+                if not send and self.team.mockapi:
+                    send = api.send
+                ensure(send is not None)
+                tid, action = send(m, c, payload, client)
+                if not tid or action != "已提交":
+                    raise Unknown("Unconfirmed collaboration")
+            else:
+                tid, action = api.send(m, c, payload, client)
         except Busy:
             for b in pending:
-                self.change(b, "排队")
+                if helping:
+                    # Busy proves no turn was started. Avoid launching a new
+                    # client on every dispatcher tick when a desktop owns it.
+                    delay = min(15, 2 * b.get("helpDelay", 1))
+                    self.change(b, "排队", client=None, helpDelay=delay,
+                                helpRetryAt=time.time() + delay)
+                else:
+                    self.change(b, "排队")
         except Rejected:
             for b in pending:
                 self.change(b, "明确失败")
@@ -804,6 +1059,11 @@ class Dispatcher:
 
     def service(self, stopping=None):
         while stopping is None or not stopping.is_set():
+            try:
+                self.help.scan()
+            except (OSError, Rejected, Unknown, ValueError, KeyError, RuntimeError):
+                # A broken workspace must not interrupt the main delivery loop.
+                pass
             with self.s.lock:
                 todo = {r[0] for r in self._index_jobs().values() if r[4] in self.IN_FLIGHT}
             for cid in todo:

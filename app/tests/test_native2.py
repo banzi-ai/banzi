@@ -199,6 +199,279 @@ class Insertion(Fixture):
         self.api.call.assert_not_called()
 
 
+class Collaboration(Fixture):
+    """A fake app-server, including the original workspace and approval checks."""
+
+    def setUp(self):
+        super().setUp()
+        self.member["ready"] = True
+        self.payload = [dict(type="text", text="Question")]
+        self.watcher = Mock()
+        self.enterContext(patch.object(native, "threading", wraps=threading, Thread=self.watcher))
+        self.desktop = self.enterContext(patch.object(native.settings, "desktop", return_value=False))
+        self.target()
+
+    def target(self, *, guest=True, desktop=False):
+        self.desktop.return_value = desktop
+        if guest:
+            self.client = native.Native(self.cwd, True, self.p)
+            self.c = dict(self.chat)
+        else:
+            self.client = native.Native(self.root)
+            cwd = self.root / "项目" / "班长" / self.member["id"]
+            cwd.mkdir(parents=True, exist_ok=True)
+            self.c = dict(uid="owner", member="helper", cid="owner:helper",
+                          cwd=str(cwd), thread="thread",
+                          project="desktop-project" if desktop else self.client.project(cwd.parent, "Test"))
+        self.api = self.client._connect()
+        self.api.close = Mock()
+        self.api.call = Mock(side_effect=self.rpc)
+        self.client._connect = Mock(return_value=self.api)
+        self.client.reader.call = Mock(side_effect=AssertionError("no desktop queue fallback"))
+        self.client._enqueue = Mock(side_effect=AssertionError("no queue fallback"))
+        self.pre = dict(id="thread", cwd=self.c["cwd"], projectId=self.c["project"],
+                        status=dict(type="notLoaded"))
+        self.post = dict(self.pre, status=dict(type="idle"),
+                         turns=[dict(id="old", status="completed", items=[])])
+        self.queue = [dict(data=[]), dict(data=[])]
+        self.receipt = dict(turn=dict(id="new"))
+        self.resume = dict(
+            thread=self.pre, cwd=self.c["cwd"], approvalsReviewer="auto_review",
+            approvalPolicy=native.thread_permissions(self.c, guest)["approvalPolicy"],
+            activePermissionProfile=dict(id=self.c.get("verifiedProfile", ":workspace")),
+            runtimeWorkspaceRoots=[self.c["cwd"]],
+            sandbox=dict(type="workspaceWrite", networkAccess=False,
+                         writableRoots=[self.c["cwd"]], excludeTmpdirEnvVar=guest,
+                         excludeSlashTmp=guest),
+        )
+
+    def rpc(self, method, **params):
+        self.assertEqual(params["threadId"], self.c["thread"])
+        if method == "thread/read":
+            return dict(thread=self.post if params["includeTurns"] else self.pre)
+        if method == "thread/queue/list":
+            return self.queue.pop(0)
+        if method == "thread/resume":
+            if isinstance(self.resume, Exception):
+                raise self.resume
+            return self.resume
+        if method == "turn/start":
+            if isinstance(self.receipt, Exception):
+                raise self.receipt
+            return self.receipt
+        self.fail(method)
+
+    def send(self):
+        return self.client.send_collaboration(self.member, self.c, self.payload, "client")
+
+    def methods(self):
+        return [c.args[0] for c in self.api.call.call_args_list]
+
+    def test_owner_and_isolated_guest_only_start_new_turn_with_original_permissions(self):
+        for desktop in (False, True):
+            for guest in (False, True):
+                with self.subTest(guest=guest, desktop=desktop):
+                    self.target(guest=guest, desktop=desktop)
+                    self.watcher.reset_mock()
+                    self.assertEqual(self.send(), ("new", "已提交"))
+                    self.assertEqual(self.methods(), [
+                        "thread/read", "thread/queue/list", "thread/resume",
+                        "thread/read", "thread/queue/list", "turn/start",
+                    ])
+                    resume = self.api.call.call_args_list[2].kwargs
+                    for k, v in native.thread_permissions(self.c, guest).items():
+                        self.assertEqual(resume[k], v)
+                    self.api.call.assert_called_with(
+                        "turn/start", threadId="thread", input=self.payload,
+                        clientUserMessageId="client", model="demo", effort="medium",
+                    )
+                    self.watcher.assert_called_once_with(
+                        target=self.client._watch, args=(self.c, self.api), daemon=True
+                    )
+                    self.watcher.return_value.start.assert_called_once()
+                    self.assertIs(self.client.writers["thread"], self.api)
+                    self.api.close.assert_not_called()
+                    self.client.read(self.c)  # An older completed turn cannot release this writer.
+                    self.api.close.assert_not_called()
+                    self.post["turns"].append(dict(id="new", status="completed", items=[]))
+                    self.client.read(self.c)
+                    self.api.close.assert_called_once()
+                    self.assertFalse(self.client.writers)
+
+    def test_mismatched_chat_member_profile_and_workspace_fail_before_read(self):
+        self.target(desktop=True)
+        for change in (dict(uid="owner", cid="owner:helper"), dict(member="other"),
+                       dict(cid="other:helper"), dict(cwd=str(self.root)),
+                       dict(verifiedProfile="wrong"), dict(thread=""), dict(creating=True, thread=None)):
+            with self.subTest(change=change), self.assertRaises(native.Rejected):
+                self.client.send_collaboration(self.member, dict(self.c, **change), self.payload, "c")
+        with self.assertRaises(native.Rejected):
+            self.client.send_collaboration(self.member, self.c, self.payload, "")
+        for change in (dict(id="other"), dict(ready=False), dict(retired=True)):
+            with self.assertRaises(native.Rejected):
+                self.client.send_collaboration(dict(self.member, **change), self.c, self.payload, "c")
+        self.api.call.assert_not_called()
+
+    def test_legacy_creating_marker_needs_the_verified_original_thread(self):
+        for guest in (False, True):
+            with self.subTest(guest=guest):
+                self.target(guest=guest, desktop=True)
+                self.c["creating"] = True
+                self.pre["id"] = "unrelated"
+                with self.assertRaises(native.Rejected):
+                    self.send()
+                self.assertEqual(self.methods(), ["thread/read"])
+                self.target(guest=guest, desktop=True)
+                self.c["creating"] = True
+                self.assertEqual(self.send(), ("new", "已提交"))
+                self.assertNotIn("thread/start", self.methods())
+                self.assertTrue(self.c["creating"])
+
+    def test_wrong_thread_project_and_unverified_resume_are_rejected(self):
+        for key in ("id", "projectId", "cwd", "approvalPolicy"):
+            with self.subTest(key=key):
+                self.target(desktop=True)
+                (self.resume if key == "approvalPolicy" else self.pre)[key] = "other"
+                with self.assertRaises(native.Rejected):
+                    self.send()
+                self.assertNotIn("turn/start", self.methods())
+                self.api.close.assert_called_once()
+
+    def test_existing_writer_and_desktop_writer_are_busy_without_steer_or_enqueue(self):
+        live = self.client.writers["thread"] = Mock()
+        with self.assertRaises(native.Busy):
+            self.send()
+        live.close.assert_not_called()
+        live.send.assert_not_called()
+        self.client._connect.assert_not_called()
+        self.target(guest=False, desktop=True)
+        self.resume = native.OtherWriter()
+        with self.assertRaises(native.Busy):
+            self.send()
+        self.client._enqueue.assert_not_called()
+        self.client.reader.call.assert_not_called()
+        self.assertNotIn("turn/start", self.methods())
+        self.api.close.assert_called_once()
+
+    def test_queue_must_be_proven_empty_before_and_after_resume(self):
+        for index in (0, 1):
+            for page in (dict(data=[dict(id="other")]), dict(data=[], nextCursor="more"), {}):
+                with self.subTest(index=index, page=page):
+                    self.target()
+                    self.queue[index] = page
+                    with self.assertRaises(native.Busy):
+                        self.send()
+                    self.assertNotIn("turn/start", self.methods())
+                    self.assertEqual(self.methods().count("thread/resume"), index)
+                    self.client._enqueue.assert_not_called()
+
+    def test_unknown_preflight_is_safe_to_wait_but_does_not_submit(self):
+        self.resume = native.Unknown()
+        with self.assertRaises(native.Busy):
+            self.send()
+        self.assertNotIn("turn/start", self.methods())
+        self.assertNotIn("turn/steer", self.methods())
+
+    def test_concurrent_calls_start_one_turn_and_lock_only_the_target(self):
+        entering = threading.Barrier(2, timeout=3)
+        first = threading.Event()
+        release = threading.Event()
+
+        def submit():
+            entering.wait()
+            try:
+                return self.send()
+            except native.Busy:
+                return "busy"
+
+        def block(method, **params):
+            if method == "turn/start":
+                first.set()
+                self.assertTrue(release.wait(3))
+            return self.rpc(method, **params)
+
+        self.api.call.side_effect = block
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks = [pool.submit(submit) for _ in range(2)]
+            try:
+                self.assertTrue(first.wait(3))
+                self.assertFalse(self.client._gate("thread").acquire(blocking=False))
+                with self.client._gate("another"):
+                    self.assertFalse(self.client.writers)
+            finally:
+                release.set()
+            self.assertCountEqual([t.result() for t in tasks], [("new", "已提交"), "busy"])
+        self.assertEqual(self.methods().count("turn/start"), 1)
+        self.client._connect.assert_called_once()
+
+    def test_replaced_process_after_queue_check_never_receives_turn_start(self):
+        del self.api.call
+        self.api.proc = Mock()
+        self.api.start = Mock()
+        methods = []
+
+        def write(proc, request):
+            methods.append(request["method"])
+            reply = self.rpc(request["method"], **request["params"])
+            self.api.wait[request["id"]].put(dict(result=reply))
+            if not self.queue:
+                self.api.proc = Mock()
+
+        self.api._write = write
+        with self.assertRaises(native.Unknown):
+            self.send()
+        self.assertEqual(methods[-1], "thread/queue/list")
+        self.assertNotIn("turn/start", methods)
+        self.api.start.assert_called_once()
+
+    def test_activity_after_resume_never_steered_or_closed(self):
+        self.pre["status"] = dict(type="active")
+        with self.assertRaises(native.Busy):
+            self.send()
+        self.assertEqual(self.methods(), ["thread/read"])
+        for update in (dict(status=dict(type="active")),
+                       dict(turns=[dict(id="current", status="inProgress")]),
+                       dict(turns=[dict(id="current", status="interrupted", completedAt=None)])):
+            with self.subTest(update=update):
+                self.target()
+                self.post.update(update)
+                with self.assertRaises(native.Busy):
+                    self.send()
+                self.assertNotIn("turn/start", self.methods())
+                self.assertNotIn("turn/steer", self.methods())
+                self.assertIs(self.client.writers["thread"], self.api)
+                self.api.close.assert_not_called()
+
+    def test_missing_or_stale_receipt_keeps_client_for_reconciliation_only(self):
+        for receipt in (native.Unknown(), OSError(), None, {}, dict(turn=dict(id="old")),
+                        dict(turn=dict(id="new", clientUserMessageId="other")),
+                        dict(turn=dict(id="")), dict(turn=dict(id="new"), threadId="other")):
+            with self.subTest(receipt=receipt):
+                self.target()
+                self.receipt = receipt
+                with self.assertRaises(native.Unknown):
+                    self.send()
+                self.assertIsNone(self.api.turn)
+                self.assertEqual(self.api.pending_client, "client")
+                with self.assertRaises(native.Busy):
+                    self.send()
+                self.assertEqual(self.methods().count("turn/start"), 1)
+                self.client._enqueue.assert_not_called()
+                self.client.read(self.c)
+                self.api.close.assert_not_called()
+                self.post["turns"].append(dict(id="new", status="completed", items=[
+                    dict(type="userMessage", clientId="client")
+                ]))
+                self.client.read(self.c)
+                self.api.close.assert_called_once()
+
+    def test_recovered_client_is_never_submitted_twice(self):
+        self.post["turns"][0]["items"] = [dict(type="userMessage", clientId="client")]
+        with self.assertRaises(native.Unknown):
+            self.send()
+        self.assertNotIn("turn/start", self.methods())
+
+
 class Browser(Fixture):
     def setUp(self):
         super().setUp()
@@ -482,7 +755,7 @@ class HistoryReaders(unittest.TestCase):
         for ids in ([], [None], [""], "a", (str(i) for i in range(501))):
             self.assertFalse(self.client.history_contains(self.chat, ids))
         api.read.assert_not_called()
-        for pages in (
+        for replies in (
             [native.Rejected("unsupported")],
             [dict(data=[dict(id="a")])],
             [dict(data=[dict(id="a"), dict(id="b", itemsView="full")])],
@@ -491,9 +764,9 @@ class HistoryReaders(unittest.TestCase):
             [dict(data=[dict(id=str(i))], nextCursor=str(i)) for i in range(5)],
         ):
             api.call.reset_mock()
-            api.call.side_effect = pages
+            api.call.side_effect = replies
             self.assertFalse(self.client.history_contains(self.chat, ["a", "b"]))
-            self.assertEqual(api.call.call_count, len(pages))
+            self.assertEqual(api.call.call_count, len(replies))
         api.read.assert_called_with(self.chat, False)
 
     def test_parallel_reads_are_bounded_independent_and_closed(self):

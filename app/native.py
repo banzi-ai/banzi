@@ -913,10 +913,12 @@ class _Connection:
         )
         self.call("thread/name/set", threadId=c["thread"], name=m["name"])
 
-    def resume(self, m, c):
+    def resume(self, m, c, *, only_idle=False):
         tid = c["thread"]
         args = self.config(m, c)
-        self.read(c, False)
+        meta = self.read(c, False)
+        if only_idle:
+            self._require_idle(c, meta)
         if self.resumed != tid:
             r = self.call("thread/resume", threadId=tid, excludeTurns=True, **args)
             self.verify(r, c)
@@ -925,6 +927,35 @@ class _Connection:
                     tr("未接续到原对话", "Unable to resume the same conversation.")
                 )
             self.resumed = tid
+
+    def _require_idle(self, c, thread):
+        if (thread.get("status") or {}).get("type") not in ("idle", "notLoaded"):
+            raise Busy()
+        # An empty first page with a cursor does not prove the queue is empty.
+        page = self.call("thread/queue/list", threadId=c["thread"], limit=1, cursor=None)
+        if (not isinstance(page, dict) or page.get("data") != []
+                or page.get("nextCursor") not in (None, "")):
+            raise Busy()
+
+    def send_collaboration(self, m, c, payload, client_id):
+        # Check before acquiring the writer and again on that exact process.
+        # A disconnected process must never start a turn on a fresh connection.
+        with self.history_process():
+            try:
+                self.resume(m, c, only_idle=True)
+                thread = self.read(c)
+                self._require_idle(c, thread)
+            except (Unknown, OSError) as error:
+                # Read checks may be retried. No turn/start has been issued yet.
+                raise Busy() from error
+            turns = thread["turns"]
+            if (any(t["status"] not in ("completed", "failed", "interrupted") for t in turns)
+                    or (turns and in_progress(turns[-1]))):
+                raise Busy()
+            if find_turn(turns, dict(client=client_id)):
+                raise Unknown(tr("请核对原协作轮次", "Reconcile the original collaboration."))
+            opts = dict(input=payload, threadId=c["thread"], clientUserMessageId=client_id)
+            return self._start_turn(m, opts, prior={t["id"] for t in turns})
 
     def send(self, m, c, payload, client_id):
         self.resume(m, c)
@@ -964,14 +995,28 @@ class _Connection:
             return active, "插话"
         else:
             raise Busy()
+        return self._start_turn(m, opts)
+
+    def _start_turn(self, m, opts, *, prior=None):
         # A lost receipt can still mean the turn started. Reconcile before closing.
-        self.turn = self.started = self.completed = None
-        self.pending_client = client_id
+        with self.lock:
+            if prior is not None and self.started:
+                raise Busy()
+            self.turn = self.started = self.completed = None
+            self.pending_client = opts["clientUserMessageId"]
         try:
             o = self.call("turn/start", **_model_args(m), **opts)
         except Rejected:
             self.pending_client = None
             raise
+        if prior is not None:
+            turn = o.get("turn") if isinstance(o, dict) else None
+            turn_id = turn.get("id") if isinstance(turn, dict) else None
+            if (not isinstance(turn_id, str) or not turn_id.strip() or turn_id in prior
+                    or self.started not in (None, turn_id)
+                    or any(k in row and row[k] != opts[k] for row in (o, turn)
+                           for k in ("threadId", "clientUserMessageId"))):
+                raise Unknown(tr("协作回执待核实", "Unconfirmed collaboration receipt."))
         self.turn = o["turn"]["id"]
         self.pending_client = None
         return self.turn, "已提交"
@@ -1460,28 +1505,70 @@ class Native:
                 api = None
             if api:
                 return api.send(m, c, payload, client_id)
-            api = self._connect()
-            keep = False
-            try:
-                result = api.send(m, c, payload, client_id)
-                keep = True
-                return result
-            except OtherWriter:
-                return self._enqueue(c, payload, client_id)
-            except Rejected:
+            return self._new_writer(m, c, payload, client_id)
+
+    def send_collaboration(self, m, c, payload, client_id):
+        """Start a separate turn on the caller's verified target. Never steer or enqueue."""
+        uid, mid, tid = c.get("uid"), c.get("member"), c.get("thread")
+        # Older chats can retain "creating" after the thread was saved. As in
+        # Team.chat, use only the bound ID and verify that original thread.
+        if (
+            not all(isinstance(v, str) and v.strip()
+                    for v in (uid, mid, tid, c.get("project"), c.get("cwd"), client_id))
+            or m.get("id") != mid or m.get("ready") is not True
+            or m.get("retired")
+            or c.get("cid") != uid + ":" + mid
+            or self.guest != (uid != "owner")
+            or (self.guest and not re.fullmatch("[0-9a-f]{64}", uid))
+        ):
+            raise Rejected(tr("协作会话不匹配", "Collaboration target mismatch."))
+        # Desktop read access alone does not prove write access to that chat.
+        cwd = Path(c["cwd"])
+        expected = self.root if self.guest else self.root / "项目" / "班长" / mid
+        if (
+            cwd != expected or cwd.name != mid or not cwd.is_dir() or cwd.resolve() != cwd
+            or cwd.parent.name != (uid if self.guest else "班长")
+        ):
+            raise Rejected(tr("工作范围不匹配。", "Conversation workspace mismatch."))
+        with self._gate(tid):
+            # Only the watcher/full read may retire an existing writer. Even a
+            # missing start receipt can hide a running turn on that connection.
+            if tid in self.writers:
+                raise Busy()
+            return self._new_writer(m, c, payload, client_id, collaboration=True)
+
+    def _new_writer(self, m, c, payload, client_id, *, collaboration=False):
+        tid = c["thread"]
+        api = self._connect()
+        keep = False
+        try:
+            send = api.send_collaboration if collaboration else api.send
+            result = send(m, c, payload, client_id)
+            keep = True
+            return result
+        except OtherWriter:
+            if collaboration:
                 raise
-            except Exception:
-                # An unacknowledged submission might be running. Never retry it here.
-                keep = api.resumed == tid
-                raise
-            finally:
-                if keep:
-                    self.writers[tid] = api
-                    threading.Thread(
-                        target=self._watch, args=(dict(c), api), daemon=True
-                    ).start()
-                else:
-                    api.close()
+            return self._enqueue(c, payload, client_id)
+        except Rejected:
+            # A post-resume check may have observed new activity. Let the
+            # watcher prove it is safe to release this writer before closing.
+            keep = collaboration and api.resumed == tid
+            raise
+        except Exception as exc:
+            # An unacknowledged submission might be running. Never retry it here.
+            keep = api.resumed == tid
+            if collaboration and not isinstance(exc, Unknown):
+                raise Unknown(tr("协作回执待核实", "Unconfirmed collaboration receipt.")) from exc
+            raise
+        finally:
+            if keep:
+                self.writers[tid] = api
+                threading.Thread(
+                    target=self._watch, args=(dict(c), api), daemon=True
+                ).start()
+            else:
+                api.close()
 
     def close(self):
         with self._history_gate:

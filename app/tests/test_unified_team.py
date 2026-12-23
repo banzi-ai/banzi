@@ -83,6 +83,27 @@ class StandaloneModels(TestCase):
             self.assertIn("类型为" + kind, (cwd / "AGENTS.md").read_text("utf8"))
         self.assertEqual(self.t.get()["chats"], data["chats"])
 
+    def test_first_guide_and_restarted_guide_include_workspace_help(self):
+        self.t.setup()
+        t = self.t.get()
+        mid = "deputy"
+        uid = "b" * 64
+        t["people"][uid] = dict(name="Guest")
+        guest = self.t.chat(t, t["members"][mid], uid)
+        owner = t["chats"]["owner:" + mid]
+        for restart in (False, True):
+            if restart:
+                self.t.setup()
+            for chat in (owner, guest):
+                guide = (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
+                self.assertEqual(guide.count(".banzi-help/directory.json"), 1)
+                self.assertEqual(guide.count(".banzi-help/ask-<id>.json"), 1)
+                self.assertEqual(guide.count(".banzi-help/reply-<id>.json"), 1)
+                if chat is guest:
+                    self.assertNotIn("codex://threads/", guide)
+                    self.assertNotIn(owner["cwd"], guide)
+                    self.assertNotIn(owner["thread"], guide)
+
     def test_configured_effort_overrides_medium_when_supported(self):
         self.provider.model = "regular"
         self.provider.effort = "high"
@@ -209,6 +230,20 @@ class Upgrade(TestCase):
 
     def _guide(self, chat):
         return (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
+
+    def _check_help(self, guide, lang, *, owner):
+        for path in ("directory.json", "ask-<id>.json", "reply-<id>.json"):
+            self.assertEqual(guide.count(".banzi-help/" + path), 1)
+        for field in ("members", "name", "role", "[A-Za-z0-9_-]{12,48}", "status",
+                      "queued", "running", "uncertain", "failed", "reason", "done", "answer"):
+            self.assertIn(field, guide)
+        start = guide.index('{"scope":')
+        example, _ = json.JSONDecoder().raw_decode(guide[start:])
+        self.assertEqual(set(example), {"scope", "to", "task"})
+        self.assertIn("子代理 ID" if lang == "zh" else "subagent ID", guide)
+        self.assertIn("不传凭据" if lang == "zh" else "Never include credentials", guide)
+        self.assertIn("不重复派单" if lang == "zh" else "dispatch twice", guide)
+        self.assertEqual("桌面原对话工具" in guide or "desktop thread tools" in guide, owner)
 
     def _planner(self):
         self.existing()
@@ -358,6 +393,7 @@ class Upgrade(TestCase):
         ):
             with self.subTest(lang=lang), patch.dict(os.environ, BANZI_LANG=lang):
                 def check_guide(chat, guide):
+                    self._check_help(guide, lang, owner=True)
                     self.assertIn(direct, guide.lower())
                     self.assertIn(approval, guide.lower())
                     self.assertNotIn(obsolete, guide.lower())
@@ -411,6 +447,7 @@ class Upgrade(TestCase):
             with self.subTest(lang=lang), patch.dict(os.environ, BANZI_LANG=lang):
                 self.t.sync()
                 isolated = self._guide(guest)
+                self._check_help(isolated, lang, owner=False)
                 self.assertIn(warning, isolated)
                 self.assertIn(
                     "无需另行授权" if lang == "zh" else "without additional approval", isolated
@@ -456,8 +493,55 @@ class Upgrade(TestCase):
         self.t.refresh_collaboration()
         for path, content in expected.items():
             self.assertEqual(path.read_text("utf8"), content)
-        with patch.object(team, "atomic", side_effect=AssertionError("redundant write")):
+        with (patch.object(team, "atomic", side_effect=AssertionError("redundant write")),
+              patch.object(team._ProfileFiles, "replace", side_effect=AssertionError("redundant write"))):
             self.t.refresh_collaboration()
+        self.assertEqual(self.t.get(), t)
+
+    def test_refresh_collaboration_updates_existing_guides_without_rebuilding_them(self):
+        _, original = self.existing()
+        mid = self._hire_editor("Finch")
+        t = self.t.get()
+        guests = []
+        for char in "abcd":
+            uid = char * 64
+            t["people"][uid] = dict(name="Guest " + char)
+            guests.append(self.t.chat(t, t["members"][mid], uid))
+        # Older installs retain this flag even after the original thread was linked.
+        t["chats"][original["cid"]]["creating"] = True
+        guests[0]["creating"] = True
+        t["revoked"].append(guests[2]["cid"])
+        guests[3].pop("verifiedProfile")
+        self.t.save(t)
+        link = "Finch codex://threads/" + t["chats"]["owner:" + mid]["thread"]
+        for index, lang in enumerate(("zh", "en")):
+            # Retain the saved language, original directory, custom text, BOM and CRLF.
+            header = "\ufeff# My guide\r\n"
+            footer = "\r\n\r\n- Keep this line.  \r\n"
+            for chat in (original, *guests):
+                if chat is original:
+                    prior = team.OWNER_POLICY[index] + "\r\n" + link
+                else:
+                    prior = team.GUEST_SCOPE[index]
+                    if chat is not guests[1]:
+                        prior += "\r\n" + team.GUEST_POLICY[index]
+                (Path(chat["cwd"]) / "AGENTS.md").write_bytes((header + prior + footer).encode())
+            with patch.dict(os.environ, BANZI_LANG="zh" if lang == "en" else "en"):
+                self.t.refresh_collaboration()
+            for chat in (original, *guests):
+                path = Path(chat["cwd"]) / "AGENTS.md"
+                owner = chat is original
+                if owner:
+                    body = team.TEAM_HELP[index] + "\n" + link
+                elif chat["cid"] in t["revoked"] or not chat.get("verifiedProfile"):
+                    body = team.GUEST_SCOPE[index] + "\n" + team.GUEST_POLICY[index]
+                else:
+                    body = team.GUEST_SCOPE[index] + "\n" + team.GUEST_HELP[index]
+                self.assertEqual(path.read_bytes(), (header + body.replace("\n", "\r\n") + footer).encode())
+                if chat in (original, guests[0], guests[1]):
+                    self._check_help(self._guide(chat), lang, owner=owner)
+            with patch.object(team._ProfileFiles, "replace", side_effect=AssertionError("redundant write")):
+                self.t.refresh_collaboration()
         self.assertEqual(self.t.get(), t)
 
     def test_management_uses_current_space_including_zero_without_changing_saved_grants(self):
