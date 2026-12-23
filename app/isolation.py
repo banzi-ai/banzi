@@ -193,11 +193,17 @@ def test(p, private, readonly):
         "--",
         *command,
     ]
+    env = dict(os.environ)
+    if not desktop:
+        from provider_config import local_home
+
+        if local := local_home(cwd.parents[2] / ".codex-community"):
+            env["CODEX_HOME"] = str(local)
     try:
         result = subprocess.run(
             args,
             cwd=cwd,
-            env=child_environment(args[0], dict(os.environ)),
+            env=child_environment(args[0], env),
             capture_output=True,
             timeout=45,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

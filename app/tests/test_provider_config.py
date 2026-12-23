@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -83,21 +84,169 @@ class ProviderTests(unittest.TestCase):
         self.assertIsNone(self.detect("login"))
         self.assertEqual(self.detect("api").key, self.value)
 
-    def test_cloud_login_is_never_imported(self):
-        self.auth.write_text(
-            json.dumps({"auth_mode": "chatgpt", "tokens": {"id_token": self.value}})
-        )
-        os.environ["OPENAI_API_KEY"] = "unused"
+    def start(self, mode="setup", auth="auto", signed=True, on_serve=None):
         with (
+            patch.dict(os.environ),
             patch("launch.data_root", return_value=self.root),
+            patch("launch.signed_in", return_value=signed) as probe,
             patch("launch.login") as login,
             patch("launch.check", return_value=True),
-            patch("launch.serve"),
+            patch("launch.serve", side_effect=on_serve, return_value=None),
             patch("team.Team"),
         ):
-            launch.main(["setup", "--no-open"])
-            login.assert_called_once_with(self.root)
+            self.assertEqual(launch.main([mode, "--no-open", "--auth", auth]), 0)
+            self.assertIsNone(providers.local_home(self.home))
+        return probe, login
+
+    def test_local_sign_in_without_importing_tokens(self):
+        self.auth.write_text("must never parse or copy")
+        initial = 'cli_auth_credentials_store = "keyring"\n[mcp_servers.personal]\ncommand="private-fixture"'
+        self.config.write_text(initial)
+        os.environ["OPENAI_API_KEY"] = self.value
+
+        def check(*args):
+            self.assertEqual(os.environ["CODEX_HOME"], str(self.home))
+            self.assertEqual(providers.local_home(self.home), self.source)
+            with self.assertRaises(RuntimeError):
+                providers.local_home(self.root / "other")
+            guest = self.root / "项目" / ("a" * 64) / "helper"
+            guest.mkdir(parents=True, exist_ok=True)
+            for conn in (
+                native._Connection(self.root),
+                native._Connection(guest, True, isolation.profile(guest, [])),
+            ):
+                with (
+                    patch("native.subprocess.Popen") as proc,
+                    patch("native.threading.Thread"),
+                    patch("native.codex_executable", return_value="codex"),
+                    patch.object(conn, "call", return_value={"config": {}}),
+                ):
+                    conn.start()
+                cmd = proc.call_args.args[0]
+                child = proc.call_args.kwargs
+                self.assertEqual(child["env"]["CODEX_HOME"], str(self.source))
+                self.assertNotIn("OPENAI_API_KEY", child["env"])
+                self.assertEqual(child["cwd"], conn.root)
+                self.assertNotIn("cli_auth_credentials_store", str(cmd))
+                self.assertIn("features.hooks=false", cmd)
+                self.assertNotIn("private-fixture", str(cmd))
+                cfg = tomllib.loads(next(x for x in cmd if x.startswith("mcp_servers=")))
+                self.assertEqual(cfg["mcp_servers"]["personal"], {"enabled": False})
+                if conn.guest:
+                    self.assertIn("features.memories=false", cmd)
+                    self.assertIn("features.skip_host_skill_discovery=true", cmd)
+                    self.assertIn('default_permissions="' + conn.profile["name"] + '"', cmd)
+
+        for mode in ("setup", "run", "setup"):
+            probe, login = self.start(mode, on_serve=check)
+            probe.assert_called_once_with(self.source)
+            login.assert_not_called()
+            (self.root / ".private/state.sqlite").touch()
         self.assertFalse((self.home / "auth.json").exists())
+        self.assertEqual(self.auth.read_text(), "must never parse or copy")
+        self.assertEqual(self.config.read_text(), initial)
+
+    def test_extra_tools_fail_closed_and_name_collisions_stay_separate(self):
+        self.config.write_text('[mcp_servers.ego_browser]\ncommand="personal"')
+        launch.prepare(self.root)
+        conn = native._Connection(self.root)
+        with (
+            providers.session(self.source, self.home, "auto", probe=lambda p: True),
+            patch("native.subprocess.Popen"),
+            patch("native.threading.Thread"),
+            patch("native.codex_executable", return_value="codex"),
+            patch.object(conn, "call", return_value={
+                "config": {"mcp_servers": {"unexpected": {"enabled": True}}}
+            }),
+            patch.object(conn, "close") as close,
+        ):
+            tools = providers.scoped_servers({"ego_browser": {"command": "scoped"}})
+            self.assertEqual(tools["ego_browser"], {"enabled": False})
+            self.assertEqual(tools["banzi_ego_browser"], {"command": "scoped"})
+            with self.assertRaises(native.Rejected):
+                conn.start()
+            close.assert_called_once()
+
+    def test_local_status_uses_cli_and_suppresses_its_output(self):
+        os.environ["OPENAI_API_KEY"] = os.environ["CODEX_THREAD_ID"] = self.value
+        with (
+            patch("native.codex_executable", return_value="codex"),
+            patch("launch.subprocess.run") as run,
+            patch("builtins.print") as output,
+        ):
+            for code, stdout, stderr, expected in (
+                (0, b"", b"Logged in using ChatGPT", True),
+                (0, b"Logged in with ChatGPT", b"", True),
+                (0, b"Not logged in with ChatGPT", b"", False),
+                (1, b"Logged in using ChatGPT", b"", False),
+                (0, b"", b"Logged in using an API key", False),
+            ):
+                run.return_value = subprocess.CompletedProcess([], code, stdout, stderr)
+                self.assertIs(launch.signed_in(self.source), expected)
+            self.assertEqual(run.call_args.args[0], ["codex", "login", "status"])
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["CODEX_HOME"], str(self.source))
+            self.assertNotIn("CODEX_THREAD_ID", env)
+            self.assertNotIn("OPENAI_API_KEY", env)
+            run.side_effect = subprocess.TimeoutExpired("status", 15)
+            self.assertFalse(launch.signed_in(self.source))
+            output.assert_not_called()
+
+    def test_pinned_home_cannot_silently_switch_on_logout_or_relocation(self):
+        self.start()
+        with self.assertRaises(RuntimeError):
+            self.start(signed=False)
+        with self.assertRaises(RuntimeError):
+            self.start(auth="login")
+        with patch.dict(os.environ, CODEX_HOME=str(self.root.parent / "other")):
+            with self.assertRaises(RuntimeError):
+                self.start("run")
+        self.start("run")[1].assert_not_called()
+
+    def test_incomplete_setup_does_not_pin_a_directory(self):
+        with (
+            patch.dict(os.environ),
+            patch("launch.data_root", return_value=self.root),
+            patch("launch.signed_in", return_value=True),
+            patch("launch.check", return_value=False),
+            patch("team.Team") as team,
+        ):
+            self.assertEqual(launch.main(["setup", "--no-open"]), 1)
+            team.assert_not_called()
+        self.assertFalse((self.root / ".private/local-codex.sha256").exists())
+        self.start(auth="login")[1].assert_called_once_with(self.root)
+
+    def test_existing_api_only_team_keeps_its_history_directory(self):
+        (self.root / ".private").mkdir(parents=True)
+        (self.root / ".private/state.sqlite").touch()
+        os.environ["OPENAI_API_KEY"] = self.value
+
+        def api_only(*args):
+            self.assertIsNone(providers.local_home(self.home))
+            self.assertEqual(providers.active().key, self.value)
+
+        probe, login = self.start(on_serve=api_only)
+        probe.assert_not_called()
+        login.assert_not_called()
+
+    def test_independent_installs_remain_independent(self):
+        self.start(signed=False)[1].assert_called_once_with(self.root)
+        self.start(auth="login")[0].assert_not_called()
+        self.auth.write_text(json.dumps({"auth_mode": "chatgpt", "tokens": {}}))
+        (self.home / "auth.json").write_text("{}")
+        self.start()[0].assert_not_called()
+        (self.home / "auth.json").unlink()
+        (self.root / ".private/state.sqlite").touch()
+        self.start()[0].assert_not_called()
+        self.assertFalse((self.root / ".private/local-codex.sha256").exists())
+
+    def test_custom_provider_and_explicit_api_do_not_probe_chatgpt(self):
+        os.environ["OPENAI_API_KEY"] = self.value
+        self.start(auth="api")[0].assert_not_called()
+        self.custom()
+        os.environ["FIXTURE_CREDENTIAL"] = self.value
+        self.start()[0].assert_not_called()
+        self.assertFalse((self.root / ".private/local-codex.sha256").exists())
 
     def test_openai_environment_and_file_keys(self):
         for name in ("OPENAI_API_KEY", "CODEX_API_KEY"):

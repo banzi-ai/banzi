@@ -21,6 +21,8 @@ Open **Codex** on your computer and send this message. (Rumor has it the install
 Install and open Banzi for me from https://github.com/banzi-ai/banzi
 ```
 
+On first setup, Banzi prefers your existing ChatGPT sign-in in local Codex. It also recognizes compatible API settings. The six digits on the web page only confirm that you’re opening Banzi on this computer.
+
 ## Give Old Ox a first task
 
 When Banzi opens in your browser, go to **Chats**, select **Old Ox** and try this message.
@@ -82,7 +84,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.33/Banzi-Community-0.2.0-alpha.33.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.34/Banzi-Community-0.2.0-alpha.34.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -107,7 +109,9 @@ We recommend Windows for this preview. Scripts are provided for Apple silicon Ma
 
 1. Install Python 3.12, Node.js 22 with npm and a Codex CLI that supports app-server. Run the standalone setup command above in a fresh extraction. The Mac script installs keyring and cryptography inside a local `.venv`.
 2. Setup checks for Ego. If its CLI is missing, finish the installer from the [official download page](https://lite.ego.app/download), complete onboarding, reopen the terminal and run setup again.
-3. Setup installs the locked Node dependencies, including the Feishu SDK and QR code library. Setup checks your Codex API configuration. Sign in if prompted. Banzi creates a workspace, a conversation and an Ego space for Old Ox. When you sign in to the local web page, check that the six digits in the system prompt match the ones on the page.
+3. Setup installs the locked Node dependencies, including the Feishu SDK and QR code library. If no usable sign-in or API configuration is available, follow the Codex prompt to sign in separately. You can use the same account and any supported browser. Banzi creates a workspace, a conversation and an Ego space for Old Ox. When you first open the local web page, check that the six digits in the system prompt match the ones on the page before approving.
+
+For a separate sign-in, add `--auth login` to the first `setup` command. To select an API, add `--auth api`. Upgrades preserve existing standalone and desktop sign-ins and chats without migrating them.
 4. Open **Chats**, select **Old Ox** and send a first task. Try “Prioritize these tasks and explain your choices. Reply to a customer today, submit a report tomorrow and organize files next week.” Add a follow-up in the same chat or hire another agent. You can do all of this in your browser.
 
 ### CLI
@@ -158,13 +162,17 @@ Banzi does not download Codex or replay requests whose delivery is uncertain. If
 
 ## Standalone data and controls
 
-The standalone installer creates a SQLite database in the current OS user’s local `BanziCommunity` application data directory. The dedicated Codex home is `.codex-community`. Existing desktop chats and sidebar preferences stay intact. Tool permissions and browser availability depend on local settings.
+The standalone installer creates a SQLite database in the current OS user’s local `BanziCommunity` application data directory. When using your local Codex sign-in, Banzi keeps work files separate and creates new chats that may appear in Codex. It shares your local Codex settings and account quota without copying credentials.
+
+With local sign-in, Banzi keeps using the original `CODEX_HOME` directory and follows the account currently signed in there. Avoid switching directories or accounts. If signed out, sign back in through the original local Codex installation and restart Banzi.
+
+Separate sign-in and API setups use `.codex-community`. Existing desktop chats stay intact. Tool permissions and browser availability depend on local settings.
 
 Banzi includes brief, operations, content-planning and data-analysis. It discovers skills under `.codex-community/skills` and copies chosen skills to `imported-skills`. Import only reviewed, trusted folders without secrets.
 
 **When you connect Feishu, teammate access is enabled by default.** Each teammate has a separate conversation with each connected agent. The owner can review their history and work logs. Inform participants and check app visibility before binding. Set `BANZI_ALLOW_GUESTS=0` before startup for owner-only use. See [security notes](docs/SECURITY.md) and [shared page setup](docs/browser.md).
 
-Automatic updates back up `BanziCommunity` to a folder beside it called `BanziUpdates`. Both folders can contain private data. Keep them out of GitHub.
+Automatic updates back up `BanziCommunity` to a folder beside it called `BanziUpdates`. With local sign-in, this backup excludes the native chat history stored in your local Codex directory. Both folders can contain private data. Keep them out of GitHub.
 
 ### Optional settings for standalone installations
 

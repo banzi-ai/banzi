@@ -2,15 +2,21 @@
 
 ## 适用范围
 
-班子 Banzi **0.2.0-alpha.33** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
+班子 Banzi **0.2.0-alpha.34** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
 
-两种安装共用源码。全新独立安装使用专属数据目录和 Codex 环境。原桌面安装使用原入口、原工作区和本机已有的扩展。发布包不含原桌面团队的任何数据、账号凭据、私有技能或业务扩展。**不要把真实工作区、数据库、安装标记或扩展复制进解压目录。** 数据库中的绝对路径可能仍指向正在使用的文件。独立测试应使用合成数据。
+两种安装共用源码。独立安装使用专属数据目录，工作文件与原有项目分开。原桌面安装使用原入口、原工作区和本机已有的扩展。两种安装升级时都保留原登录和会话，不自动迁移。发布包不含原桌面团队的任何数据、账号凭据、私有技能或业务扩展。**不要把真实工作区、数据库、安装标记或扩展复制进解压目录。** 数据库中的绝对路径可能仍指向正在使用的文件。独立测试应使用合成数据。
 
 SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAPI。macOS 通过钥匙串保存随机密钥，数据目录内的 keychain.id 用于定位密钥。附件、交付文件、工作记录、Codex 登录与会话资料另存本地，不属于 SQLite 值的加密范围。请按敏感数据管理整个目录及备份。勿把运行目录、令牌、登录二维码、用户标识、截图或真实消息提交到公开仓库。
 
 真实模式下，发给模型的任务和相关文件可能交给模型服务。Ego 会在同一浏览器安装中创建单独命名的工作空间。请自行确认其中登录的账号。
 
 班子运行时，协作请求和答复以明文 JSON 文件保存在发起会话的 `.banzi-help` 目录。班子会处理该目录中符合格式的请求。请把写入权限留给本会话，不向其中解压附件或同步外部文件。协作只转交必要的文字，沿用原发起人的身份。接收成员忙时单独排队，结果由原成员核实后回复。
+
+## Codex 登录与本机确认
+
+首次 `setup` 在默认服务配置下优先沿用本机 Codex 已登录的 ChatGPT 账号，也能识别兼容的 API。两者都不可用时，按 Codex 提示单独登录即可，无需指定 Ego 浏览器。网页六位数字只用于确认本机浏览器访问班子。若想从一开始就单独登录，可在首次安装时加 `--auth login`，指定使用 API 则加 `--auth api`。
+
+沿用本机登录时，班子不复制登录凭据。牛马共用本机 Codex 配置和账号额度，新会话可能出现在 Codex 中。**班子固定使用原 `CODEX_HOME` 目录，账号随该目录当前的登录而变。** 请勿随意更换目录或切换账号。若已退出，请在原来的本机 Codex 中恢复登录，再重启班子。班子备份不含本机 Codex 目录里的原生会话历史。
 
 ## 自动更新与备份
 
@@ -24,9 +30,9 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 ## Codex API
 
-- 从运行 Codex 的同一终端启动。默认先保留班子已有的专用登录。首次使用读取当前用户 CODEX_HOME（默认 ~/.codex）内的配置和 API Key，或读取启动环境的 OPENAI_API_KEY。已有 ChatGPT 登录令牌不会复制给班子。订阅用户按提示在独立环境登录。
+- 从运行 Codex 的同一终端启动。班子可以识别当前用户 `CODEX_HOME`（默认 `~/.codex`）内的 API 配置和密钥，或读取启动环境的 `OPENAI_API_KEY`。
 - 自定义接口须支持 Responses 和流式回复。可沿用 openai_base_url 或当前 model_provider 的 base_url、env_key 及 model。网关使用 HTTPS，本机回环可用 HTTP。密钥通过 env_key 指定时，启动进程需要能读取这个变量。仅支持 Chat Completions、额外认证头或外部认证命令的配置无法直接沿用。
-- 已有专用登录但本次需要使用 API，可在启动命令末尾加 `--auth api`。改用独立登录则加 `--auth login`。切换只对本次运行生效。自定义网关已指定模型时，本次运行的成员使用该模型，原成员设置保留。缺少推理强度的模型使用默认设置。
+- 已使用专用目录 `.codex-community` 的安装，可在本次启动命令末尾加 `--auth api` 或 `--auth login`。已固定使用本机 Codex 目录的安装请继续用原启动方式。自定义网关已指定模型时，本次运行的成员使用该模型，原成员设置保留。缺少推理强度的模型使用默认设置。
 - 请核对提供商、计费账号和班友访问范围。班友任务也会通过所选接口，可能产生费用。启动器在内存中读取 API Key，通过 Codex 子进程环境传递，不写入班子凭据文件或启动参数。不要将密钥发到聊天、日志或工单。
 
 ## 可选的飞书接入
@@ -43,13 +49,19 @@ Use the repository's private **Report a vulnerability** feature if the maintaine
 
 Run locally under a trusted OS account. Never expose the administrative UI over a tunnel or a shared reverse proxy. Accept only login prompts you initiated and check the port and digits. Use a separate OS account and browser profile on shared machines.
 
-Banzi **0.2.0-alpha.33** uses the same code for both installation types. Standalone setup has dedicated data and Codex storage. Original desktop installations use their existing launcher, workspace and locally installed extensions. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
+Banzi **0.2.0-alpha.34** uses the same code for both installation types. Standalone setup keeps work files in a dedicated data folder, separate from existing projects. Original desktop installations use their existing launcher, workspace and locally installed extensions. Upgrades preserve sign-ins and chats for both installation types without automatic migration. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
 
 Windows protects SQLite values with per-user DPAPI. On macOS the encryption key lives in Keychain and keychain.id identifies it. Attachments, outputs, work logs and the separate Codex sign-in and thread files are outside that protection. Treat the entire data folder and backups as sensitive.
 
 In live mode, model providers may process task content and files. Ego creates separate named spaces inside the local browser installation. Verify each signed-in account.
 
 While Banzi runs, it processes requests in the initiating chat's `.banzi-help` directory. Requests and replies are local, plain-text JSON files. Limit write access to that chat. Never extract attachments or sync external files into this directory. Share only necessary text. The helper works under the same requester's identity in a separate turn. The requesting agent checks the result and replies to the user.
+
+## Codex sign-in and local access
+
+With the default provider, the first `setup` prefers your existing ChatGPT sign-in in local Codex. It also recognizes compatible API configurations. If neither is available, follow the Codex prompt to sign in separately. This step does not require Ego. The six digits on the web page only confirm local browser access to Banzi. On first setup, you can choose `--auth login` for a separate sign-in or `--auth api` for API access.
+
+When using your local sign-in, Banzi shares Codex settings and account quota without copying credentials. New chats may appear in Codex. **Banzi keeps using the original `CODEX_HOME` directory and follows the account signed in there.** Avoid changing that directory or switching accounts. If signed out, sign back in through the original local Codex installation and restart Banzi. Banzi backups exclude native chat history in the local Codex directory.
 
 ## Automatic updates and backups
 
@@ -63,9 +75,9 @@ Banzi waits for about 30 seconds of idle time and for Feishu messages to finish 
 
 ## Using Codex with an API key
 
-- Start Banzi from the same terminal as Codex. Existing dedicated sign-ins take priority. First use checks the current user's CODEX_HOME (default ~/.codex) for Codex settings and API key authentication, or uses OPENAI_API_KEY. ChatGPT tokens are never copied. Subscription users sign in separately when prompted.
+- Start Banzi from the same terminal as Codex. Banzi can read API settings and keys from the current user's `CODEX_HOME` (default `~/.codex`) or use `OPENAI_API_KEY` from the launch environment.
 - Gateways must support streaming Responses. Banzi reads openai_base_url or the selected model_provider's base_url, env_key and model. Use HTTPS or a loopback HTTP URL. The variable named by env_key must be present at launch. Chat Completions-only endpoints, extra authentication headers and external credential commands are unsupported.
-- Use --auth api to select API access over an existing dedicated sign-in, or --auth login for a separate login. These flags apply to one launch. A custom endpoint with a configured model uses it for this run without replacing saved agent settings. Models without effort options use their own default.
+- Installations using the dedicated `.codex-community` directory can select `--auth api` or `--auth login` for the current launch. If your installation uses the original local Codex directory, keep using the original launch settings. A custom endpoint with a configured model uses it for this run without replacing saved agent settings. Models without effort options use their own default.
 - Check the provider, billing account and teammate access before sharing. Teammate requests also use the selected endpoint and can incur charges. The launcher reads the key in memory and passes it in the Codex process environment. It keeps the key out of Banzi credential files and command arguments. Keep keys out of chats, logs and support requests.
 
 ## Optional Feishu integration

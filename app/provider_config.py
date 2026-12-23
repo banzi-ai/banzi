@@ -1,5 +1,6 @@
-"""Resolve the selected Codex API provider without sharing its home or sessions."""
+"""Select a Codex session for this installation without importing ChatGPT tokens."""
 
+import hashlib
 import json
 import os
 import re
@@ -14,10 +15,21 @@ from settings import tr
 _API = "BANZI_PROVIDER_API_KEY"
 _DEFAULT = "https://api.openai.com/v1"
 _current = None
+_local = None
 
 
 def active():
     return _current
+
+
+def local_home(dedicated):
+    """Only the validated installation can use the launcher's local session."""
+    if _local is None:
+        return None
+    root, home = _local
+    if root != dedicated or home.resolve(strict=True) != home:
+        raise RuntimeError(tr("Codex 工作区不匹配。", "Codex workspace mismatch."))
+    return home
 
 
 @dataclass(frozen=True)
@@ -98,6 +110,25 @@ def _file_key(auth):
     if auth.get("auth_mode") not in (None, "apikey", "api_key") or auth.get("tokens"):
         return ""
     return auth.get("OPENAI_API_KEY") or ""
+
+
+def scoped_servers(tools):
+    """Codex merges MCP tables, so an empty table does not disable user servers."""
+    if _local is None:
+        return tools
+    home = _local[1]
+    inherited = {}
+    for cfg in (_document(home, "config.toml", tomllib.loads), _config(home)):
+        servers = cfg.get("mcp_servers", {})
+        if not isinstance(servers, dict):
+            raise RuntimeError(tr("请检查 Codex 工具配置。", "Check your Codex tool settings."))
+        inherited.update({name: {"enabled": False} for name in servers})
+    for name, tool in tools.items():
+        # Never merge a teammate's scoped tool with a personal server definition.
+        while name in inherited:
+            name = "banzi_" + name
+        inherited[name] = tool
+    return inherited
 
 
 def _missing():
@@ -254,18 +285,79 @@ def detect(home, dedicated, mode):
         ) from None
 
 
+def _fingerprint(path):
+    return hashlib.sha256(os.fsencode(os.path.normcase(path))).hexdigest().encode()
+
+
+def pin_local_home(dedicated):
+    """Record the directory only after prerequisites pass and before creating chats."""
+    path = local_home(dedicated)
+    if path is None:
+        return
+    marker = dedicated.parent / ".private" / "local-codex.sha256"
+    if not marker.exists():
+        with marker.open("xb") as out:
+            out.write(_fingerprint(path))
+
+
+def _local_session(home, dedicated, mode, probe):
+    # Thread IDs are meaningful only in their original Codex home. Existing
+    # standalone installs (including API-only teams) predate this marker.
+    private = dedicated.parent / ".private"
+    marker = private / "local-codex.sha256"
+    pinned = marker.exists() or marker.is_symlink()
+    if not pinned and (
+        mode != "auto" or (private / "state.sqlite").exists()
+        or (dedicated / "auth.json").exists() or (dedicated / "sessions").exists()
+    ):
+        return None
+    if not home.is_absolute():
+        raise RuntimeError(tr("请检查 CODEX_HOME。", "Check CODEX_HOME."))
+    path = home.resolve()
+    if pinned and (
+        mode != "auto" or marker.resolve() != marker or not marker.is_file()
+        or marker.stat().st_size != 64 or marker.read_bytes() != _fingerprint(path)
+    ):
+        raise RuntimeError(tr(
+            "为保留原对话，请从原 Codex 环境启动班子，不要切换登录目录。",
+            "Start Banzi from the original Codex environment to keep your chats.",
+        ))
+    if path.is_dir() and not path.is_relative_to(dedicated.parent):
+        try:
+            cfg = _config(path)
+        except (AttributeError, TypeError, ValueError):
+            raise RuntimeError(tr("请检查 Codex 配置。", "Check the Codex configuration.")) from None
+        if (
+            cfg.get("model_provider", "openai") == "openai"
+            and not cfg.get("openai_base_url")
+            and not cfg.get("chatgpt_base_url")
+            and not os.getenv("OPENAI_BASE_URL")
+            and probe(path)
+        ):
+            return dedicated, path
+    if pinned:
+        raise RuntimeError(tr(
+            "请在原来的本机 Codex 中确认 ChatGPT 登录后重新启动班子。原会话已保留。",
+            "Check your ChatGPT sign-in in the original local Codex, then restart Banzi. Your chats are preserved.",
+        ))
+    return None
+
+
 @contextmanager
-def session(home, dedicated, mode):
+def session(home, dedicated, mode, *, probe=None):
     """One local server per process. Exclude API keys from unrelated children."""
-    global _current
-    selected = detect(home, dedicated, mode)
+    global _current, _local
+    binding = _local_session(home, dedicated, mode, probe) if probe else None
+    selected = None if binding else detect(home, dedicated, mode)
     names = {"OPENAI_API_KEY", "CODEX_API_KEY", _API}
     if selected and selected.variable:
         names.add(selected.variable)
     removed = {k: os.environ.pop(k) for k in names if k in os.environ}
     _current = selected
+    _local = binding
     try:
         yield selected
     finally:
         _current = None
+        _local = None
         os.environ.update(removed)

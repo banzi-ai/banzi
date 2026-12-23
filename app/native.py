@@ -492,6 +492,11 @@ class _Connection:
             self.started = None
             self.completed = None
             args = [exe, "app-server", "--listen", "stdio://"]
+            local = None
+            if not desktop:
+                from provider_config import active, local_home, scoped_servers
+
+                local = local_home(home)
             if self.guest:
                 from isolation import inline, runtime
 
@@ -504,6 +509,7 @@ class _Connection:
                     tools = self.profile.get("desktopTools", {})
                 else:
                     overrides, tools = runtime(self.profile, self.root)
+                    tools = scoped_servers(tools)
                 args = [
                     exe,
                     *overrides,
@@ -531,9 +537,20 @@ class _Connection:
                     if not k.upper().startswith(("STUDIO_", "BANZI_", "CODEX_THREAD"))
                 }
             else:
-                # Use the credential store selected at setup. Never borrow the
-                # desktop credential or session environment of the parent process.
-                args.extend(["-c", 'cli_auth_credentials_store="file"'])
+                # Only the Codex child uses the selected session. Keep the
+                # installation, conversation roots and permission checks intact.
+                if local is None:
+                    args.extend(["-c", 'cli_auth_credentials_store="file"'])
+                else:
+                    args.extend(["-c", 'model_provider="openai"', "-c", "features.hooks=false",
+                                 "-c", "notify=[]"])
+                    if self.guest:
+                        args.extend(["-c", "features.skip_host_skill_discovery=true"])
+                    else:
+                        from isolation import inline
+
+                        tools = scoped_servers({})
+                        args.extend(["-c", "mcp_servers=" + inline(tools)])
                 env = {
                     k: v
                     for k, v in os.environ.items()
@@ -568,9 +585,7 @@ class _Connection:
                         "XDG_RUNTIME_DIR",
                     }
                     env = {k: v for k, v in env.items() if k.upper() in keep}
-                env["CODEX_HOME"] = str(home)
-                from provider_config import active
-
+                env["CODEX_HOME"] = str(local or home)
                 if provider := active():
                     provider.apply(args, env)
 
@@ -607,6 +622,19 @@ class _Connection:
                     capabilities=dict(experimentalApi=True),
                 )
                 self._write(p, dict(method="initialized", params={}))
+                if local:
+                    # Reject extra active tools from layered configuration before
+                    # creating or resuming any conversation.
+                    cfg = self.call("config/read", includeLayers=False)["config"]
+                    enabled = {
+                        name for name, spec in (cfg.get("mcp_servers") or {}).items()
+                        if spec.get("enabled", True)
+                    }
+                    allowed = {name for name, spec in tools.items() if spec.get("enabled", True)}
+                    if enabled != allowed or (cfg.get("features") or {}).get("hooks") or cfg.get("notify"):
+                        raise Rejected(tr(
+                            "无法隔离本机 Codex 工具配置。", "Could not isolate local Codex tools."
+                        ))
             except Exception:
                 self.close()
                 raise
@@ -808,6 +836,7 @@ class _Connection:
         cfg = {"model_reasoning_effort": m["effort"]} if m["effort"] else {}
         if self.guest:
             from browser_tool import servers
+            from provider_config import scoped_servers
 
             if c.get("uid") in (None, "owner") or not c.get("verifiedProfile"):
                 raise Rejected(
@@ -823,7 +852,7 @@ class _Connection:
                     "shell_environment_policy.inherit": "core",
                     "mcp_servers": (self.profile or {}).get("desktopTools", {})
                     if settings.desktop()
-                    else servers((self.profile or {}).get("browser")),
+                    else scoped_servers(servers((self.profile or {}).get("browser"))),
                 }
             )
         params = dict(cwd=c["cwd"], model=m["model"], config=cfg)

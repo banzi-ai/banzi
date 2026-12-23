@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.33](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.33) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.33.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.33/Banzi-Community-0.2.0-alpha.33.zip) |
-| SHA-256 | `c9f1dd4c16fd7245dc2156848978f78bc88031d023ad3972b4adf1a405f09bb0` |
+| 发布版 · Release | [v0.2.0-alpha.34](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.34) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.34.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.34/Banzi-Community-0.2.0-alpha.34.zip) |
+| SHA-256 | `8a884d2e386a6a6aad86030e3afd7f5658cb5304ecd9e0afdfcb1a3e6dd20321` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -24,7 +24,7 @@ Install the standalone web app for the current user, start it and open it in the
 1. **先检查是否装过。** 按下方方法检查本机网页。只要求安装或打开时，优先打开已运行的班子或使用原启动入口。不要另起重复服务、覆盖旧目录或结束占用端口的其他进程。用户要求升级旧独立版时，按下面的「一次性升级」操作。
 2. **准备程序。** 新装时下载上表的 ZIP 并核对 SHA-256。校验失败就停止。解压到用户有写入权限的独立空目录，进入包含 `launch.py` 的文件夹。保留这个目录供下次启动。不要把真实工作区、密钥或数据库复制进去。
 3. **补齐环境。** 检查 Python 3.12 或 3.13、Node.js 22 或更高版本、npm、支持 app-server 的 Codex 和 `ego-browser`。优先复用已安装的版本。缺项时通过系统包管理器或官方安装包补齐，保留其他项目的环境。缺少 Ego 时使用 [Ego 官方下载页](https://lite.ego.app/download)。需要本人操作时说明当前一步，完成后重新检测并继续。首次安装前 `launch.py check` 可能只缺飞书 SDK 和二维码组件，继续执行 setup 即可自动安装。
-4. **按下方命令启动。** 选择对应系统的一条命令，保持服务进程运行。按需让用户在官方窗口登录班子专用的 Codex 环境，亲自完成系统授权、Ego 初始化和本机数字核对。不要代为确认或复制登录凭据。
+4. **按下方命令启动。** 选择对应系统的一条命令，保持服务进程运行。沿用可用的本机 Codex 登录或 API。只有需要单独登录时，才让用户按 Codex 提示操作，无需指定 Ego 浏览器。系统授权、Ego 初始化和网页六位数字核对由用户本人完成。六位数字只用于确认本机网页访问。不要代为确认或复制登录凭据。
 5. **验收再交付。** 按下方方法检查服务，确认成功后打开本机网页，告诉用户下次如何启动。若只到登录页，说明还需要本人登录。安装过程无需代发消息、创建额外成员或绑定飞书。
 
 ### 一次性升级（独立版 alpha.21 及以前）
@@ -48,7 +48,7 @@ Install the standalone web app for the current user, start it and open it in the
 1. **Check for an existing installation.** Probe the local app as described below. For an install or open request, open a running instance or reuse the existing launcher. Avoid duplicate services and keep existing folders intact. Leave unrelated processes alone. For an explicit upgrade request, follow the one-time upgrade steps below.
 2. **Get the app.** For a new installation, download the ZIP linked above and verify its SHA-256 before extraction. Stop on a mismatch. Extract into a new, empty folder writable by the user. Work in the folder containing `launch.py` and keep it for future launches. Keep workspaces, databases and credentials out of the code folder.
 3. **Prepare dependencies.** Check for Python 3.12 or 3.13, Node.js 22 or newer, npm, Codex with app-server and `ego-browser`. Reuse compatible versions. Install missing tools from the system package manager or official installers without replacing another project's setup. Get Ego from its [official download page](https://lite.ego.app/download). Recheck after any required interaction. If the initial `launch.py check` only reports missing Feishu SDK or QR packages, continue with setup. It installs those dependencies automatically.
-4. **Start the service.** Run the appropriate command below and keep the service running. Let the user handle system permissions, Ego onboarding, sign-in to Banzi's dedicated Codex environment and the local number check. Never copy credentials or approve an identity prompt on the user's behalf.
+4. **Start the service.** Run the appropriate command below and keep the service running. Reuse local Codex sign-in or API access when available. Ask the user to follow Codex prompts only if a separate sign-in is needed. Codex sign-in does not require Ego. Let the user handle system permissions, Ego onboarding and the six-digit check, which only confirms access to the local web app. Never copy credentials or approve an identity prompt on the user's behalf.
 5. **Verify and open.** Check the service as described below, open the local app and tell the user how to launch it again. If sign-in is pending, say so. Installation does not require sending a message, hiring extra agents or connecting Feishu.
 
 ### One-time upgrade for standalone alpha.21 and earlier
@@ -73,9 +73,13 @@ If the new version fails startup checks, Banzi rolls back automatically. Once it
 
 Launch a separate, long-running process in the extracted folder. A healthy server keeps running. For English, replace `zh` with `en`.
 
-默认保留班子已有的专用登录。初次安装从当前用户的 Codex 配置和启动环境识别 API。使用环境变量时请从同一终端启动，不要让用户把密钥发到聊天或贴入命令。使用自定义网关时，需支持 Responses 接口。用户明确选择 API 时追加 `--auth api`，要求单独登录时追加 `--auth login`。网页启动只说明服务可用，第一条对话可验证模型和额度。不要自动发送付费测试消息。
+- **全新安装。** 首次 `setup` 优先沿用本机 Codex 的 ChatGPT 登录，也会识别兼容的 API 配置。用户明确要单独登录时追加 `--auth login`，指定使用 API 时追加 `--auth api`。已有独立安装和原桌面安装保留原登录和会话，不自动迁移。
+- **沿用本机登录。** 班子固定使用原 `CODEX_HOME` 目录，跟随其中当前登录的账号，共用配置和额度。请勿擅自更换目录或账号。若已退出，请用户在原来的本机 Codex 中恢复登录，再启动班子。班子单独保存工作文件，新会话可能出现在 Codex 里。本机 Codex 目录里的原生会话历史不在班子备份中。
+- **使用 API。** 从配置了密钥的同一终端启动，不要让用户把密钥发到聊天或贴入命令。自定义网关需支持 Responses 接口。网页启动只说明服务可用，第一条对话可验证模型和额度。不要自动发送付费测试消息。
 
-Setup preserves an existing Banzi sign-in. On first use it checks the current Codex configuration and launch environment for API access. Start from the same terminal if keys are supplied by environment variables. Never ask for keys in chat or command arguments. Custom gateways must support Responses. Append `--auth api` or `--auth login` only if the user selects that mode. The local page confirms startup. The first chat tests model access, so avoid automated billable requests.
+- **New installation.** The first `setup` prefers an existing ChatGPT sign-in in local Codex and also recognizes compatible API settings. Append `--auth login` for a separate sign-in or `--auth api` for API access only when the user chooses that mode. Existing standalone and desktop installations keep their sign-ins and chats without automatic migration.
+- **Local sign-in.** Banzi stays with the original `CODEX_HOME` directory and uses its current account, settings and quota. Do not change directories or accounts on the user's behalf. If signed out, have the user sign back in through the original local Codex installation and restart Banzi. Work files stay separate. New chats can appear in Codex. Banzi backups exclude native history in the local Codex directory.
+- **API access.** Start from the same terminal if keys are supplied by environment variables. Never ask for keys in chat or command arguments. Custom gateways must support Responses. The local page confirms startup. The first chat tests model access, so avoid automated billable requests.
 
 **Windows** · 如果需要，把 `python` 换成已核实的解释器路径。Use the verified Python executable if needed.
 
@@ -105,6 +109,6 @@ Content-Length: 2
 {}
 ```
 
-本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.33`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.34`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.33`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.34`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

@@ -3,6 +3,7 @@
 import argparse
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -131,18 +132,48 @@ def check(install=False):
     return ok
 
 
+def _login_env(home):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("BANZI_", "CODEX_", "OPENAI_"))
+    }
+    env["CODEX_HOME"] = str(home)
+    return env
+
+
+def signed_in(home):
+    """Use Codex's own credential store (including the system keychain)."""
+    from codex_runtime import child_environment
+    from native import codex_executable
+
+    cli = codex_executable()
+    try:
+        result = subprocess.run(
+            [cli, "login", "status"],
+            cwd=home,
+            env=child_environment(cli, _login_env(home)),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # Some versions report success on stderr. Never relay account details.
+    return result.returncode == 0 and any(
+        re.match(rb"Logged in (?:using|with|via) ChatGPT\b", line.strip(), re.I)
+        for stream in (result.stdout, result.stderr) for line in stream.splitlines()
+    )
+
+
 def login(root):
     from codex_runtime import child_environment
     from native import codex_executable
 
     cli = codex_executable()
     args = [cli, "-c", 'cli_auth_credentials_store="file"', "login"]
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if not k.upper().startswith(("BANZI_", "CODEX_", "OPENAI_"))
-    }
-    env["CODEX_HOME"] = str(root / ".codex-community")
+    env = _login_env(root / ".codex-community")
     if subprocess.run(
         [*args, "status"],
         cwd=root,
@@ -267,11 +298,19 @@ def main(argv=None):
     source = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     root = data_root()
     dedicated = prepare(root)
-    with single_writer(root), provider_config.session(source, dedicated, a.auth) as api:
+    with single_writer(root), provider_config.session(
+        source, dedicated, a.auth, probe=signed_in
+    ) as api:
         if not check(a.mode == "setup"):
             print(tr("补齐依赖后运行 setup。", "Install missing prerequisites, then run setup."))
             return 1
-        if api:
+        if provider_config.local_home(dedicated):
+            provider_config.pin_local_home(dedicated)
+            print(tr(
+                "已沿用本机 Codex 的 ChatGPT 登录。班子工作文件保存在独立目录。",
+                "Using your local Codex ChatGPT sign-in. Banzi keeps work files in its own folder.",
+            ))
+        elif api:
             print(tr(
                 "已选用本机 Codex API 配置。请通过首次对话核对连接。",
                 "Using your local Codex API configuration. Check the connection in your first chat.",

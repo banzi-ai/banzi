@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.34 | 在 Windows 临时安装目录中核对本机 Codex 的 ChatGPT 登录检测和重启接续，未发起付费请求。用模拟配置检查个人工具隔离、独立登录、API 兼容和原目录保护。 |
 | 班子 Banzi 0.2.0-alpha.33 | 用模拟团队验证飞书、网页、Codex 的班内协作、班友独立会话、并发、回执核对、防止重复派单和新成员接入。 |
 | 班子 Banzi 0.2.0-alpha.32 | 用模拟对话验证首屏与历史翻页、快速切换、历史失败记录、附件内容核验、撤回和网络异常重试。 |
 | 班子 Banzi 0.2.0-alpha.31 | 用模拟成员验证牛马类型切换、改名后绑定、权限拒绝、个人经验保留、复盘周期及写入失败回退。 |
@@ -31,10 +32,12 @@
 
 ## 在独立环境验证网页流程
 
-1. 在新目录用测试账号运行独立安装向导，核对专属 Codex 环境和本机登录提示。全程无需飞书账号或绑定。确认只有老黄牛，头像可见，已有专属 Ego 空间。
+1. 在独立测试环境中，用已登录 ChatGPT 的本机 Codex 运行首次 `setup`。核对是否沿用登录、工作目录是否分开，确认网页和系统窗口的六位数字一致。无需飞书账号或绑定。确认只有老黄牛，头像可见，已有专属 Ego 空间。
 2. 从「牛马会话」给老黄牛分派任务，追加一条要求。在原会话核对回复和历史记录。让老黄牛招聘成员，再试一次手动招聘。检查岗位、技能、独立对话、Ego 空间和个人工作指引。
 3. 修改岗位并刷新页面，核对原对话仍可用。试着粘贴附件、切换语言和筛选工作摘要。用合成材料检查多个成员的工作区互不混用。
 4. 等任务结束后停止服务，备份数据目录，重新启动，核对原成员、消息、文件与技能。用专门的测试数据演练恢复和回退。macOS 还需在实体 Mac 上另行核对钥匙串、目录权限和重启。
+
+另用全新测试环境分别检查兼容 API 自动识别、`--auth api`、`--auth login` 和没有可用登录或 API 时的提示。验证沿用本机登录后，切换 `CODEX_HOME` 不会新建会话，退出后需在原 Codex 恢复登录。检查班子备份不含本机 Codex 目录里的原生历史或凭据。用已有独立安装升级，核对登录和原会话未自动迁移。
 
 ## 原桌面安装升级前
 
@@ -53,6 +56,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.34** checked local Codex ChatGPT sign-in and restart in a temporary Windows installation without sending model requests. Synthetic tests covered tool isolation, separate sign-in, API compatibility and existing conversation directories.
 
 **Banzi 0.2.0-alpha.33** uses a synthetic team to check collaboration across Feishu, the web and Codex, isolated teammate chats, concurrent requests, receipt matching, duplicate prevention and new hires.
 
@@ -92,10 +97,12 @@ For **Banzi 0.2.0-alpha.3**, the Chinese and English demos covered direct hiring
 
 Start from a clean extraction. Run the demo in both languages and check that the workspace starts with one deputy. Inspect the three sample hires, work logs, draft preservation and task separation. Discard demo data on exit.
 
-1. Run standalone setup in a new folder with a dedicated test account. Verify the dedicated Codex environment and local sign-in prompt. Leave Feishu disconnected. Check that Old Ox is the only agent and has an avatar and a dedicated Ego space.
+1. In an isolated test environment, start the first `setup` with a test account signed in to ChatGPT through local Codex. Check sign-in reuse, separate working folders and matching six-digit numbers on the web page and system prompt. Leave Feishu disconnected. Check that Old Ox is the only agent and has an avatar and a dedicated Ego space.
 2. Open **Chats**, assign a task and send a follow-up. Verify both messages and the reply in the same conversation. Try hiring through Old Ox and manually. Check the roles, skills, separate chats, Ego spaces and agent guides.
 3. Edit a role and refresh the page. Confirm that the original chat still works. Try pasting an attachment, switching languages and filtering the work log. Use synthetic data to check that agents keep their workspaces separate.
 4. Once tasks finish, stop the service, back up the data directory and restart. Verify agents, messages, files and skills. Practice restoration and rollback with test data. On macOS, Keychain, filesystem permissions and restart behavior still need testing on a physical Mac.
+
+In fresh test environments, check compatible API detection, `--auth api`, `--auth login` and the prompt when no sign-in or API is available. After local sign-in, verify that changing `CODEX_HOME` does not create replacement chats and that signing out requires signing back in through the original Codex installation. Check that Banzi backups exclude native history and credentials from the local Codex directory. Upgrade an existing standalone installation and check that its sign-in and chats stay in place.
 
 ### Upgrade an existing desktop installation
 
