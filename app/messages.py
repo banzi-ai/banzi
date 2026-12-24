@@ -1177,16 +1177,16 @@ class Dispatcher:
             pending = pending[:1]
         # Never batch an edit and a confirmation into a single Codex turn.
         # The acceptance check must see the revision actually shown to the user.
-        def export_step(job):
-            return (job.get("plan") or {}).get("referral") in ("export-preview", "export-edit", "export-confirm")
+        def review_step(job):
+            return bool((job.get("plan") or {}).get("referral"))
 
-        if any(export_step(job) for job in ongoing):
+        if any(review_step(job) for job in ongoing):
             return
-        first_export = next((i for i, job in enumerate(pending) if export_step(job)), None)
-        if first_export is not None:
-            if not first_export and ongoing:
+        first_review = next((i for i, job in enumerate(pending) if review_step(job)), None)
+        if first_review is not None:
+            if not first_review and ongoing:
                 return
-            pending = pending[:first_export or 1]
+            pending = pending[:first_review or 1]
         helping = pending[0]["via"] == Collaboration.VIA
         payload, accepted = [], []
         for b in pending:

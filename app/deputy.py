@@ -1,8 +1,12 @@
 """Local owner-only team plans. No HTTP management token or shell commands."""
 
+import hashlib
 import json
 import re
 import secrets
+import tempfile
+import time
+import zipfile
 from copy import deepcopy
 from datetime import date
 from pathlib import Path
@@ -39,11 +43,205 @@ def owner_chat(c):
     )
 
 
+_IMPORT = re.compile(
+    r"(?:(?:请|帮我|请帮我)?(?:导入|安装|添加)\s*(?:这个|一个)?(?:外部)?\s*(?:技能|skill)"
+    r"|(?:import|install) (?:an? )?(?:external )?skill)(?:[\s:：]+(.+))?",
+    re.I,
+)
+_IMPORT_OK = re.compile(
+    r"(?:确认导入(?:外部)?(?:技能|skill)?|confirm import)"
+    r"(?:[，,\s]*(?:并|同时|and\s+)?(?:绑定给|绑定到|bind to )\s*([\w·-]{1,50}))?[。！!.]?",
+    re.I,
+)
+
+
+def _skill_file(c, files):
+    if len(files) != 1:
+        return False
+    path = Path(files[0])
+    if path.name == "SKILL.md":
+        return True
+    if path.suffix.lower() != ".zip" or path.name.lower().endswith(".banzi.zip"):
+        return False
+    from messages import file_ok
+
+    try:
+        source = file_ok(c, "附件", files[0])
+        if source.stat().st_size <= 30 * 1024 * 1024:
+            with zipfile.ZipFile(source) as bundle:
+                return any(
+                    name.split("/")[-1] == "SKILL.md" for name in bundle.namelist()
+                )
+    except (Rejected, OSError, ValueError, zipfile.BadZipFile):
+        pass
+    return False
+
+
+def _skill_intent(team, c, text, files, via, origin):
+    import referral
+
+    if c.get("dialog") or via not in ("web", "飞书"):
+        return
+    text = text.strip()
+    slot = "skill:" + referral._slot(c, via, origin)
+    if not files and _IMPORT_OK.fullmatch(text):
+        draft = team.s.get(slot) or {}
+        return dict(
+            request=secrets.token_hex(12),
+            actions=[],
+            referral="skill-confirm",
+            slot=slot,
+            preview=draft.get("request") if draft.get("expires") else None,
+        )
+    if any(str(f).lower().endswith(".banzi.zip") for f in files):
+        return
+    command = _IMPORT.fullmatch(text)
+    if not command and not _skill_file(c, files):
+        return
+    # A caption may follow the attachment separately. Don't discard its preview.
+    if not files and command and not command[1]:
+        return dict(
+            request=secrets.token_hex(12), actions=[], referral="skill-help", slot=slot
+        )
+    req = secrets.token_hex(12)
+    team.s.put(slot, dict(request=req))
+    return dict(request=req, actions=[], referral="skill-preview", slot=slot)
+
+
+def _skill_step(team, c, b, rid):
+    import referral
+    from messages import file_ok
+    from team import external, external_source
+
+    plan = b["plan"]
+    slot = "skill:" + referral._slot(c, b["via"], b.get("origin"))
+    preview = plan["referral"] == "skill-preview"
+    help_text = tr(
+        "请把可信的单技能 ZIP 或 SKILL.md 发给我，也可以发「导入外部技能」加班子电脑上的技能目录完整路径。核对预览后再确认导入。",
+        "Send a trusted single-skill ZIP or SKILL.md, or type “Import skill” followed by its absolute local directory. Review the preview before confirming.",
+    )
+    if plan["referral"] == "skill-help":
+        return help_text
+    try:
+        ensure(not getattr(team, "demo", False) and slot == plan["slot"])
+        state = referral._source(team, c, b, allow_files=preview)
+        draft = team.s.get(slot) or {}
+        text = b["text"].strip()
+        if preview:
+            ensure(plan["request"] == draft.get("request"))
+            if b["files"]:
+                ensure(len(b["files"]) == 1)
+                attachment, source = True, b["files"][0]
+            else:
+                cmd = _IMPORT.fullmatch(text)
+                ensure(cmd and cmd[1])
+                attachment, source = False, cmd[1].strip().strip('"“”「」')
+        else:
+            ok = _IMPORT_OK.fullmatch(text)
+            ensure(
+                ok
+                and plan["referral"] == "skill-confirm"
+                and draft.get("expires", 0) > time.time()
+                and draft["request"] == plan["preview"]
+            )
+            referral._check_preview(team, c, b, draft)
+            attachment, source = draft["attachment"], draft["source"]
+        path = file_ok(c, "附件", source) if attachment else Path(source)
+        root = imported_skills(team.root)
+        ensure(root.resolve() == root)
+        with tempfile.TemporaryDirectory() as temp:
+            folder = external_source(path, Path(temp).resolve(), attachment=attachment)
+            slug = folder.name
+            files = sorted(p for p in folder.rglob("*") if p.is_file())
+            digest = key(
+                [
+                    (
+                        p.relative_to(folder).as_posix(),
+                        hashlib.sha256(p.read_bytes()).hexdigest(),
+                    )
+                    for p in files
+                ]
+            )
+            if not preview:
+                ensure((slug, digest) == (draft["slug"], draft["digest"]))
+            if slug in team.available_skills().values() or (root / slug).exists():
+                return tr(
+                    f"本机已有同名技能 {slug}，未覆盖。可直接指定成员绑定本机版本。",
+                    f"{slug} already exists. No changes made. You can assign the local version by name.",
+                )
+            external(folder, root, check_only=True)
+            if preview:
+                team.s.put(
+                    slot,
+                    dict(
+                        request=plan["request"],
+                        job=b["id"],
+                        source=source,
+                        attachment=attachment,
+                        digest=digest,
+                        slug=slug,
+                        expires=time.time() + 1800,
+                    ),
+                )
+                return tr(
+                    f"**外部技能预览**\n{slug} · {len(files)} 个文件，尚未安装。\n"
+                    "请先确认来源可信。导入时不运行脚本，绑定后牛马可使用包内文件。\n"
+                    "30 分钟内回复「确认导入」只安装，或回复「确认导入，绑定给小助手」并换成在职牛马的姓名。",
+                    f"**External skill preview**\n{slug} · {len(files)} files. Not installed yet.\n"
+                    "Only import trusted files. Scripts do not run on import. Assigned agents can use the files.\n"
+                    "Within 30 minutes, reply “Confirm import” or “Confirm import and bind to Echo” using an active agent’s name.",
+                )
+            target = ok[1]
+            if target:
+                matches = [
+                    m["id"]
+                    for m in state["members"].values()
+                    if m["name"] == target and m.get("ready") and not m.get("retired")
+                ]
+                if len(matches) != 1:
+                    return tr(
+                        "未导入。请核对在职牛马姓名，再回复「确认导入，绑定给姓名」。",
+                        "No import. Check the agent’s name and confirm again.",
+                    )
+                mid = matches[0]
+                ensure(slug not in state["members"][mid]["business"])
+            uncertain = tr(
+                "导入结果待核对，请先检查已安装技能。",
+                "Check installed skills before retrying.",
+            )
+            team.s.put_many({slot: dict(consumed=True), rid: dict(text=uncertain)})
+            try:
+                installed = external(folder, root)
+                ensure(team.available_skills().get(installed) == slug)
+                if not target:
+                    return tr(
+                        f"已导入 {slug}，尚未绑定成员。",
+                        f"Imported {slug}. No agent assigned.",
+                    )
+                team.bind(mid, "local", installed)
+                ensure(team.get()["members"][mid]["business"].get(slug) == installed)
+                return tr(
+                    f"已导入 {slug} 并绑定给{target}。",
+                    f"Imported {slug} and assigned it to {target}.",
+                )
+            except Exception:
+                if target and (root / slug / "SKILL.md").is_file():
+                    return tr(
+                        f"已安装 {slug}，绑定结果待核对。请先查看成员技能，无需再次导入。",
+                        f"Installed {slug}. Check the assignment before retrying. No need to import again.",
+                    )
+                return uncertain
+    except (Rejected, OSError, ValueError, TypeError, KeyError):
+        return tr("未导入。", "No import. ") + help_text
+
+
 def intent(c, text, files, *, team=None, via="web", origin=None):
     if team and owner_chat(c):
         import referral
 
-        card = referral.intake(team, c, text, files, via, origin)
+        card = _skill_intent(team, c, text, files, via, origin)
+        if not card:
+            card = referral.intake(team, c, text, files, via, origin)
         if card:
             return card
     if (
@@ -112,8 +310,8 @@ def guidance(team, t, *, live=False, cached_models=False):
 
 def request_note(team, request):
     if request.get("referral"):
-        return tr("班子将在本机核对内推资料并返回结果。只回复收到，不打开附件、不执行操作、不生成管理计划。",
-                  "Banzi will check the referral locally. Only acknowledge. Do not open files, take actions or generate a plan.")
+        return tr("班子将在本机核对内推或技能资料并返回结果。只回复收到，不打开附件、不执行操作、不生成管理计划。",
+                  "Banzi will check the referral or skill locally. Only acknowledge. Do not open files, take actions or generate a plan.")
     # Include the current roster on each management request. Running turns may
     # retain an older copy of AGENTS.md after a concurrent web edit.
     return (
@@ -363,6 +561,10 @@ def apply_plan(team, c, turn, answer, b, *, transfer=None):
         if (b.get("plan") or {}).get("referral"):
             import referral
 
+            if b["plan"]["referral"].startswith("skill-"):
+                result = _skill_step(team, c, b, rid)
+                team.s.put(rid, dict(text=result))
+                return result
             return referral.apply(team, c, b, rid, transfer=transfer)
         try:
             changes = prepare(team, t, parse_plan(answer), b.get("plan"))

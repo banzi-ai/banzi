@@ -63,11 +63,13 @@ Reply “Change role to Editor” or “Clear experience” to update the referr
 
 The package includes shareable `SKILL.md` instructions and referenced Markdown guides for selected skills. The preview flags filtered content, local dependencies and skills included by name only. Review the documents under `skills/` before forwarding the archive. Chat histories, attachments, scripts, device settings, permissions and account sessions stay on your computer.
 
-**Send the file to your own Old Ox and reply “Confirm hire” after reviewing the preview.** You can also select **Hire an agent → Use a referral**. Accept files only from trusted sources. The new agent gets a fresh conversation, workspace and Ego space.
+**Send the file to your own Old Ox and reply “Confirm hire” after reviewing the preview.** To pick a different name in Feishu, reply “Rename to Echo and confirm hire”. You can also select **Hire an agent → Use a referral**. Accept files only from trusted sources. The new agent gets a fresh conversation, workspace and Ego space.
 
 Banzi installs bundled skills for the new agent only. The preview shows the same short agent ID on each skill, such as `notes-a7c2f4` and `charts-a7c2f4`. Banzi starts with the first six characters of the agent ID and uses a longer prefix for the whole group if a name is taken. Existing skills and assignments stay unchanged. Set up required tools, scripts and accounts locally.
 
-Recipients should use 0.2.0-alpha.42 or later. Packages that already include skill documents work as they are. Skills listed by name only must already be installed or exported again by the sender.
+Recipients should use 0.2.0-alpha.43 or later. Packages that already include skill documents work as they are. Skills listed by name only must already be installed or exported again by the sender.
+
+**Add a skill to an existing agent.** The owner can send Old Ox a trusted single-skill ZIP or standalone `SKILL.md` in a Feishu DM. For a skill on the computer running Banzi, send “Import skill” followed by its absolute directory path. Review the preview and reply within 30 minutes with “Confirm import and bind to Echo” using an active agent’s name, or “Confirm import” to install only. Existing skills are preserved.
 
 **Team members can ask each other for help by default.** For example, an agent drafting your weekly report can ask an analyst to check the figures and then reply to you. Existing and new agents can coordinate without asking for permission each time. They share only what the task needs and keep the original requester's permissions and chat boundaries.
 
@@ -108,7 +110,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.42/Banzi-Community-0.2.0-alpha.42.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.43/Banzi-Community-0.2.0-alpha.43.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

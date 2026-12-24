@@ -931,8 +931,31 @@ def _export_name(text):
     return _export_request(text)[0]
 
 
-def _source(team, c, b):
-    """Tie each export step to an original, verified, owner-to-deputy message."""
+def _check_preview(team, c, b, pending):
+    """If replying to a Feishu message, it must be the reviewed draft."""
+    if job_id := pending.get("job"):
+        job = team.s.get(job_id)
+        ensure(
+            job
+            and job["cid"] == c["cid"]
+            and job["thread"] == c["thread"]
+            and job["via"] == b["via"]
+            and not job.get("privacyNotice")
+            and (job.get("plan") or {}).get("request") == pending["request"]
+        )
+        if b["via"] == "飞书":
+            ensure(job["status"] == "飞书已接受" and job.get("receipts"))
+            parent = b["origin"].get("parent_id")
+            ensure(not parent or parent in job["receipts"])
+        else:
+            ensure(job["status"] == "完成")
+    elif b["via"] == "飞书":
+        # Older imports did not store a delivery ID. Never guess a quoted target.
+        ensure(not b["origin"].get("parent_id"))
+
+
+def _source(team, c, b, *, allow_files=False):
+    """Tie each management step to an original, verified, owner-to-deputy message."""
     state = team.get()
     ensure(
         c["cid"] == "owner:deputy"
@@ -941,7 +964,7 @@ def _source(team, c, b):
         and not c.get("dialog")
         and state["chats"].get(c["cid"]) == c
         and c["cid"] not in state["revoked"]
-        and not b["files"]
+        and (allow_files or not b["files"])
         and b["via"] in ("web", "飞书")
         and not b.get("editedDM")
         and b["thread"] == c["thread"]
@@ -1321,22 +1344,7 @@ def _export(team, c, b, rid, receipt, transfer):
             pending["request"] == ref.get("preview")
             and pending["expires"] > time.time()
         )
-        if job_id := pending.get("job"):
-            job = team.s.get(job_id)
-            ensure(
-                job
-                and job["cid"] == c["cid"]
-                and job["thread"] == c["thread"]
-                and job["via"] == b["via"]
-                and not job.get("privacyNotice")
-                and (job.get("plan") or {}).get("request") == pending["request"]
-            )
-            if b["via"] == "飞书":
-                ensure(job["status"] == "飞书已接受" and job.get("receipts"))
-                parent = b["origin"].get("parent_id")
-                ensure(not parent or parent in job["receipts"])
-            else:
-                ensure(job["status"] == "完成")
+        _check_preview(team, c, b, pending)
     if ref["referral"] == "export-edit":
         command = _edit_text(b["text"])
         ensure(command)
@@ -1419,11 +1427,64 @@ def _load_attachment(c, relative):
     return raw, key(base64.b64encode(raw).decode("ascii"))
 
 
+_RENAME = re.compile(
+    r"(?:请|帮我|请帮我)?\s*(?:(?:把|将)?(?:名字|姓名|名称)\s*(?:改|换)(?:成|为)"
+    r"|(?:改名|更名)(?:成|为)?|rename(?: it)? to\s+)\s*"
+    r'(?:「([^」]+)」|“([^”]+)”|"([^"]+)"|([\w·-]+?))'
+    r"(?:[\s,，、。]*(?:其[他它余])(?:的)?(?:都)?(?:ok|不变|照旧|没问题|保持不变))?"
+    r"(?P<hire>(?:[\s,，、。]+(?:并且|并|然后|直接|and\s+)?|并且|并|然后|直接)"
+    r"\s*(?:确认招聘|confirm hire))?[。.!！]?",
+    re.I,
+)
+
+
+def _hire_edit(text):
+    text = text.strip()
+    if len(text) > 200 or re.search(r"[\r\n?？]", text):
+        return None
+    match = _RENAME.fullmatch(text)
+    if not match:
+        return None
+    name = next(x.strip() for x in match.groups()[:4] if x)
+    if not name or re.search(
+        r"确认|招聘|取消|等等|改为|改成|绑定|其他|其它|其余|"
+        r"不|还未|暂缓|请勿|无需|能否|是否|别|禁止|暂时|然后再|拒绝|"
+        r"\b(?:not|don't|cancel|confirm|hire)\b",
+        name,
+        re.I,
+    ):
+        return None
+    return name, bool(match["hire"])
+
+
 def intake(team, c, text, files, via, origin):
     slot = _slot(c, via, origin)
     if not files and not c.get("dialog") and via in ("web", "飞书"):
         export_slot = "export:" + slot
         prior = team.s.get(export_slot) or {}
+        draft = team.s.get(slot) or {}
+        edit = _hire_edit(text)
+        if (
+            edit
+            and (
+                edit[1]
+                or draft.get("expires", 0) > max(time.time(), prior.get("expires", 0))
+            )
+        ) or (
+            draft
+            and re.search(
+                r"(?:改名|更名|改成|改为|换成|rename).*(?:确认招聘|confirm hire)",
+                text,
+                re.I | re.S,
+            )
+        ):
+            return dict(
+                request=secrets.token_hex(12),
+                actions=[],
+                referral="confirm",
+                slot=slot,
+                preview=draft.get("request"),
+            )
         if (prior or re.search(r"内推|referral", text, re.I)) and _edit_text(text):
             return dict(
                 request=secrets.token_hex(12),
@@ -1495,6 +1556,7 @@ def intake(team, c, text, files, via, origin):
 
 
 def _preview(team, c, b, ref, slot):
+    _source(team, c, b, allow_files=True)
     draft = team.s.get(slot) or {}
     ensure(draft.get("request") == ref["request"] and ref.get("digest"))
     ensure(
@@ -1510,12 +1572,17 @@ def _preview(team, c, b, ref, slot):
         dict(
             request=ref["request"],
             file=draft["file"],
+            job=b["id"],
             digest=digest,
             card=key(row),
             memberId=mid,
             expires=time.time() + 1800,
         ),
     )
+    return _import_text(row)
+
+
+def _import_text(row):
     return "\n\n".join(
         filter(
             None,
@@ -1547,8 +1614,8 @@ def _preview(team, c, b, ref, slot):
                 else "",
                 row["notice"],
                 tr(
-                    "核对以上资料后，30 分钟内回复「确认招聘」即可。需要修改时请到「招聘牛马」使用内推。",
-                    "Review this information and reply “Confirm hire” within 30 minutes. To edit it, use Hire an agent.",
+                    "请在 30 分钟内回复「确认招聘」。也可以直接回复「名字改成小助手，其他不变，确认招聘」。",
+                    "Within 30 minutes, reply “Confirm hire” or “Rename to Echo and confirm hire”.",
                 ),
             ],
         )
@@ -1557,24 +1624,45 @@ def _preview(team, c, b, ref, slot):
 
 def _confirm(team, c, b, ref, slot, rid):
     pending = team.s.get(slot) or {}
+    _source(team, c, b)
+    edit = _hire_edit(b["text"])
+    if not edit and not CONFIRM.fullmatch(b["text"].strip()):
+        return tr(
+            "未招聘。如需改名并招聘，请在当前内推预览下回复「名字改成小助手，确认招聘」。",
+            "No hire. To rename and hire, reply to the current preview with “Rename to Echo and confirm hire”.",
+        )
     ensure(
-        not b["files"]
-        and CONFIRM.fullmatch(b["text"].strip())
-        and pending.get("expires", 0) > time.time()
+        pending.get("expires", 0) > time.time()
         and pending["request"] == ref.get("preview")
     )
+    _check_preview(team, c, b, pending)
     raw, digest = _load_attachment(c, pending["file"])
     row, docs = _unpack(team, raw, mid=pending.get("memberId"))
     ensure(digest == pending["digest"] and key(row) == pending["card"])
+    # Only the displayed name changes. Keep the original package, member ID
+    # and skill mapping pinned across revisions and same-name retries.
+    row["name"] = _clean(edit[0] if edit else pending.get("renamed", row["name"]), 50)
     current = team.get()
     if any(
         not m.get("retired") and m["name"].strip().casefold() == row["name"].casefold()
         for m in current["members"].values()
     ):
         return tr(
-            "已存在同名成员。请在「招聘牛马」使用内推并改名，原成员已保留。",
-            "Name already taken. Rename the referral in Hire an agent. The existing agent was preserved.",
+            "已存在同名成员，原成员已保留。请回复「名字改成小助手，确认招聘」，换一个未使用的名字。",
+            "Name already taken. Try “Rename to Echo and confirm hire” with an unused name.",
         )
+    if edit and not edit[1]:
+        team.s.put(
+            slot,
+            dict(
+                pending,
+                renamed=row["name"],
+                request=ref["request"],
+                job=b["id"],
+                expires=time.time() + 1800,
+            ),
+        )
+        return _import_text(row)
     deputy = session_member(current["members"]["deputy"])
     options = team.model_options()
     model = deputy["model"]

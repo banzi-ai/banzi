@@ -422,6 +422,149 @@ def local(root=None):
     return out
 
 
+def external_source(source, temp, *, attachment=False):
+    """Stage one local skill in a caller-owned private temp dir. Never run it."""
+    import io
+    import stat
+    import zipfile
+    import zlib
+
+    error = tr(
+        "请提供一个有效的 Skill 目录、SKILL.md 或只包含一项技能的 ZIP。",
+        "Provide one valid local skill directory, SKILL.md or single-skill ZIP.",
+    )
+    limit = 30 * 1024 * 1024
+    files, nodes, seen = {}, {}, set()
+    total = 0
+
+    def check(ok):
+        ensure(ok, error)
+
+    def component(part):
+        # Use the same portable names on Windows and macOS, including aliases.
+        normalized = unicodedata.normalize("NFKC", part).casefold()
+        check(0 < len(normalized) <= 180 and not normalized.endswith((" ", "."))
+              and not re.search(r'[\x00-\x1f<>:"/\\|?*]', normalized)
+              and not re.fullmatch(r"con|prn|aux|nul|com\d|lpt\d|conin\$|conout\$|clock\$",
+                                   normalized.partition(".")[0].rstrip()))
+        return normalized
+
+    def inspect(path):
+        attrs = path.lstat()
+        check(not stat.S_ISLNK(attrs.st_mode)
+              and not getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        check(stat.S_ISDIR(attrs.st_mode) or (stat.S_ISREG(attrs.st_mode) and attrs.st_nlink == 1))
+        return attrs
+
+    def read_local(path, budget):
+        attrs = inspect(path)
+        check(stat.S_ISREG(attrs.st_mode) and attrs.st_size <= budget)
+        with path.open("rb") as stream:
+            check(os.path.samestat(attrs, os.fstat(stream.fileno())))
+            data = stream.read(attrs.st_size + 1)
+        check(len(data) == attrs.st_size)
+        return data
+
+    def register(parts, directory):
+        check(0 < len(parts) <= 16 and parts not in seen and len(seen) < 512)
+        seen.add(parts)
+        normalized = tuple(map(component, parts))
+        for n in range(1, len(parts) + 1):
+            node = (parts[:n], n < len(parts) or directory)
+            check(nodes.setdefault(normalized[:n], node) == node)
+        if normalized[-1] == "skill.md":
+            check(parts[-1] == "SKILL.md" and not directory)
+        check(directory or not normalized[-1].endswith(".zip"))
+
+    def collect(folder, prefix=()):
+        nonlocal total
+        for path in folder.iterdir():
+            parts = prefix + (path.name,)
+            directory = stat.S_ISDIR(inspect(path).st_mode)
+            register(parts, directory)
+            if directory:
+                collect(path, parts)
+            else:
+                data = read_local(path, limit - total)
+                files[parts] = data
+                total += len(data)
+
+    try:
+        src, dest = Path(source), Path(temp)
+        local_name = None
+        for path in (src, dest):
+            check(path.is_absolute() and not str(path).startswith(("\\\\", "//")))
+            for parent in reversed([path, *path.parents]):
+                if parent.name:
+                    component(parent.name)
+                inspect(parent)
+            check(path.resolve(strict=True) == path)
+        check(dest.is_dir())
+        if src.is_file() and src.suffix.lower() == ".zip":
+            with zipfile.ZipFile(io.BytesIO(read_local(src, limit))) as archive:
+                check(len(archive.filelist) <= 512)
+                for info in archive.infolist():
+                    directory = info.is_dir()
+                    check(info.orig_filename == info.filename and not info.flag_bits & 1
+                          and not info.external_attr & 0x400
+                          and stat.S_IFMT(info.external_attr >> 16) in
+                          (0, stat.S_IFDIR if directory else stat.S_IFREG)
+                          and info.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED))
+                    parts = tuple(info.filename.removesuffix("/").split("/"))
+                    register(parts, directory)
+                    total += info.file_size
+                    check(total <= limit and (not directory or info.file_size == 0))
+                    if not directory:
+                        with archive.open(info) as stream:
+                            files[parts] = stream.read(info.file_size + 1)
+                        check(len(files[parts]) == info.file_size)
+        elif attachment:
+            check(src.name == "SKILL.md")
+            files[("SKILL.md",)] = read_local(src, 1024 * 1024)
+        else:
+            check(src.is_dir() or src.name == "SKILL.md")
+            folder = src if src.is_dir() else src.parent
+            check(not dest.is_relative_to(folder))
+            local_name = folder.name
+            # Don't walk an unrelated directory if the supplied path is wrong.
+            entry_info = inspect(folder / "SKILL.md")
+            check(stat.S_ISREG(entry_info.st_mode) and entry_info.st_size <= 1024 * 1024)
+            skill(folder / "SKILL.md")
+            collect(folder)
+
+        entries = [parts for parts in files if parts[-1] == "SKILL.md"]
+        check(len(entries) == 1 and len(entries[0]) <= 2)
+        entry = entries[0]
+        prefix = entry[:-1]
+        check(not prefix or all(parts[:1] == prefix for parts in seen))
+        check(len(files[entry]) <= 1024 * 1024)
+        lines = files[entry].decode("utf-8-sig").splitlines()
+        check(lines and lines[0] == "---" and "---" in lines[1:])
+        header = lines[1:lines.index("---", 1)]
+        names = [line for line in header if re.match(r"^name\s*:", line)]
+        check(len(names) == 1 and any(line.startswith("description:") for line in header))
+        match = re.fullmatch(r"""name:\s*(["']?)([a-z0-9][a-z0-9-]{0,79})\1\s*""", names[0])
+        check(match)
+        slug = component(match[2])
+        check(slug not in (*MANAGEMENT, "banzi-common", "banzi-deputy")
+              and not slug.startswith("member-") and (not prefix or prefix[0] == slug)
+              and local_name in (None, slug))
+        target = dest / slug
+        target.mkdir()
+        for parts, data in files.items():
+            path = target.joinpath(*parts[len(prefix):])
+            check(path.resolve() == path and path.is_relative_to(target))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("xb") as stream:
+                stream.write(data)
+            check(allowed(target, path).read_bytes() == data)
+        check(skill(target / "SKILL.md") == slug)
+        return target
+    except (OSError, ValueError, TypeError, IndexError, RuntimeError,
+            zipfile.BadZipFile, NotImplementedError, zlib.error):
+        raise Rejected(error) from None
+
+
 def external(source, root=None, *, check_only=False):
     root = root or skill_home()
     p = Path(source)

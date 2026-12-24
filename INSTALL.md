@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.42](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.42) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.42.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.42/Banzi-Community-0.2.0-alpha.42.zip) |
-| SHA-256 | `e15956ac6ef36371d38b97f41add7a422708b566a1847fcd4823c44a610b35c4` |
+| 发布版 · Release | [v0.2.0-alpha.43](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.43) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.43.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.43/Banzi-Community-0.2.0-alpha.43.zip) |
+| SHA-256 | `00387f1d9fc6207d52b31ddf5ca1364b9fba0cf95a570f7c1d825b3815c4dbf7` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -109,6 +109,6 @@ Content-Length: 2
 {}
 ```
 
-本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.42`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.43`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.42`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.43`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

@@ -4,7 +4,9 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
+import zipfile
 from datetime import date
 import reviews
 from pathlib import Path
@@ -17,7 +19,7 @@ from demo import make_demo
 from messages import Dispatcher
 from native import Rejected
 from site_app import App
-from team import MANAGEMENT, key
+from team import MANAGEMENT, imported_skills, key
 
 EXAMPLE = "我是做跨境电商的，帮我组建一个运营团队"
 
@@ -100,7 +102,7 @@ class DeputyTest(unittest.TestCase):
         self.assertIn("自动回传",FEISHU_HINTS[0])
         self.assertIn("automatically relays",FEISHU_HINTS[1])
 
-    def test_feishu_owner_ack_then_verified_hires(self):
+    def feishu(self):
         t = self.team.get()
         a = dict(
             version="first",
@@ -117,27 +119,145 @@ class DeputyTest(unittest.TestCase):
                 return dict(ok=True)
             self.assertEqual(op, "send")
             sent.append(kwargs["text"])
-            return dict(state="飞书已接受", receipt="ok")
+            return dict(state="飞书已接受", receipt=f"om_reply{len(sent)}")
 
         d = Dispatcher(self.team)
         bridge = Bridge(self.team, d)
         bridge.pipes["deputy"] = SimpleNamespace(call=call)
-        msg = {
-            "from": "ou_sender",
-            "message": "msg",
-            "chat": "chat",
-            "at": 1,
-            "text": EXAMPLE,
-            "files": [],
-        }
-        bridge.receive("deputy", a, msg)
-        for _ in range(3):
-            d.pump(self.cid)
+
+        def send(text, *, archive=None, guest=False, chat="oc_owner", message=None):
+            self.counter += 1
+            msg = {
+                "from": "ou_guest" if guest else "ou_sender",
+                "union": "on_guest" if guest else "on_owner",
+                "message": message or f"om_{self.counter}",
+                "chat": "oc_guest" if guest else chat,
+                "at": self.counter,
+                "text": text,
+                "files": [],
+            }
+            if archive is not None:
+                stage = self.team.s.root / "接收" / a["version"]
+                stage.mkdir(parents=True, exist_ok=True)
+                (stage / "guide.zip").write_bytes(archive)
+                msg.update(files=["guide.zip"], fileNames={"guide.zip": "guide.zip"})
+            start = len(sent)
+            bridge.receive("deputy", a, msg)
+            cid = principal("on_guest") + ":deputy" if guest else self.cid
+            for _ in range(5):
+                d.pump(cid)
+            return sent[start:]
+
+        return send
+
+    def test_feishu_owner_ack_then_verified_hires(self):
+        sent = self.feishu()(EXAMPLE)
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0], "收到")
         self.assertIn("运营牛", sent[-1])
         self.assertNotIn(deputy.OPEN, sent[-1])
         self.assertEqual(len(self.team.get()["members"]), 4)
+
+    def import_fixture(self):
+        self.enterContext(patch("settings.desktop", return_value=False))
+        self.team.demo = False
+        mid = self.team.hire(
+            dict(
+                name="Delta",
+                role="Tester",
+                duty="Verify examples.",
+                kind="牛",
+                model="demo",
+                effort="medium",
+                avatar="02",
+            )
+        )
+        self.installed = imported_skills(self.team.root) / "sample-review" / "SKILL.md"
+        self.assertTrue(self.installed.is_relative_to(self.root))
+        self.guide = "---\nname: sample-review\ndescription: Check reports.\n---\nReview totals.\n"
+        self.source = self.root / "local source" / "sample-review"
+        self.source.mkdir(parents=True)
+        (self.source / "SKILL.md").write_text(self.guide, "utf8")
+        return self.feishu(), mid
+
+    def archive(self, extra=""):
+        result = io.BytesIO()
+        with zipfile.ZipFile(result, "w") as package:
+            package.writestr("sample-review/SKILL.md", self.guide + extra)
+        return result.getvalue()
+
+    def check_not_imported(self):
+        self.assertFalse(self.installed.parent.exists())
+        self.assertNotIn("sample-review", self.team.available_skills().values())
+        for member in self.team.get()["members"].values():
+            self.assertNotIn("sample-review", member["business"])
+
+    def test_feishu_import_archive_and_bind_after_owner_confirmation(self):
+        send, mid = self.import_fixture()
+        preview = send("", archive=self.archive())
+        self.assertIn("sample-review", preview[-1])
+        self.check_not_imported()
+        send("确认导入，绑定给Unknown")
+        self.check_not_imported()
+        answer = send("确认导入，绑定给Delta", message="om_approve")
+        self.assertIn("Delta", answer[-1])
+        self.assertIn("sample-review", answer[-1])
+        self.assertEqual(self.installed.read_text("utf8"), self.guide)
+        members = self.team.get()["members"]
+        self.assertEqual(members[mid]["business"]["sample-review"], str(self.installed))
+        self.assertNotIn("sample-review", members["deputy"]["business"])
+        self.assertFalse(send("确认导入，绑定给Delta", message="om_approve"))
+        send(f"确认导入，绑定给{members['deputy']['name']}")
+        self.assertEqual(self.team.get()["members"], members)
+
+    def test_feishu_import_local_path_without_binding(self):
+        send, _ = self.import_fixture()
+        preview = send(f"导入外部技能 {self.source}")
+        self.assertIn("sample-review", preview[-1])
+        self.check_not_imported()
+        before = self.team.get()["members"]
+        send("确认导入")
+        self.assertEqual(self.installed.read_text("utf8"), self.guide)
+        self.assertEqual(
+            self.team.available_skills()[str(self.installed)], "sample-review"
+        )
+        self.assertEqual(self.team.get()["members"], before)
+
+    def test_feishu_import_rechecks_archive_and_local_source(self):
+        send, _ = self.import_fixture()
+        preview = send("导入外部技能", archive=self.archive())
+        self.assertIn("sample-review", preview[-1])
+        [attachment] = (Path(self.c["cwd"]) / "附件").rglob("guide.zip")
+        attachment.write_bytes(self.archive("Updated."))
+        send("确认导入，绑定给Delta")
+        self.check_not_imported()
+        self.assertIn("sample-review", send(f"导入外部技能 {self.source}")[-1])
+        (self.source / "SKILL.md").write_text(self.guide + "Updated.", "utf8")
+        send("确认导入")
+        self.check_not_imported()
+
+    def test_feishu_import_confirmation_stays_in_the_owners_original_chat(self):
+        send, _ = self.import_fixture()
+        self.assertNotIn(
+            "sample-review",
+            send("导入外部技能", archive=self.archive(), guest=True)[-1],
+        )
+        send("确认导入，绑定给Delta", guest=True)
+        self.check_not_imported()
+        self.assertIn("sample-review", send("导入外部技能", archive=self.archive())[-1])
+        send("确认导入，绑定给Delta", guest=True)
+        self.check_not_imported()
+        send("确认导入，绑定给Delta", chat="oc_other")
+        self.check_not_imported()
+        send("确认导入")
+        self.assertEqual(self.installed.read_text("utf8"), self.guide)
+
+    def test_feishu_import_confirmation_expires(self):
+        send, _ = self.import_fixture()
+        self.assertIn("sample-review", send("导入外部技能", archive=self.archive())[-1])
+        with patch("time.time", return_value=time.time() + 1801):
+            send("确认导入，绑定给Delta")
+        self.check_not_imported()
 
     def test_owneronly_intent_guards(self):
         for text in (

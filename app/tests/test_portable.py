@@ -251,11 +251,12 @@ class Portable(unittest.TestCase):
         self.assertFalse(t.other.get()["members"][mid]["business"])
         self.assertFalse(self.paths.exists())
 
-    def test_feishu_send_and_confirm_with_no_local_skill_and_duplicate_event(self):
+    def feishu_preview(self, *, all_skills=False):
         t = self.t
-        send, sent = t.feishu_export()
+        send, _ = t.feishu_export()
         self.assertIn("随包", send(1, "内推Delta")["text"])
-        send(2, "技能只保留notes")
+        if not all_skills:
+            send(2, "技能只保留notes")
         [relative] = send(3, "确认导出")["files"]
         path = Path(t.app.owner("deputy")["cwd"]) / "交付" / relative
         incoming = t.other.s.root / "接收" / "bound"
@@ -271,13 +272,16 @@ class Portable(unittest.TestCase):
         t2["apps"]["deputy"] = binding
         t.other.save(t2)
         result = []
+        receipts = {}
 
         def stub(op, **job):
             if op == "access":
                 return dict(ok=True)
             self.assertEqual(op, "send")
             result.append(job)
-            return dict(state="飞书已接受", receipt="reply" + str(len(result)))
+            receipt = f"om_reply{len(result)}"
+            receipts[job["message"]] = receipt
+            return dict(state="飞书已接受", receipt=receipt)
 
         d = Dispatcher(t.other)
         b = Bridge(t.other, d)
@@ -299,20 +303,107 @@ class Portable(unittest.TestCase):
             d.pump("owner:deputy")
         self.assertIn("自动安装并绑定", result[-1]["text"])
         self.assertIn(f"notes → notes-{FIRST_ID[:6]}", result[-1]["text"])
+        if all_skills:
+            for slug in ("data-analysis", "operations"):
+                self.assertIn(f"{slug} → {slug}-{FIRST_ID[:6]}", result[-1]["text"])
         self.assertNotIn("Check evidence", result[-1]["text"])
         self.assertFalse(self.paths.exists())
-        confirm = dict(
-            msg, message="om_ok", files=[], fileNames={}, text="确认招聘", at=2
-        )
-        for _ in range(2):
-            b.receive("deputy", binding, confirm)
-        for _ in range(5):
-            d.pump("owner:deputy")
-        self.assertIn(f"已安装并绑定随包技能 notes-{FIRST_ID[:6]}", result[-1]["text"])
+
+        def reply(i, text, *, duplicate=False, quote=None):
+            event = dict(
+                msg, message=f"om_{i}", files=[], fileNames={}, text=text, at=i
+            )
+            if quote:
+                event["parent_id"] = receipts[quote]
+            b.receive("deputy", binding, event)
+            if duplicate:
+                b.receive("deputy", binding, event)
+            for _ in range(5):
+                d.pump("owner:deputy")
+            self.assertEqual(result[-1]["message"], event["message"])
+            # The demo agent never proposes generic hires. Catch misrouting even
+            # when the fallback would have no visible effect in this fixture.
+            self.assertFalse(
+                any((job.get("plan") or {}).get("actions") for job in d.batch())
+            )
+            return result[-1]["text"]
+
+        return reply, member_id
+
+    def test_feishu_send_and_confirm_with_no_local_skill_and_duplicate_event(self):
+        reply, member_id = self.feishu_preview()
+        answer = reply(2, "确认招聘", duplicate=True)
+        self.assertIn(f"已安装并绑定随包技能 notes-{FIRST_ID[:6]}", answer)
         self.assertEqual(member_id.call_count, 1)
-        [mid] = [m for m in t.other.get()["members"] if m != "deputy"]
+        [mid] = [m for m in self.t.other.get()["members"] if m != "deputy"]
         self.assertEqual(mid, FIRST_ID)
         self.verify_install(mid)
+
+    def test_feishu_rename_and_confirm_installs_only_once_from_the_preview(self):
+        team = self.t.other
+        path = next(
+            Path(p) for p, n in team.available_skills().items() if n == "operations"
+        )
+        original = path.read_bytes()
+        reply, member_id = self.feishu_preview(all_skills=True)
+        command = "名字改成YC小助手 其他ok 确认招聘"
+        with patch.object(team, "hire", wraps=team.hire) as hire:
+            answer = reply(2, command, duplicate=True)
+            self.assertIn("YC小助手", answer)
+            self.assertIn(FIRST_ID, team.get()["members"])
+            reply(3, command)
+            hire.assert_called_once()
+        self.assertEqual(member_id.call_count, 1)
+        members = team.get()["members"]
+        self.assertEqual(set(members), {"deputy", FIRST_ID})
+        member = members[FIRST_ID]
+        self.assertEqual((member["name"], member["role"]), ("YC小助手", "Reviewer"))
+        self.assertEqual(member["duty"], "Review evidence.")
+        self.assertEqual(
+            set(member["business"]),
+            {f"{s}-{FIRST_ID[:6]}" for s in ("notes", "data-analysis", "operations")},
+        )
+        self.verify_install(FIRST_ID)
+        for name, guide in member["business"].items():
+            p = self.paths / ".referrals" / FIRST_ID / name / "SKILL.md"
+            self.assertEqual(Path(guide), p)
+            self.assertIn(f"\nname: {name}\n", p.read_text("utf8"))
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(team.available_skills()[str(path)], "operations")
+
+    def test_feishu_rename_requires_consent_and_allows_retry_after_collision(self):
+        team = self.t.other
+        reply, member_id = self.feishu_preview()
+        existing = team.get()["members"]["deputy"]["name"]
+        invalid = (
+            "名字改成Echo，先不要确认招聘",
+            "名字改成Echo，确认招聘吗？",
+            "名字改成Echo不确认招聘",
+            f"名字改成{existing}，确认招聘",
+        )
+        for i, text in enumerate(invalid, 2):
+            reply(i, text)
+            self.assertEqual(list(team.get()["members"]), ["deputy"])
+            self.assertFalse(self.paths.exists())
+        reply(len(invalid) + 2, "名字改成Echo，确认招聘")
+        self.assertEqual(member_id.call_count, 1)
+        members = team.get()["members"]
+        self.assertEqual(set(members), {"deputy", FIRST_ID})
+        self.assertEqual(members["deputy"]["name"], existing)
+        self.assertEqual(members[FIRST_ID]["name"], "Echo")
+        self.verify_install(FIRST_ID)
+
+    def test_feishu_rename_then_confirm_only_the_current_preview(self):
+        team = self.t.other
+        reply, member_id = self.feishu_preview()
+        self.assertIn("Echo", reply(2, "名字改成Echo", quote="om_in"))
+        reply(3, "确认招聘", quote="om_in")
+        self.assertEqual(list(team.get()["members"]), ["deputy"])
+        self.assertFalse(self.paths.exists())
+        reply(4, "确认招聘", quote="om_2")
+        self.assertEqual(member_id.call_count, 1)
+        self.assertEqual(team.get()["members"][FIRST_ID]["name"], "Echo")
+        self.verify_install(FIRST_ID)
 
     def test_document_changed_since_preview(self):
         t = self.t
@@ -392,9 +483,12 @@ class Portable(unittest.TestCase):
         second = local("notes-" + FIRST_ID[:6])
         originals = {p: p.read_bytes() for p in (first, second)}
         catalog = {str(p): p.parent.name for p in originals}
-        with patch.object(t.other, "available_skills", return_value=catalog), patch(
-            "referral._new_member_id", side_effect=[FIRST_ID, SECOND_ID]
-        ) as allocate:
+        with (
+            patch.object(t.other, "available_skills", return_value=catalog),
+            patch(
+                "referral._new_member_id", side_effect=[FIRST_ID, SECOND_ID]
+            ) as allocate,
+        ):
             row = t.read(package)
             self.assertEqual(row["aliases"], {"notes": "notes-" + FIRST_ID[:7]})
 

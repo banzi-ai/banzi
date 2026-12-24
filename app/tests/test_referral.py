@@ -288,6 +288,39 @@ class Referrals(unittest.TestCase):
             "Use a checklist.",
         )
 
+    def test_chat_rename_preserves_package_and_requires_clear_confirmation(self):
+        self.post(1, "", self.incoming())
+        edit = self.post(2, "把名字改为「新的助手」")
+        self.assertIn("新的助手", edit)
+        self.assertEqual(len(self.other.get()["members"]), 1)
+        self.assertIn("Echo", self.post(3, "Rename to Echo and confirm hire"))
+        [agent] = [
+            m for m in self.other.get()["members"].values() if m["id"] != "deputy"
+        ]
+        self.assertEqual(agent["name"], "Echo")
+        self.assertEqual(agent["referralExperience"], "Use a checklist.")
+        self.assertEqual(agent["role"], "Reviewer")
+
+    def test_chat_rename_only_matches_direct_requests(self):
+        for command in (
+            "名字改成Echo还未确认招聘",
+            "名字改成Echo 请勿确认招聘",
+            "名字改成Echo无需确认招聘",
+            "改名为Echo，先别确认招聘",
+            "改名为Echo，确认招聘吗？",
+            "Rename to Echo and do not confirm hire",
+        ):
+            with self.subTest(command=command):
+                self.assertIsNone(referral._hire_edit(command))
+        for command in (
+            "名字改成Echo 其他ok 确认招聘",
+            "改名为Echo，其他不变，确认招聘",
+            "把名字改为「Echo」并确认招聘",
+            "Rename to Echo and confirm hire",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(referral._hire_edit(command), ("Echo", True))
+
     def test_no_hire_if_attachment_swapped_or_confirmation_from_another_channel(self):
         path = self.incoming()
         self.post(1, "收到这个文件", path)

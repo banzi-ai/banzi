@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 import os
 import json
 import shutil
+import zipfile
 
 import deputy
 import extensions
@@ -20,6 +21,118 @@ from demo import DemoAgent, EphemeralCodec
 from messages import Dispatcher, LEGACY_HINTS, DESKTOP_HINTS, without_channel_hint
 from native import Rejected
 from site_app import App
+
+
+class ExternalSkillSource(TestCase):
+    """No live workspace, credentials or Skill execution."""
+
+    def setUp(self):
+        self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.src = self.home / "note-taker"
+        self.src.mkdir()
+        self.entry = self.src / "SKILL.md"
+        self.entry.write_bytes(self.header())
+
+    @staticmethod
+    def header(name="note-taker"):
+        return f'---\nname: "{name}"\ndescription: Take notes\n---\nNotes.\n'.encode()
+
+    def stage(self, src, **opts):
+        temp = Path(self.enterContext(TemporaryDirectory(dir=self.home)))
+        result = team.external_source(src, temp, **opts)
+        self.assertEqual(result, temp / self.src.name)
+        self.assertEqual(team.skill(result / "SKILL.md"), self.src.name)
+        return result
+
+    def archive(self, items):
+        path = self.home / "attachment.zip"
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            for name, content in items:
+                z.writestr(name, content)
+        return path
+
+    def test_directory_entry_and_standalone_attachment(self):
+        resource = self.src / "scripts" / "task.py"
+        resource.parent.mkdir()
+        resource.write_bytes(b"raise AssertionError('must not execute')")
+        for source in (self.src, str(self.entry)):
+            copied = self.stage(source)
+            self.assertEqual((copied / "scripts/task.py").read_bytes(), resource.read_bytes())
+        single = self.stage(self.entry, attachment=True)
+        self.assertEqual(list(single.iterdir()), [single / "SKILL.md"])
+        self.assertEqual(self.entry.read_bytes(), self.header())
+        with self.assertRaises(Rejected):
+            self.stage(self.src, attachment=True)
+        with self.assertRaises(Rejected):
+            self.stage(str(self.src.name))
+
+    def test_root_and_wrapped_archive_keep_resources(self):
+        for prefix in ("", "note-taker/"):
+            items = [("SKILL.md", self.header()), ("references/check.md", b"Check."),
+                     ("scripts/example.py", b"raise AssertionError()"), ("assets/item", b"\0\xff")]
+            path = self.archive(([("note-taker/", b"")] if prefix else []) +
+                                [(prefix + name, data) for name, data in items])
+            original = path.read_bytes()
+            staged = self.stage(path, attachment=True)
+            for name, data in items:
+                self.assertEqual((staged / name).read_bytes(), data)
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_reject_unsafe_archive_members_and_conflicts(self):
+        link = zipfile.ZipInfo("link")
+        link.external_attr = 0o120777 << 16
+        reparse = zipfile.ZipInfo("junction")
+        reparse.external_attr = 0x400
+        for name in ("../outside", "/outside", "C:/outside", r"..\outside", "bad:stream",
+                     "NUL.txt", "com1/sub", "LPT².bin", "CON .txt", "x/../z", "z/.",
+                     "a//b", "foo. ", "folder/SKILL.md", "skill.md", "nested.ZIP", link, reparse):
+            with self.subTest(name=name), self.assertRaises(Rejected):
+                self.stage(self.archive([("SKILL.md", self.header()), (name, b"data")]))
+        for names in (("ABC", "abc"), ("assets/a", "ASSETS/b"), ("file", "file/ref"),
+                      ("e\u0301", "\u00e9")):
+            with self.subTest(names=names), self.assertRaises(Rejected):
+                self.stage(self.archive([("SKILL.md", self.header())] + [(n, b"x") for n in names]))
+        self.assertFalse((self.home / "outside").exists())
+
+    def test_reject_invalid_headers_mixed_packages_and_excessive_sizes(self):
+        header = self.header()
+        samples = [
+            [("pet/SKILL.md", header)],
+            [("note-taker/SKILL.md", header), ("other/x", b"x")],
+            [("SKILL.md", header.replace(b"name:", b"name: extra\nname:"))],
+            [("SKILL.md", b"bad")],
+            [("SKILL.md", header + (b" " * (1024 * 1024)))],
+            [("SKILL.md", header)] + [(f"f{i}", b"") for i in range(512)],
+        ]
+        for name in (*team.MANAGEMENT, "banzi-deputy", "banzi-common", "member-1",
+                     "nul", "name.bad", "name/other", ""):
+            samples.append([("SKILL.md", self.header(name))])
+        for i, items in enumerate(samples):
+            with self.subTest(i=i), self.assertRaises(Rejected):
+                self.stage(self.archive(items))
+        self.entry.write_bytes(self.header("another"))
+        with self.assertRaises(Rejected):
+            self.stage(self.src)
+
+    def test_reject_links_and_never_replace_existing_files(self):
+        cached = self.home / "temp" / self.src.name
+        cached.mkdir(parents=True)
+        old = cached / "SKILL.md"
+        old.write_bytes(b"local")
+        with self.assertRaises(Rejected):
+            team.external_source(self.src, cached.parent)
+        self.assertEqual(old.read_bytes(), b"local")
+        # Some Windows sandboxes prohibit creating even temporary hard links.
+        lstat = Path.lstat
+
+        def linked(path):
+            if path == self.entry:
+                return SimpleNamespace(st_nlink=2, st_mode=lstat(path).st_mode)
+            return lstat(path)
+
+        with patch.object(Path, "lstat", linked), self.assertRaises(Rejected):
+            self.stage(self.entry)
+        self.assertEqual(old.read_bytes(), b"local")
 
 
 class StandaloneModels(TestCase):
