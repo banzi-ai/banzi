@@ -4,6 +4,8 @@ import settings
 import re
 import threading
 import time
+import tempfile
+from contextlib import ExitStack
 import uuid
 from collections import OrderedDict, defaultdict
 from datetime import datetime
@@ -816,6 +818,9 @@ class Dispatcher:
         if b.get("queue_id") and b.get("queue_text"):
             return b["queue_text"]
         if (b.get("plan") or {}).get("referral") and deputy.owner_chat(c):
+            # External links and unreviewed files are handled by the service.
+            if b["plan"]["referral"].startswith("skill-"):
+                return "【" + b["via"] + "】" + deputy.request_note(self.team, b["plan"])
             return "【" + b["via"] + "】" + b["text"] + "\n" + deputy.request_note(self.team,b["plan"])
         lines = ["【" + b["via"] + "】" + b["text"]] + [
             "附件原件 " + str(file_ok(c, "附件", f)) for f in b["files"]
@@ -954,17 +959,22 @@ class Dispatcher:
         if (source.get("plan") or {}).get("referral") in ("export-preview","export-edit","export-confirm"):
             import referral
             transfer = referral.prepare_transfer(self.team, c, source)
-        with self.s.lock:
-            stored = self.s.get(source["id"])
-            if (
-                not stored
-                or stored["status"] == "已停止"
-                or not self.valid(self.team.get(), stored)
-            ):
-                result = tr("请求已失效。", "Request expired.")
-                self.s.put(deputy.receipt_id(c, turn), dict(text=result))
-                return result
-            return deputy.apply_plan(self.team, c, turn, answer, stored, transfer=transfer)
+        with ExitStack() as staging:
+            if (source.get("plan") or {}).get("referral", "").startswith("skill-github-"):
+                temp = staging.enter_context(tempfile.TemporaryDirectory())
+                transfer = deputy.prepare_github(self.team, c, source, Path(temp).resolve())
+            with self.s.lock:
+                stored = self.s.get(source["id"])
+                if (
+                    not stored
+                    or stored["status"] == "已停止"
+                    or (transfer is not None and stored.get("plan") != source.get("plan"))
+                    or not self.valid(self.team.get(), stored)
+                ):
+                    result = tr("请求已失效。", "Request expired.")
+                    self.s.put(deputy.receipt_id(c, turn), dict(text=result))
+                    return result
+                return deputy.apply_plan(self.team, c, turn, answer, stored, transfer=transfer)
 
     def pump(self, cid):
         """Synchronous drain for local tools and isolated tests."""
@@ -1509,6 +1519,12 @@ class Dispatcher:
                     candidates = set(related).union(by_client.get(i.get("clientId"), []))
                     for n in sorted(candidates):
                         b = jobs[n]
+                        # The model only receives an acknowledgement request
+                        # for imports. Restore the owner's message in history.
+                        if (deputy.owner_chat(c)
+                                and (b.get("plan") or {}).get("referral", "").startswith("skill-")
+                                and b.get("client") and b["client"] == (i.get("clientId") or i.get("id"))):
+                            v = "【" + b["via"] + "】" + b["text"]
                         if ("【" + b["via"] + "】" + b["text"]) in v:
                             if (
                                 owner_view

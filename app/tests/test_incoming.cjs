@@ -33,6 +33,19 @@ async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadl
  const until=async ready=>{for(let i=0;i<200;i++){if(ready())return;await wait(5)}assert.fail('expected a receive event')};
  return {stage,events,requests,until,run,policy,channel,push:m=>handlers.message(m),reconnect:()=>handlers.reconnected()};
 }
+test('a GitHub rich link carries the actual skill URL, never a spoofed label',async t=>{
+ const f=await fixture(t);
+ const href='https://github.com/example/guides/tree/main/sample-review';
+ const send=(id,text,url)=>f.push(event(id,'post',{content:[[
+  {tag:'text',text:'安装这个技能'},{tag:'a',text,href:url},{tag:'text',text:'绑定给Delta'}
+ ]]}));
+ await send('om_link','Skill guide',href);
+ await send('om_spoof',href,'https://example.invalid/');
+ await f.until(()=>f.events.filter(x=>x.type==='in').length===2);
+ const [link,spoof]=f.events.filter(x=>x.type==='in');
+ assert.equal(link.text.trim(),'安装这个技能 '+href+' 绑定给Delta');
+ assert.ok(!spoof.text.includes('github.com'));
+});
 test('a cancelled update reconnects once and asks for fresh history cursors',async t=>{
  const f=await fixture(t);
  assert.equal((await f.run({cmd:'pauseInbound'})).paused,true);

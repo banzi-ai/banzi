@@ -565,6 +565,400 @@ def external_source(source, temp, *, attachment=False):
         raise Rejected(error) from None
 
 
+class GitHubSkillError(Rejected):
+    """Public messages only. Never include transport errors or response bodies."""
+
+
+class _GitHubUnavailable(GitHubSkillError):
+    """Only transient transport failures may switch to the archive transport."""
+
+
+def github_skill_link(url):
+    """Validate a public GitHub URL. Never send the original URL to a client."""
+    from urllib.parse import unquote, urlsplit
+
+    try:
+        if (
+            not isinstance(url, str)
+            or len(url) > 2048
+            or re.search(r"[\s\\\x00-\x1f\x7f]", url)
+        ):
+            raise ValueError
+        parsed = urlsplit(url)
+        host = parsed.netloc.lower()
+        if (
+            parsed.scheme != "https"
+            or host not in ("github.com", "raw.githubusercontent.com")
+            or parsed.query
+            not in ("", "tab=readme-ov-file", "plain=1", "raw=true", "raw=1")
+            or not re.fullmatch(r"[\w.%-]*", parsed.fragment)
+        ):
+            raise ValueError
+        owner, repo, *tail = parsed.path.removeprefix("/").removesuffix("/").split("/")
+        repo = repo.removesuffix(".git")
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", owner)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", repo)
+            or repo in (".", "..")
+        ):
+            raise ValueError
+        if host == "github.com" and not tail:
+            return owner, repo, "HEAD", ""
+        kind = tail.pop(0) if host == "github.com" else "raw"
+        if kind not in ("tree", "blob", "raw"):
+            raise ValueError
+        if tail[:2] in (["refs", "heads"], ["refs", "tags"]):
+            tail = tail[2:]
+        ref, *folders = [unquote(p, errors="strict") for p in tail]
+        if (
+            not re.fullmatch(r"[\w.-]{1,160}", ref)
+            or ".." in ref
+            or ref.startswith(".")
+        ):
+            raise ValueError
+        if kind != "tree" and (not folders or folders.pop() != "SKILL.md"):
+            raise ValueError
+        if len(folders) > 32 or any(
+            not p or p in (".", "..") or re.search(r"[/\\:?#%\x00-\x1f\x7f]", p)
+            for p in folders
+        ):
+            raise ValueError
+        return owner, repo, ref, "/".join(folders)
+    except (ValueError, IndexError):
+        raise GitHubSkillError(
+            tr(
+                "请提供公开 GitHub 仓库、技能目录或 SKILL.md 的 HTTPS 链接，请勿携带令牌。",
+                "Send an HTTPS link to a public GitHub repository, skill directory or SKILL.md without credentials.",
+            )
+        ) from None
+
+
+def _github_read(url, limit, deadline):
+    """Anonymous HTTPS. No redirects, cookies, local Git settings or credentials."""
+    from urllib.error import HTTPError
+    from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or not url.startswith(
+        (
+            "https://api.github.com/repos/",
+            "https://raw.githubusercontent.com/",
+            "https://codeload.github.com/",
+        )
+    ):
+        raise ValueError
+    client = build_opener(ProxyHandler({}), NoRedirect())
+    request = Request(
+        url, headers={"User-Agent": "Banzi-Skill-Import", "Accept-Encoding": "identity"}
+    )
+    try:
+        with client.open(request, timeout=min(10, remaining)) as response:
+            length = response.headers.get("Content-Length")
+            if (
+                response.status != 200
+                or response.geturl() != url
+                or (length is not None and not 0 <= int(length) <= limit)
+            ):
+                raise ValueError
+            data = bytearray()
+            while time.monotonic() < deadline:
+                chunk = response.read1(min(128 * 1024, limit - len(data) + 1))
+                if not chunk:
+                    if length is not None and len(data) != int(length):
+                        raise ValueError
+                    return bytes(data)
+                data.extend(chunk)
+                if len(data) > limit:
+                    raise ValueError
+            raise TimeoutError
+    except HTTPError as exc:
+        with exc:
+            if (
+                exc.code in (429, 500, 502, 503, 504)
+                or exc.code == 403
+                and (
+                    exc.headers.get("X-RateLimit-Remaining") == "0"
+                    or exc.headers.get("Retry-After")
+                )
+            ):
+                raise _GitHubUnavailable(
+                    tr(
+                        "GitHub 暂时限制了访问，请稍后重试或直接发送可信的单技能 ZIP。",
+                        "GitHub restricted access. Retry later or send a trusted single-skill ZIP.",
+                    )
+                ) from None
+            raise ValueError from None
+    except OSError:
+        raise _GitHubUnavailable(
+            tr("GitHub 暂时无法连接。", "GitHub is temporarily unavailable.")
+        ) from None
+
+
+def _github_files(tree, folder, root_link, *, archive=False):
+    """Select exactly one unambiguous skill. Reject links and submodules."""
+    prefix = folder + "/" if folder else ""
+    entries = [
+        r["path"]
+        for r in tree
+        if r["path"].startswith(prefix) and r["path"].split("/")[-1] == "SKILL.md"
+    ]
+    if len(entries) > 1:
+        raise GitHubSkillError(
+            tr(
+                "这里有多个技能，请发送其中一个技能的目录或 SKILL.md 链接。",
+                "There are several skills here. Send a link to a single skill directory or SKILL.md.",
+            )
+        )
+    if not entries or (entries[0] != prefix + "SKILL.md" and not root_link):
+        raise GitHubSkillError(
+            tr(
+                "未在指定位置找到 SKILL.md，请核对技能目录链接。",
+                "No SKILL.md found at this location. Check the skill directory link.",
+            )
+        )
+    prefix = entries[0].removesuffix("SKILL.md")
+    files = {}
+    total = 0
+    for row in tree:
+        if not row["path"].startswith(prefix):
+            continue
+        relative = row["path"][len(prefix) :]
+        if (
+            len(relative.split("/")) > 16
+            or any(p in ("", ".", "..") for p in row["path"].split("/"))
+            or re.search(r"[\\\x00-\x1f\x7f]", row["path"])
+        ):
+            raise ValueError
+        if row["type"] == "tree" and row["mode"] == "040000":
+            continue
+        if (
+            row["type"] != "blob"
+            or row["mode"] not in ("100644", "100755")
+            or (not archive and not re.fullmatch("[a-f0-9]{40}", row["sha"]))
+            or type(row["size"]) is not int
+            or row["size"] < 0
+            or relative in files
+        ):
+            raise ValueError
+        total += row["size"]
+        if (
+            total > 30 * 1024 * 1024
+            or len(files) >= 512
+            or relative == "SKILL.md"
+            and row["size"] > 1024 * 1024
+        ):
+            raise ValueError
+        files[relative] = row
+    return files
+
+
+def _check_github_blob(data, row):
+    from hashlib import sha1
+
+    # Git blob IDs cover the object header as well as its contents.
+    header = f"blob {len(data)}\0".encode("ascii")
+    if (
+        len(data) != row["size"]
+        or sha1(header + data, usedforsecurity=False).hexdigest() != row["sha"]
+    ):
+        raise ValueError
+    return data
+
+
+def _github_archive(
+    owner, repo, selector, folder, root_link, deadline, package, expected
+):
+    """Bound the whole download. Only inflate the selected skill, never extractall."""
+    import io
+    import stat
+    import zipfile
+    from urllib.parse import quote
+
+    addr = f"https://codeload.github.com/{owner}/{repo}/zip/{quote(selector, safe='')}"
+    raw = _github_read(addr, 64 * 1024 * 1024, deadline)
+    with zipfile.ZipFile(io.BytesIO(raw)) as source:
+        revision = source.comment.decode("ascii")
+        if (
+            not re.fullmatch("[a-f0-9]{40}", revision)
+            or (
+                re.fullmatch("[A-Fa-f0-9]{40}", selector)
+                and revision != selector.lower()
+            )
+            or len(source.filelist) > 32000
+        ):
+            raise ValueError
+        root = None
+        rows, seen, parents = {}, set(), set()
+        for info in source.infolist():
+            prefix, slash, path = info.filename.partition("/")
+            if (
+                not slash
+                or not prefix.lower().startswith(repo.lower() + "-")
+                or info.orig_filename != info.filename
+                or info.filename in seen
+                or any(
+                    p in ("", ".", "..")
+                    for p in info.filename.removesuffix("/").split("/")
+                )
+                or re.search(r"[\\\x00-\x1f\x7f]", info.filename)
+            ):
+                raise ValueError
+            if root is None:
+                root = prefix
+            if prefix != root:
+                raise ValueError
+            seen.add(info.filename)
+            directory = info.is_dir()
+            if (
+                info.flag_bits & 1
+                or info.external_attr & 0x400
+                or stat.S_IFMT(info.external_attr >> 16)
+                not in (0, stat.S_IFDIR if directory else stat.S_IFREG)
+                or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or directory
+                and info.file_size
+            ):
+                raise ValueError
+            if not path:
+                continue
+            path = path.removesuffix("/")
+            if path in rows:
+                raise ValueError
+            parents.add(path.rpartition("/")[0])
+            rows[path] = dict(
+                path=path,
+                size=info.file_size,
+                info=info,
+                type="tree" if directory else "blob",
+                mode="040000" if directory else "100644",
+            )
+        # Git archives can represent submodules as empty directories.
+        for row in rows.values():
+            if row["type"] == "tree" and row["path"] not in parents:
+                row["type"] = "unsupported"
+        files = _github_files(rows.values(), folder, root_link, archive=True)
+        if expected is not None and files.keys() != expected.keys():
+            raise ValueError
+        with zipfile.ZipFile(package, "x") as target:
+            for name, row in files.items():
+                if time.monotonic() >= deadline:
+                    raise ValueError
+                with source.open(row["info"]) as stream:
+                    data = stream.read(row["size"] + 1)
+                if len(data) != row["size"]:
+                    raise ValueError
+                if expected is not None:
+                    _check_github_blob(data, expected[name])
+                target.writestr(name, data)
+    return revision
+
+
+def github_skill(url, temp, *, commit=None):
+    """Stage a skill at an immutable revision. Confirmation reuses the preview SHA."""
+    from concurrent.futures import ThreadPoolExecutor
+    from http.client import HTTPException
+    from tempfile import TemporaryDirectory
+    from urllib.parse import quote, urlsplit
+    import zipfile
+    import zlib
+
+    owner, repo, ref, folder = github_skill_link(url)
+    deadline = time.monotonic() + 45
+    api = f"https://api.github.com/repos/{owner}/{repo}"
+    try:
+        if commit is not None:
+            if (
+                not re.fullmatch("[a-f0-9]{40}", commit)
+                or re.fullmatch("[a-fA-F0-9]{40}", ref)
+                and ref.lower() != commit
+            ):
+                raise ValueError
+        selector = commit or ref
+        link = urlsplit(url)
+        kind = link.path.strip("/").split("/")[2:3]
+        root_link = (
+            not folder
+            and link.netloc.lower() == "github.com"
+            and kind in ([], ["tree"])
+        )
+
+        def fetch(row):
+            path = quote(row["path"], safe="/")
+            raw = f"https://raw.githubusercontent.com/{owner}/{repo}/{revision}/{path}"
+            return _check_github_blob(_github_read(raw, row["size"], deadline), row)
+
+        # Reuse the same path, collision, reserved-name and header checks as uploads.
+        # No GitHub path is written directly to disk or passed to an executable.
+        with TemporaryDirectory() as scratch:
+            package = Path(scratch).resolve() / "skill.zip"
+            revision = selector
+            files = None
+            try:
+                query = "?per_page=1" + (
+                    "&sha=" + quote(selector, safe="") if selector != "HEAD" else ""
+                )
+                (record,) = json.loads(
+                    _github_read(api + "/commits" + query, 1024 * 1024, deadline)
+                )
+                revision = record["sha"]
+                tree_id = record["commit"]["tree"]["sha"]
+                if not all(
+                    re.fullmatch("[a-f0-9]{40}", oid) for oid in (revision, tree_id)
+                ) or (
+                    re.fullmatch("[A-Fa-f0-9]{40}", selector)
+                    and revision != selector.lower()
+                ):
+                    raise ValueError
+                listing = json.loads(
+                    _github_read(
+                        api + "/git/trees/" + tree_id + "?recursive=1",
+                        8 * 1024 * 1024,
+                        deadline,
+                    )
+                )
+                if listing["sha"] != tree_id or listing["truncated"] is not False:
+                    raise ValueError
+                files = _github_files(listing["tree"], folder, root_link)
+                with (
+                    zipfile.ZipFile(package, "x") as z,
+                    ThreadPoolExecutor(max_workers=4) as pool,
+                ):
+                    for name, data in zip(
+                        files, pool.map(fetch, files.values()), strict=True
+                    ):
+                        z.writestr(name, data)
+            except _GitHubUnavailable:
+                package = Path(scratch).resolve() / "selected.zip"
+                revision = _github_archive(
+                    owner, repo, revision, folder, root_link, deadline, package, files
+                )
+            return external_source(package, temp, attachment=True), revision
+    except GitHubSkillError:
+        raise
+    except (
+        OSError,
+        HTTPException,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        RuntimeError,
+        Rejected,
+        zipfile.BadZipFile,
+        zlib.error,
+    ):
+        raise GitHubSkillError(
+            tr(
+                "无法完整核对 GitHub 技能。请确认仓库公开、链接有效且只包含一个安全的技能，或直接发送单技能 ZIP。",
+                "Cannot verify the GitHub skill. Check the public link or send a single-skill ZIP.",
+            )
+        ) from None
+
+
 def external(source, root=None, *, check_only=False):
     root = root or skill_home()
     p = Path(source)

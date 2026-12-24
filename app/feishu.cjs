@@ -197,7 +197,15 @@ function parse(m){
      else if(i.tag==='media'||i.tag==='video')media.push(['file',i.file_key]);
      else if(i.tag==='file')attachment(i.file_name?i:byKey.get(i.file_key));
      else {
-      text+=i.text||'';
+      // A pasted GitHub skill may be a rich link whose visible label is
+      // only a title. Keep the actual destination for the owner's preview.
+      // A misleading label must never substitute a different download URL.
+      if(i.tag==='a'&&typeof i.href==='string'&&/^https:\/\/(?:github\.com|raw\.githubusercontent\.com)\//i.test(i.href)
+         &&!/\s/.test(i.href)&&i.href.length<=2048){
+       text+=' '+i.href+' ';
+      }else if(i.tag==='a'&&i.href&&/^https:\/\/(?:github\.com|raw\.githubusercontent\.com)\//i.test(i.text||'')){
+       text+='[link]';
+      }else text+=i.text||'';
       if(i.tag==='md'&&typeof i.text==='string'){
        for(const match of i.text.matchAll(/!\[[^\]\r\n]*\]\((img_[\w-]+)\)/g))media.push(['image',match[1]]);
       }

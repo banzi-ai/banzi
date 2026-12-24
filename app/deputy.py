@@ -77,6 +77,161 @@ def _skill_file(c, files):
     return False
 
 
+# Only a complete instruction or a bare GitHub URL creates a preview. Never
+# interpret words in a README, URL or question as an assignment or consent.
+_GITHUB = re.compile(
+    r"(?:请|请帮我|帮我|麻烦)?\s*(?:给\s*(?P<before>[\w·-]{1,50}?)\s*)?"
+    r"(?:(?:安装|装上?|导入|添加|下载并安装|把|将)(?:一下)?\s*(?:这个|该|一个)?\s*(?:外部)?"
+    r"(?:GitHub\s*)?(?:技能|skill)?|(?:please )?(?:install|import)(?: this| the)?(?: skill)?)?"
+    r"\s*[:：]?\s*(?P<url>https://(?:github\.com|raw\.githubusercontent\.com)/[^\s，。！、,<>]+?)"
+    r"(?:[\s，,。]*(?:并|然后|同时|and\s+)?\s*(?:安装并)?(?:绑定给|绑定到|分配给|给|bind to |for )"
+    r"\s*(?P<after>[\w·-]{1,50}))?[。！!.]?",
+    re.I,
+)
+_GITHUB_REPLY = re.compile(
+    r"(?P<ok>确认(?:导入|安装)?(?:技能|skill)?|confirm(?: import| install)?)?"
+    r"(?:[\s，,]*(?:并|同时|and\s+)?(?:绑定给|绑定到|分配给|给|bind to )"
+    r"\s*(?P<name>[\w·-]{1,50}))?[。！!.]?",
+    re.I,
+)
+
+
+def _github_link(text):
+    if len(text) > 2400 or "https://" not in text.lower() or text.endswith(("?", "？")):
+        return
+    # The destination wins over a Markdown label.
+    text = re.sub(r"\[[^]\n]*\]\((https://[^()\s]+)\)", r"\1", text)
+    if text.count("://") != 1:
+        return
+    match = _GITHUB.fullmatch(" ".join(text.split()))
+    if match and not (match["before"] and match["after"]):
+        return match["url"], match["before"] or match["after"]
+
+
+def _github_intent(team, text, files, slot):
+    draft = team.s.get(slot) or {}
+    req = secrets.token_hex(12)
+    plan = dict(request=req, actions=[], slot=slot)
+    if not files and _github_link(text):
+        team.s.put(slot, dict(request=req, github=True))
+        return dict(plan, referral="skill-github-preview")
+    if draft.get("github"):
+        reply = _GITHUB_REPLY.fullmatch(text) if not files and len(text) < 160 else None
+        if reply and (reply["ok"] or reply["name"]):
+            return dict(
+                plan,
+                referral="skill-github-reply",
+                preview=draft.get("request") if draft.get("expires") else None,
+            )
+        # A later, unrelated "confirm" must not consume a skill preview.
+        team.s.put(slot, dict(cancelled=True))
+    if (
+        not files
+        and re.search(r"https?://", text, re.I)
+        and re.search(r"安装|绑定|添加|导入|\b(?:install|import|bind)\b", text, re.I)
+        and not re.search(DISCUSS, re.sub(r"https?://\S+", "", text), re.I)
+    ):
+        team.s.put(slot, dict(cancelled=True))
+        return dict(plan, referral="skill-help")
+
+
+def _github_order(team, c, b):
+    import referral
+    from team import github_skill_link
+
+    plan = b["plan"]
+    slot = "skill:" + referral._slot(c, b["via"], b.get("origin"))
+    ensure(not getattr(team, "demo", False) and slot == plan["slot"])
+    state = referral._source(team, c, b)
+    draft = team.s.get(slot) or {}
+    ensure(draft.get("github") and b["status"] != "已停止")
+    text = b["text"].strip()
+    if plan["referral"] == "skill-github-preview":
+        ensure(plan["request"] == draft["request"])
+        url, target = _github_link(text)
+        commit, mode = None, "preview"
+    else:
+        reply = _GITHUB_REPLY.fullmatch(text)
+        ensure(
+            plan["referral"] == "skill-github-reply"
+            and reply
+            and draft["request"] == plan["preview"]
+            and draft["expires"] > time.time()
+        )
+        referral._check_preview(team, c, b, draft)
+        target = reply["name"] or draft["target"]
+        url, commit = draft["source"], draft["commit"]
+        mode = "install" if reply["ok"] else "assign"
+        if not target and (reply["ok"] or "").lower() in ("确认", "confirm"):
+            mode = "choose"
+        if target != draft["target"] and draft["target"]:
+            mode = "assign"  # Show any change of recipient before acting.
+    github_skill_link(url)
+    mid = None
+    if target:
+        matches = [
+            m["id"]
+            for m in state["members"].values()
+            if m["name"] == target and m.get("ready") and not m.get("retired")
+        ]
+        ensure(len(matches) == 1)
+        mid = matches[0]
+        if target == draft.get("target"):
+            ensure(mid == draft["mid"])
+    return url, commit, target, mid, mode
+
+
+def prepare_github(team, c, b, temp):
+    """Fetch without holding the dispatcher or roster lock. Recheck before use."""
+    from team import github_skill, GitHubSkillError
+
+    try:
+        order = _github_order(team, c, b)
+        url, commit, _, _, mode = order
+        if mode in ("assign", "choose"):
+            return order, None, commit
+        folder, sha = github_skill(url, temp, commit=commit)
+        ensure(re.fullmatch("[a-f0-9]{40}", sha) and (not commit or commit == sha))
+        return order, folder, sha
+    except GitHubSkillError as exc:
+        return str(exc)
+    except (Rejected, OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def _github_preview(team, plan, b, draft):
+    from team import github_skill_link
+
+    owner, repo, _, _ = github_skill_link(draft["source"])
+    target = draft["target"]
+    if target:
+        action = tr(
+            f"绑定给 **{target}**。回复「确认」安装并绑定。",
+            f"Assign to **{target}**. Reply “Confirm” to install and assign.",
+        )
+    else:
+        action = tr(
+            "回复「确认，绑定给小助手」，把小助手换成在职牛马的名字。只安装请回复「确认导入」。",
+            "Reply “Confirm and bind to Echo” with an active agent’s name, or “Confirm import” to install only.",
+        )
+    # A change of recipient shows a new preview and invalidates the old one.
+    team.s.put(
+        plan["slot"],
+        dict(draft, job=b["id"], request=plan["request"], expires=time.time() + 1800),
+    )
+    return (
+        f"**GitHub · {draft['slug']}**\n{owner}/{repo} · {draft['commit'][:12]} · "
+        + tr(f"{draft['count']} 个文件", f"{draft['count']} files")
+        + "\n"
+        + tr(
+            "请确认来源可信，技能可能包含脚本。预览有效期 30 分钟。",
+            "Review the source first. Skills can include scripts. This preview expires in 30 minutes.",
+        )
+        + "\n"
+        + action
+    )
+
+
 def _skill_intent(team, c, text, files, via, origin):
     import referral
 
@@ -84,6 +239,9 @@ def _skill_intent(team, c, text, files, via, origin):
         return
     text = text.strip()
     slot = "skill:" + referral._slot(c, via, origin)
+    github = _github_intent(team, text, files, slot)
+    if github:
+        return github
     if not files and _IMPORT_OK.fullmatch(text):
         draft = team.s.get(slot) or {}
         return dict(
@@ -108,17 +266,18 @@ def _skill_intent(team, c, text, files, via, origin):
     return dict(request=req, actions=[], referral="skill-preview", slot=slot)
 
 
-def _skill_step(team, c, b, rid):
+def _skill_step(team, c, b, rid, transfer=None):
     import referral
     from messages import file_ok
     from team import external, external_source
 
     plan = b["plan"]
     slot = "skill:" + referral._slot(c, b["via"], b.get("origin"))
-    preview = plan["referral"] == "skill-preview"
+    github = plan["referral"].startswith("skill-github-")
+    preview = plan["referral"] in ("skill-preview", "skill-github-preview")
     help_text = tr(
-        "请把可信的单技能 ZIP 或 SKILL.md 发给我，也可以发「导入外部技能」加班子电脑上的技能目录完整路径。核对预览后再确认导入。",
-        "Send a trusted single-skill ZIP or SKILL.md, or type “Import skill” followed by its absolute local directory. Review the preview before confirming.",
+        "请把公开 GitHub 技能链接、可信的单技能 ZIP 或 SKILL.md 发给我，也可以发「导入外部技能」加班子电脑上的技能目录完整路径。核对预览后再确认导入。",
+        "Send a public GitHub skill link, trusted single-skill ZIP or SKILL.md, or type “Import skill” followed by its absolute local directory. Review the preview before confirming.",
     )
     if plan["referral"] == "skill-help":
         return help_text
@@ -127,7 +286,24 @@ def _skill_step(team, c, b, rid):
         state = referral._source(team, c, b, allow_files=preview)
         draft = team.s.get(slot) or {}
         text = b["text"].strip()
-        if preview:
+        if github:
+            if isinstance(transfer, str):
+                return transfer
+            ensure(transfer)
+            order, folder, sha = transfer
+            ensure(order == _github_order(team, c, b))
+            source, _, target, pinned_mid, mode = order
+            attachment = False
+            if mode == "choose":
+                return tr(
+                    "请回复「确认，绑定给小助手」，换成在职牛马的名字。只安装请回复「确认导入」。",
+                    "Reply “Confirm and bind to Echo” with an agent's name, or “Confirm import” to install only.",
+                )
+            if mode == "assign":
+                return _github_preview(
+                    team, plan, b, dict(draft, target=target, mid=pinned_mid)
+                )
+        elif preview:
             ensure(plan["request"] == draft.get("request"))
             if b["files"]:
                 ensure(len(b["files"]) == 1)
@@ -146,11 +322,14 @@ def _skill_step(team, c, b, rid):
             )
             referral._check_preview(team, c, b, draft)
             attachment, source = draft["attachment"], draft["source"]
-        path = file_ok(c, "附件", source) if attachment else Path(source)
         root = imported_skills(team.root)
         ensure(root.resolve() == root)
         with tempfile.TemporaryDirectory() as temp:
-            folder = external_source(path, Path(temp).resolve(), attachment=attachment)
+            if not github:
+                path = file_ok(c, "附件", source) if attachment else Path(source)
+                folder = external_source(
+                    path, Path(temp).resolve(), attachment=attachment
+                )
             slug = folder.name
             files = sorted(p for p in folder.rglob("*") if p.is_file())
             digest = key(
@@ -170,6 +349,23 @@ def _skill_step(team, c, b, rid):
                     f"{slug} already exists. No changes made. You can assign the local version by name.",
                 )
             external(folder, root, check_only=True)
+            if github and preview:
+                return _github_preview(
+                    team,
+                    plan,
+                    b,
+                    dict(
+                        github=True,
+                        source=source,
+                        target=target,
+                        mid=pinned_mid,
+                        commit=sha,
+                        count=len(files),
+                        digest=digest,
+                        slug=slug,
+                        expires=time.time() + 1800,
+                    ),
+                )
             if preview:
                 team.s.put(
                     slot,
@@ -191,7 +387,8 @@ def _skill_step(team, c, b, rid):
                     "Only import trusted files. Scripts do not run on import. Assigned agents can use the files.\n"
                     "Within 30 minutes, reply “Confirm import” or “Confirm import and bind to Echo” using an active agent’s name.",
                 )
-            target = ok[1]
+            if not github:
+                target = ok[1]
             if target:
                 matches = [
                     m["id"]
@@ -204,6 +401,7 @@ def _skill_step(team, c, b, rid):
                         "No import. Check the agent’s name and confirm again.",
                     )
                 mid = matches[0]
+                ensure(not github or mid == pinned_mid)
                 ensure(slug not in state["members"][mid]["business"])
             uncertain = tr(
                 "导入结果待核对，请先检查已安装技能。",
@@ -232,6 +430,11 @@ def _skill_step(team, c, b, rid):
                     )
                 return uncertain
     except (Rejected, OSError, ValueError, TypeError, KeyError):
+        if github:
+            return tr(
+                "未导入。请核对在职牛马姓名并使用当前对话的最新预览。文件或成员发生变化、预览过期时，请重新发送技能链接。",
+                "No import. Check the agent name and latest preview in the original chat. Resend the link if the files or agent changed or the preview expired.",
+            )
         return tr("未导入。", "No import. ") + help_text
 
 
@@ -562,7 +765,7 @@ def apply_plan(team, c, turn, answer, b, *, transfer=None):
             import referral
 
             if b["plan"]["referral"].startswith("skill-"):
-                result = _skill_step(team, c, b, rid)
+                result = _skill_step(team, c, b, rid, transfer)
                 team.s.put(rid, dict(text=result))
                 return result
             return referral.apply(team, c, b, rid, transfer=transfer)

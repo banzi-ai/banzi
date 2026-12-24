@@ -135,6 +135,367 @@ class ExternalSkillSource(TestCase):
         self.assertEqual(old.read_bytes(), b"local")
 
 
+class GitHubSkillSource(TestCase):
+    """Synthetic public repository. Never reach the network or execute files."""
+
+    url = "https://github.com/sample-team/tools"
+    commit = "a" * 40
+    tree = "b" * 40
+    api = "https://api.github.com/repos/sample-team/tools"
+    raw = "https://raw.githubusercontent.com/sample-team/tools/"
+    subdir = "skills/reporter/"
+
+    def setUp(self):
+        self.temp = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.requests = []
+        self.files = {}
+        self.record = {"sha": self.commit, "commit": {"tree": {"sha": self.tree}}}
+        self.listing = {"sha": self.tree, "truncated": False, "tree": []}
+        self.add(self.subdir + "SKILL.md", ExternalSkillSource.header())
+        self.add(self.subdir + "references/guide 1.md", b"Notes.")
+        self.add(
+            self.subdir + "scripts/demo.py", b"raise AssertionError('must not execute')"
+        )
+        self.add("README.md", b"Out of scope")
+
+    def add(self, path, data):
+        from hashlib import sha1
+        from urllib.parse import quote
+
+        blob = sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+        self.listing["tree"].append(
+            dict(path=path, mode="100644", type="blob", size=len(data), sha=blob)
+        )
+        self.files[self.raw + self.commit + "/" + quote(path)] = data
+
+    def read(self, url, limit, deadline):
+        self.requests.append(url)
+        if url.startswith(self.api + "/commits?"):
+            return json.dumps([self.record]).encode()
+        if url == self.api + "/git/trees/" + self.tree + "?recursive=1":
+            return json.dumps(self.listing).encode()
+        return self.files[url]
+
+    def stage(self, link, commit=None):
+        with patch.object(team, "_github_read", self.read):
+            tmp = Path(self.enterContext(TemporaryDirectory(dir=self.temp)))
+            return team.github_skill(link, tmp, commit=commit)
+
+    def test_link_directory_entry_and_raw_urls(self):
+        for url in (
+            self.url + "/tree/main/skills/reporter/",
+            self.url + "/blob/main/skills/reporter/SKILL.md?plain=1#L12",
+            self.raw + "main/skills/reporter/SKILL.md",
+            self.raw + "refs/heads/main/skills/reporter/SKILL.md",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(
+                    team.github_skill_link(url),
+                    ("sample-team", "tools", "main", "skills/reporter"),
+                )
+        self.assertEqual(
+            team.github_skill_link(self.url + ".git/?tab=readme-ov-file#usage"),
+            ("sample-team", "tools", "HEAD", ""),
+        )
+
+    def test_only_selected_directory_uses_pinned_revision_and_preserves_resources(self):
+        self.add("elsewhere/SKILL.md", b"Other skill.")
+        self.add("elsewhere/link", b"Other link")
+        self.listing["tree"][-1].update(mode="120000")
+        link = self.url + "/tree/main/skills/reporter"
+        for expected in (None, self.commit):
+            self.requests.clear()
+            folder, sha = self.stage(link, expected)
+            self.assertEqual((folder.name, sha), ("note-taker", self.commit))
+            self.assertEqual(
+                self.requests[0],
+                self.api + "/commits?per_page=1&sha=" + (expected or "main"),
+            )
+            self.assertEqual(
+                self.requests[1], self.api + "/git/trees/" + self.tree + "?recursive=1"
+            )
+            wanted = self.raw + self.commit + "/" + self.subdir
+            self.assertEqual(
+                set(self.requests[2:]), {u for u in self.files if u.startswith(wanted)}
+            )
+            self.assertEqual((folder / "references/guide 1.md").read_bytes(), b"Notes.")
+            self.assertIn(
+                b"raise AssertionError", (folder / "scripts/demo.py").read_bytes()
+            )
+            self.assertFalse((folder / "README.md").exists())
+        self.record["sha"] = "c" * 40
+        with self.assertRaises(Rejected):
+            self.stage(link, self.commit)
+
+    def test_single_skill_root_and_ambiguous_repositories(self):
+        folder, _ = self.stage(self.url)
+        self.assertEqual(self.requests[0], self.api + "/commits?per_page=1")
+        self.assertFalse((folder / "README.md").exists())
+        for suffix in ("/tree/main/missing", "/blob/main/SKILL.md"):
+            with self.assertRaises(Rejected):
+                self.stage(self.url + suffix)
+        self.add("another/SKILL.md", ExternalSkillSource.header("another"))
+        with self.assertRaises(team.GitHubSkillError):
+            self.stage(self.url)
+        self.listing["tree"] = []
+        self.add("SKILL.md", ExternalSkillSource.header())
+        self.add("README.md", b"Root skill")
+        folder, _ = self.stage(self.url)
+        self.assertEqual((folder / "README.md").read_bytes(), b"Root skill")
+
+    def test_invalid_links_and_invalid_pins_never_make_requests(self):
+        for url in (
+            "http://github.com/sample/tools",
+            "https://github.com.other.test/sample/tools",
+            "https://github.com@other.test/sample/tools",
+            "https://user@github.com/sample/tools",
+            "https://github.com:9443/sample/tools",
+            "https://127.0.0.1/sample/tools",
+            "https://raw.githubusercontent.com/sample/tools",
+            self.url + "/issues/1",
+            self.url + "/blob/main/README.md",
+            self.url + "?token=not-allowed",
+            self.url + "/tree/main/%2e%2e/test",
+            self.url + "/tree/main/a%2Fb",
+            self.url + "/tree/main/a%5Cb",
+            self.url + "/tree/main/%00",
+            self.url + "\r\n",
+            self.url + "/tree/main/foo//bar",
+            self.url + "/tree/",
+            "https://github.com/./..",
+        ):
+            with self.subTest(url=url), self.assertRaises(Rejected):
+                self.stage(url)
+        for pin in ("main", "x" * 40, "", "../path"):
+            with self.subTest(pin=pin), self.assertRaises(Rejected):
+                self.stage(self.url, pin)
+        self.assertEqual(self.requests, [])
+
+    def test_no_incomplete_trees_links_submodules_or_large_files(self):
+        for key, value in (("truncated", True), ("sha", "c" * 40)):
+            with patch.dict(self.listing, {key: value}), self.assertRaises(Rejected):
+                self.stage(self.url)
+        for change in (
+            {"type": "commit", "mode": "160000"},
+            {"mode": "120000"},
+            {"size": 31 * 1024 * 1024},
+            {"size": -1},
+            {"path": self.subdir + "../escape"},
+            {"path": self.subdir + "file\\bad"},
+        ):
+            with (
+                self.subTest(change=change),
+                patch.dict(self.listing["tree"][1], change),
+                self.assertRaises(Rejected),
+            ):
+                self.stage(self.url)
+        with (
+            patch.dict(self.listing["tree"][0], path="../SKILL.md"),
+            self.assertRaises(Rejected),
+        ):
+            self.stage(self.url)
+        self.assertFalse(any(r.startswith(self.raw) for r in self.requests))
+
+    def test_reject_changed_blob_reserved_skills_and_resource_conflicts(self):
+        url = self.raw + self.commit + "/" + self.subdir + "SKILL.md"
+        with (
+            patch.dict(
+                self.files, {url: self.files[url].replace(b"Notes.", b"Other.")}
+            ),
+            self.assertRaises(Rejected),
+        ):
+            self.stage(self.url)
+        self.listing["tree"] = []
+        self.add("SKILL.md", ExternalSkillSource.header("banzi-common"))
+        with self.assertRaises(Rejected):
+            self.stage(self.url)
+        self.listing["tree"] = []
+        self.add("SKILL.md", ExternalSkillSource.header())
+        self.add("Assets/reference", b"1")
+        self.add("assets/reference", b"2")
+        with self.assertRaises(Rejected):
+            self.stage(self.url)
+
+    def compressed(self, extras=(), *, comment=None):
+        from io import BytesIO
+
+        dest = BytesIO()
+        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+            z.comment = self.commit.encode("ascii") if comment is None else comment
+            z.writestr("tools-main/", b"")
+            z.writestr("tools-main/README.md", b"Not part of the skill.")
+            z.writestr("tools-main/skills/", b"")
+            z.writestr("tools-main/skills/reporter/", b"")
+            z.writestr(
+                "tools-main/skills/reporter/SKILL.md", ExternalSkillSource.header()
+            )
+            z.writestr("tools-main/skills/reporter/resources/x", b"Included.")
+            for name, data in extras:
+                z.writestr(name, data)
+        return dest.getvalue()
+
+    def fallback(self, link, data, *, pin=None, failure="/commits?", selector="HEAD"):
+        def read(url, limit, deadline):
+            if failure in url:
+                raise team._GitHubUnavailable("quota")
+            if url.startswith("https://codeload.github.com/"):
+                self.assertEqual(
+                    url, f"https://codeload.github.com/sample-team/tools/zip/{selector}"
+                )
+                self.assertLessEqual(limit, 64 * 1024 * 1024)
+                return data
+            return self.read(url, limit, deadline)
+
+        with patch.object(team, "_github_read", read):
+            tmp = Path(self.enterContext(TemporaryDirectory(dir=self.temp)))
+            return team.github_skill(link, tmp, commit=pin)
+
+    def test_archive_fallback_only_selected_skill_and_same_revision(self):
+        link = self.url + "/tree/main/skills/reporter"
+        other = [("tools-main/other/SKILL.md", b"Not selected.")]
+        for url, ref, failure, pin in (
+            (self.url, "HEAD", "/commits?", None),
+            (link, "main", "/commits?", None),
+            (link, self.commit, "/commits?", self.commit),
+            (link, self.commit, "/git/trees/", None),
+        ):
+            with self.subTest(ref=ref, failure=failure):
+                data = self.compressed(other if url == link else ())
+                path, sha = self.fallback(
+                    url, data, pin=pin, failure=failure, selector=ref
+                )
+                self.assertEqual(sha, self.commit)
+                self.assertEqual(path.name, "note-taker")
+                self.assertEqual((path / "resources/x").read_bytes(), b"Included.")
+                self.assertFalse((path / "README.md").exists())
+                self.assertFalse((path / "other").exists())
+
+    def test_after_raw_failure_verify_archive_against_observed_tree(self):
+        self.listing["tree"] = []
+        self.add(self.subdir + "SKILL.md", ExternalSkillSource.header())
+        self.add(self.subdir + "resources/x", b"Included.")
+        for bad in ("", "digest", "missing"):
+            if bad == "digest":
+                self.listing["tree"][-1]["sha"] = "e" * 40
+            if bad == "missing":
+                self.listing["tree"].pop()
+            args = dict(failure="/SKILL.md", selector=self.commit)
+            if bad:
+                with self.assertRaises(Rejected):
+                    self.fallback(self.url, self.compressed(), **args)
+            else:
+                path, revision = self.fallback(self.url, self.compressed(), **args)
+                self.assertEqual(revision, self.commit)
+                self.assertEqual((path / "resources/x").read_bytes(), b"Included.")
+
+    def test_archive_reject_untrusted_paths_unsupported_types_and_ambiguous_sources(
+        self,
+    ):
+        prefix = "tools-main/skills/reporter/"
+        symlink = zipfile.ZipInfo(prefix + "link")
+        symlink.external_attr = 0o120777 << 16
+        for name, data in (
+            ("unexpected/file", b"X"),
+            ("tools-main/other/SKILL.md", b"X"),
+            (prefix + "../escape", b"X"),
+            (prefix + "submodule/", b""),
+            (prefix + "Resources/alias", b"X"),
+            (symlink, b"X"),
+            (prefix + "nested.zip", b"X"),
+            (prefix + "big", b"\0" * (30 * 1024 * 1024)),
+        ):
+            with self.subTest(name=name), self.assertRaises(Rejected):
+                self.fallback(self.url, self.compressed([(name, data)]))
+        for comment in (b"", b"not-a-commit", b"c" * 40):
+            with self.subTest(comment=comment), self.assertRaises(Rejected):
+                self.fallback(
+                    self.url,
+                    self.compressed(comment=comment),
+                    pin=self.commit,
+                    selector=self.commit,
+                )
+        with self.assertRaises(Rejected):
+            self.fallback(self.url, b"not a zip")
+        with self.assertRaises(Rejected):
+            self.fallback(self.url, self.compressed(), pin="../wrong")
+
+    def test_no_archive_on_redirect_auth_failure_or_metadata_mismatch(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+
+        for status in (302, 401, 403, 404):
+            with (
+                self.subTest(status=status),
+                patch("urllib.request.build_opener") as build,
+            ):
+                client = build.return_value
+                client.open.side_effect = HTTPError(
+                    self.api, status, "failure", {}, BytesIO(b"")
+                )
+                with self.assertRaises(Rejected):
+                    team.github_skill(self.url, self.temp)
+                client.open.assert_called_once()
+        self.record["sha"] = "c" * 40
+        with self.assertRaises(Rejected):
+            self.stage(self.url, self.commit)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_anonymous_transport_and_redirection_limits(self):
+        import time
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from urllib.request import HTTPRedirectHandler, ProxyHandler
+
+        url = self.api + "/commits?per_page=1"
+        with patch("urllib.request.build_opener") as build:
+            client = build.return_value
+            response = client.open.return_value.__enter__.return_value
+            response.status = 200
+            response.geturl.return_value = url
+            response.headers = {"Content-Length": "4"}
+            response.read1.side_effect = [b"data", b""]
+            deadline = time.monotonic() + 10
+            self.assertEqual(team._github_read(url, 4, deadline), b"data")
+            proxy, redirects = build.call_args.args
+            self.assertIsInstance(proxy, ProxyHandler)
+            self.assertEqual(proxy.proxies, {})
+            self.assertIsInstance(redirects, HTTPRedirectHandler)
+            self.assertIsNone(
+                redirects.redirect_request(
+                    None, None, 302, "", {}, "http://other.test/"
+                )
+            )
+            (req,) = client.open.call_args.args
+            self.assertFalse(
+                req.has_header("Authorization") or req.has_header("Cookie")
+            )
+            with self.assertRaises(ValueError):
+                team._github_read(url, 3, deadline)
+            response.headers = {}
+            response.read1.side_effect = [b"four"]
+            with self.assertRaises(ValueError):
+                team._github_read(url, 3, deadline)
+            with self.assertRaises(ValueError):
+                team._github_read(url, 3, time.monotonic() - 1)
+            client.open.side_effect = HTTPError(
+                url, 429, "detail", {}, BytesIO(b"private")
+            )
+            with self.assertRaises(team.GitHubSkillError) as failure:
+                team._github_read(url, 10, deadline)
+            self.assertNotIn("detail", str(failure.exception))
+            self.assertNotIn("private", str(failure.exception))
+            for ex in (
+                HTTPError(
+                    url, 403, "limited", {"X-RateLimit-Remaining": "0"}, BytesIO()
+                ),
+                HTTPError(url, 503, "temporary", {}, BytesIO()),
+                TimeoutError(),
+            ):
+                client.open.side_effect = ex
+                with self.assertRaises(team._GitHubUnavailable):
+                    team._github_read(url, 10, deadline)
+
+
 class StandaloneModels(TestCase):
     def setUp(self):
         self.enterContext(patch.dict(

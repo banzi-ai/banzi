@@ -69,7 +69,11 @@ Banzi installs bundled skills for the new agent only. The preview shows the same
 
 Recipients should use 0.2.0-alpha.43 or later. Packages that already include skill documents work as they are. Skills listed by name only must already be installed or exported again by the sender.
 
-**Add a skill to an existing agent.** The owner can send Old Ox a trusted single-skill ZIP or standalone `SKILL.md` in a Feishu DM. For a skill on the computer running Banzi, send “Import skill” followed by its absolute directory path. Review the preview and reply within 30 minutes with “Confirm import and bind to Echo” using an active agent’s name, or “Confirm import” to install only. Existing skills are preserved.
+**Install a skill from GitHub.** The owner can send Old Ox a Feishu DM like “Install this skill [link] and bind to Echo”. Use the URL of a trusted public repository, skill folder or `SKILL.md` and the name of an active agent. Check the source, skill and agent in the preview and reply “Confirm” within 30 minutes. Banzi installs the reviewed version, preserves existing skills and leaves scripts unexecuted during installation.
+
+You can also send the link alone and reply “Confirm and bind to Echo” after the preview. If the repository contains multiple skills, link to one skill directory.
+
+**Import from a file.** The owner can send Old Ox a trusted single-skill ZIP or standalone `SKILL.md` in a Feishu DM. For a skill on the computer running Banzi, send “Import skill” followed by its absolute directory path. Review the preview and reply within 30 minutes with “Confirm import and bind to Echo” using an active agent’s name, or “Confirm import” to install only. Existing skills are preserved.
 
 **Team members can ask each other for help by default.** For example, an agent drafting your weekly report can ask an analyst to check the figures and then reply to you. Existing and new agents can coordinate without asking for permission each time. They share only what the task needs and keep the original requester's permissions and chat boundaries.
 
@@ -110,7 +114,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.43/Banzi-Community-0.2.0-alpha.43.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.44/Banzi-Community-0.2.0-alpha.44.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

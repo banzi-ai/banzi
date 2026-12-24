@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.44 | 模拟飞书私聊，核对 GitHub 链接、指定成员、确认后安装和分配。覆盖版本锁定、同名替换、过期、跨会话确认、限流和不安全路径拒绝。 |
 | 班子 Banzi 0.2.0-alpha.43 | 模拟飞书私聊，验证内推改名确认、随包技能安装与绑定、外部技能导入、同名保护和重复消息处理。另测过期、文件变更、引用旧预览和非班长请求。 |
 | 班子 Banzi 0.2.0-alpha.42 | 在隔离环境检查任务摘要中的进度、日期、隐私遮挡和原记录时间。用模拟数据核对内推预览与技能安装、重名时统一加长成员短 ID、独立对话与班内协作补充。飞书收发使用模拟通道。 |
 | 班子 Banzi 0.2.0-alpha.34 | 在 Windows 临时安装目录中核对本机 Codex 的 ChatGPT 登录检测和重启接续，未发起付费请求。用模拟配置检查个人工具隔离、独立登录、API 兼容和原目录保护。 |
@@ -58,6 +59,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.44** covers public GitHub links, pinned revisions, recipient selection and confirmed installation in simulated Feishu chats. Checks include replacement agents, expired or cross-chat confirmations, rate limits and unsafe paths.
 
 **Banzi 0.2.0-alpha.43** covers referral renaming and hiring, bundled skill installation and assignment, and external skill imports in simulated Feishu chats. Tests include name conflicts, duplicate events, expiry, changed files, stale replies and requests from non-owners.
 

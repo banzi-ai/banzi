@@ -125,7 +125,15 @@ class DeputyTest(unittest.TestCase):
         bridge = Bridge(self.team, d)
         bridge.pipes["deputy"] = SimpleNamespace(call=call)
 
-        def send(text, *, archive=None, guest=False, chat="oc_owner", message=None):
+        def send(
+            text,
+            *,
+            archive=None,
+            guest=False,
+            chat="oc_owner",
+            message=None,
+            quote=None,
+        ):
             self.counter += 1
             msg = {
                 "from": "ou_guest" if guest else "ou_sender",
@@ -136,6 +144,8 @@ class DeputyTest(unittest.TestCase):
                 "text": text,
                 "files": [],
             }
+            if quote:
+                msg["parent_id"] = quote
             if archive is not None:
                 stage = self.team.s.root / "接收" / a["version"]
                 stage.mkdir(parents=True, exist_ok=True)
@@ -257,6 +267,157 @@ class DeputyTest(unittest.TestCase):
         self.assertIn("sample-review", send("导入外部技能", archive=self.archive())[-1])
         with patch("time.time", return_value=time.time() + 1801):
             send("确认导入，绑定给Delta")
+        self.check_not_imported()
+
+    def github_fixture(self):
+        send, mid = self.import_fixture()
+        self.url = "https://github.com/example/guides/tree/main/sample-review"
+        self.commit = "ba" * 20
+        self.command = f"帮我安装这个技能 {self.url} ，绑定给Delta。"
+        self.notes = b"Cross-check the source."
+        self.fetches = []
+
+        def fetch(url, temp, *, commit=None):
+            self.assertFalse(self.team.s.lock._is_owned())
+            self.assertFalse(self.team.lock._is_owned())
+            self.fetches.append((url, commit))
+            folder = Path(temp) / "sample-review"
+            folder.mkdir()
+            (folder / "SKILL.md").write_text(self.guide, "utf8")
+            (folder / "notes.md").write_bytes(self.notes)
+            return folder, self.commit
+
+        self.enterContext(patch("team.github_skill", side_effect=fetch))
+        return send, mid
+
+    def check_github_binding(self, mid):
+        self.assertEqual(self.installed.read_text("utf8"), self.guide)
+        self.assertEqual((self.installed.parent / "notes.md").read_bytes(), self.notes)
+        members = self.team.get()["members"]
+        self.assertEqual(members[mid]["business"]["sample-review"], str(self.installed))
+        self.assertNotIn("sample-review", members["deputy"]["business"])
+
+    def test_github_preview_pins_commit_and_target_then_confirms_once(self):
+        send, mid = self.github_fixture()
+        preview = send(self.command)[-1]
+        self.assertIn("sample-review", preview)
+        self.assertIn("Delta", preview)
+        self.assertIn("example/guides", preview)
+        self.assertIn(self.commit[:7], preview)
+        turn = self.team.api.threads[self.c["thread"]]["turns"][-1]
+        note = turn["items"][0]["content"][0]["text"]
+        self.assertNotIn(self.url, note)
+        self.assertNotIn("Review totals.", note)
+        self.assertNotIn(deputy.MARKER, note)
+        history = Dispatcher(self.team).history(self.c)
+        self.assertTrue(any(self.command in row["text"] for row in history))
+        self.check_not_imported()
+        self.assertEqual(self.fetches, [(self.url, None)])
+        answer = send("确认", message="om_install")[-1]
+        self.assertIn("Delta", answer)
+        self.assertIn("sample-review", answer)
+        self.assertFalse(send("确认", message="om_install"))
+        send("确认导入，绑定给老黄牛")
+        self.check_github_binding(mid)
+        self.assertEqual(self.fetches, [(self.url, None), (self.url, self.commit)])
+
+    def test_github_link_accepts_natural_requests(self):
+        url = "https://github.com/example/guides/tree/main/sample-review"
+        for request in (
+            f"帮我把这个技能 {url} 绑定给Delta",
+            f"帮我给Delta装一下这个技能 {url}",
+            f"Install this skill {url} and bind to Delta",
+            f"给Delta安装这个技能 [{url}]({url})",
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(deputy._github_link(request), (url, "Delta"))
+        self.assertIsNone(deputy._github_link(url + "？"))
+
+    def test_github_link_with_target_on_confirmation(self):
+        send, mid = self.github_fixture()
+        self.assertIn("sample-review", send(self.url)[-1])
+        self.check_not_imported()
+        send("确认，绑定给Delta")
+        self.check_github_binding(mid)
+
+    def test_github_link_needs_target_or_explicit_install_only(self):
+        send, _ = self.github_fixture()
+        self.assertIn("sample-review", send(self.url)[-1])
+        send("确认")
+        self.check_not_imported()
+        before = self.team.get()["members"]
+        send("确认导入")
+        self.assertEqual(self.installed.read_text("utf8"), self.guide)
+        self.assertEqual(self.team.get()["members"], before)
+
+    def test_github_link_with_target_before_confirmation(self):
+        send, mid = self.github_fixture()
+        self.assertIn("sample-review", send(self.url)[-1])
+        self.assertIn("Delta", send("绑定给Delta")[-1])
+        self.check_not_imported()
+        send("确认")
+        self.check_github_binding(mid)
+
+    def test_github_rechecks_every_file_at_the_same_commit(self):
+        send, _ = self.github_fixture()
+        self.assertIn("sample-review", send(self.url)[-1])
+        self.notes = b"Different document, unchanged entry point."
+        send("确认导入，绑定给Delta")
+        self.assertEqual(self.fetches, [(self.url, None), (self.url, self.commit)])
+        self.check_not_imported()
+
+    def test_github_short_confirmation_cannot_carry_over_to_other_topics(self):
+        send, _ = self.github_fixture()
+        self.assertIn("Delta", send(self.command)[-1])
+        send("今天还有哪些工作？")
+        send("确认")
+        self.check_not_imported()
+
+    def test_github_confirmation_cannot_install_a_later_upload(self):
+        send, mid = self.github_fixture()
+        first = send(self.command)
+        self.assertIn("Delta", first[-1])
+        self.assertIn("sample-review", send("", archive=self.archive("New."))[-1])
+        send("确认导入，绑定给Delta", quote=f"om_reply{len(first)}")
+        self.check_not_imported()
+        send("确认导入，绑定给Delta")
+        self.assertEqual(self.installed.read_text("utf8"), self.guide + "New.")
+        self.assertIn("sample-review", self.team.get()["members"][mid]["business"])
+        self.assertEqual(self.fetches, [(self.url, None)])
+
+    def test_github_confirmation_cannot_bind_a_replacement_by_name(self):
+        send, mid = self.github_fixture()
+        self.assertIn("Delta", send(self.command)[-1])
+        state = self.team.get()
+        state["members"][mid]["retired"] = True
+        self.team.save(state)
+        self.team.hire(state["members"][mid])
+        send("确认")
+        self.check_not_imported()
+
+    def test_github_confirmation_requires_original_owner_chat_and_current_preview(self):
+        send, _ = self.github_fixture()
+        send(self.command, guest=True)
+        self.assertFalse(self.fetches)
+        self.assertIn("sample-review", send(self.command)[-1])
+        send("确认导入，绑定给Delta", guest=True)
+        send("确认导入，绑定给Delta", chat="oc_other")
+        send("确认导入，绑定给Delta", quote="om_earlier_preview")
+        with patch("time.time", return_value=time.time() + 1801):
+            send("确认导入，绑定给Delta")
+        self.check_not_imported()
+        self.assertEqual(self.fetches, [(self.url, None)])
+
+    def test_github_discussion_and_unrelated_links_never_download(self):
+        send, _ = self.github_fixture()
+        for text in (
+            f"能否帮我安装这个技能 {self.url} 绑定给Delta？",
+            f"暂时不要安装 {self.url}",
+            self.url.replace("github.com", "github.com.invalid"),
+        ):
+            send(text)
+        send("确认")
+        self.assertFalse(self.fetches)
         self.check_not_imported()
 
     def test_owneronly_intent_guards(self):
