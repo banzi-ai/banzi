@@ -336,6 +336,49 @@ class SummaryPages(TestCase):
     def query(self, role="owner", **params):
         return self.app.handle(role, "summary", params)
 
+    def test_owner_can_read_ordinary_task_details_with_original_times(self):
+        from datetime import datetime
+        from team import record_times
+
+        path = self.paths[1]
+        texts = [
+            "完成第 3 章校对", "整理 2026-01-02 的清单", "升级到 v1.2.3",
+            "已完成 3/5", "已校对。等待复核。", "优化账号登录流程",
+            "核对 2026/01/02 的进度 3 / 5", "Checked 4 files.",
+        ]
+        lines = ["任务：" + text for text in texts[:-1]] + ["Task: " + texts[-1]]
+        path.write_text("\n".join(lines), encoding="utf8")
+        # An entry hidden by an earlier version already has a time under its original text.
+        original = dict(kind="任务", range=None, text=texts[0])
+        record_times(self.team.s, self.a + ":deputy", path.stem, [original], 1700000123000)
+        filters = dict(day=path.stem, kind="任务", pageSize=4)
+        rows = [r for p in (1, 2) for r in self.query(page=p, **filters)["items"]]
+        self.assertEqual([r["text"] for r in rows], texts[::-1])
+        self.assertEqual(rows[-1]["recordedAt"], str(datetime.fromtimestamp(1700000123)))
+        self.assertFalse(any(r.get("hidden") or "_digest" in r for r in rows))
+        self.assertEqual(self.query("management", page=1, **filters)["total"], 0)
+        self.assertEqual(self.query(day=path.stem)["items"], rows)
+
+    def test_private_task_details_stay_hidden_across_roles(self):
+        path = self.paths[0]
+        texts = [
+            "账号：example", "密码：demo", "订单号 X42", "token=sample",
+            "https://example.invalid/item", "test@example.invalid", "/tmp/example.txt",
+            "已复核。电话 000-0000-0000", "第 2 步。Bearer sample", r"归档到 D:\example",
+            "确认 3/5。编号：１２３４", "API_KEY＝sample", "示例 000 0000 0000",
+        ]
+        path.write_text("\n".join("任务：" + text for text in texts), encoding="utf8")
+        view = self.query(day=path.stem, page=1)
+        self.assertEqual(view["total"], len(texts))
+        self.assertTrue(all(row.get("hidden") for row in view["items"]))
+        self.assertNotIn("_digest", str(view))
+        for text in texts:
+            self.assertNotIn(text, str(view))
+        self.assertEqual(self.query("management", day=path.stem, page=1)["total"], 0)
+        with patch.dict("os.environ", BANZI_LANG="en"):
+            for row in self.query(day=path.stem)["items"]:
+                self.assertEqual(row["text"], "Content hidden")
+
     def test_pages_match_all_records_with_ties_and_clamp_after_filtering(self):
         legacy = self.query()
         self.assertEqual(set(legacy), {"items", "users"})

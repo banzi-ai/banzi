@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 import sys
+import unicodedata
 import uuid
 import settings
 import extensions
@@ -360,6 +361,31 @@ def log_files(root, day=""):
             yield f
 
 
+_LOG_PRIVATE = re.compile(
+    r"[@<>\\]|https?:|www\.|[a-z0-9_-]{22,}"
+    r"|\d{6,}|\d{3}\)?[ .-]\d{3,4}[ .-]\d{4}|(?:\d{4}[ -]){2}\d{4}"
+    r"|凭据|密钥|私钥|私聊|用户名|客户姓名|身份证|验证码|口令"
+    r"|(?:账号|帐号|密码|订单号)(?!登录|管理|设置|安全|验证|重置|修改|格式|校验|[,。;、]|$)"
+    r"|(?:手机号?|电话|账户|订单|客户|编号|工号)\s*[:=为是]?\s*\d"
+    r"|(?:token|secret|passw(?:or)?d|api[ _-]?key|authorization|cookie|"
+    r"access[ _-]?key|order[ _-]?(?:id|number)|account|username|otp)"
+    r"""['"]?\s*(?:[:=]|is\b)|bearer\s+\S""",
+    re.I,
+)
+
+
+def _hide_log_text(text, *, owner_task):
+    # Normalize only for detection. Keep the original text for display and timestamps.
+    check = unicodedata.normalize("NFKC", text)
+    if _LOG_PRIVATE.search(check):
+        return True
+    if not owner_task:
+        # Reviews and the management view keep their stricter sharing rules.
+        return bool(re.search(r"\d|/|账号|密码|订单号|[。!?].+", check))
+    # A slash in a fraction or date is normal. Continue hiding file paths and links.
+    return "/" in re.sub(r"(?<=\d)\s*/\s*(?=\d)", "", check)
+
+
 def log_entries(f, mid, *, metadata=False):
     seen = set()
     for line in f.read_text("utf-8-sig").splitlines():
@@ -375,18 +401,14 @@ def log_entries(f, mid, *, metadata=False):
         if not m or line in seen:
             continue
         text = m[3]
-        blocked = re.search(
-            r"\d|[@<>\\/\r\n]|https?:|(?:凭据|账号|密码|密钥|私聊|用户名|客户姓名|订单号)|\b[A-Za-z0-9_-]{22,}\b|[。！？].+",
-            text,
-            re.I,
-        )
+        blocked = _hide_log_text(text, owner_task=metadata and m[1] == "任务")
         if blocked and not metadata:
             continue
         seen.add(line)
         row = dict(member=mid, date=f.stem, kind=m[1], range=m[2], text=text)
         if blocked:
             row["_digest"] = record_key(row)
-            row.update(text="内容已隐藏", hidden=True)
+            row.update(text=tr("内容已隐藏", "Content hidden"), hidden=True)
         yield row
 
 

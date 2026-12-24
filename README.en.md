@@ -146,6 +146,8 @@ Chats show the latest 40 messages first. Scroll to the top or use the button the
 
 Work summaries show 40 entries per page, newest first. Filters apply to the entire history.
 
+Owners can see dates, versions and progress such as “3/5 completed” in task summaries. If an entry appears to contain a password, contact details or a file path, the work log hides its text but keeps the time, agent and requester visible. The original log and chat messages stay unchanged.
+
 ### How Banzi updates itself
 
 The official standalone launcher checks [GitHub releases](https://github.com/banzi-ai/banzi/releases) at startup and every six hours while running, including alpha previews. After verifying the download’s SHA-256, Banzi waits for about 30 seconds of idle time and for Feishu messages to finish processing. It then backs up your data and switches versions. The launcher folder stays intact.
