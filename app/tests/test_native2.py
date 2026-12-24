@@ -259,6 +259,10 @@ class Collaboration(Fixture):
             if isinstance(self.receipt, Exception):
                 raise self.receipt
             return self.receipt
+        if method == "turn/steer":
+            if isinstance(self.steer_receipt, Exception):
+                raise self.steer_receipt
+            return self.steer_receipt
         self.fail(method)
 
     def send(self):
@@ -266,6 +270,170 @@ class Collaboration(Fixture):
 
     def methods(self):
         return [c.args[0] for c in self.api.call.call_args_list]
+
+    def active_collaboration(self, lost=False):
+        self.api.proc = Mock()
+        self.api.proc.poll.return_value = None
+        if lost:
+            self.receipt = native.Unknown()
+            with self.assertRaises(native.Unknown):
+                self.send()
+        else:
+            self.assertEqual(self.send(), ("new", "已提交"))
+        self.api.call.reset_mock()
+        self.client._connect.reset_mock()
+        self.pre["status"] = self.post["status"] = dict(type="active")
+        self.post["turns"].append(dict(id="new", status="inProgress", items=[
+            dict(type="userMessage", clientId="client", content=self.payload)
+        ]))
+        self.steer_receipt = dict(turnId="new")
+        self.follow = [dict(type="text", text="【协作补充】减少数量", text_elements=[])]
+
+    def correct(self, client="follow", turn="new"):
+        return self.client.steer_collaboration(self.member, self.c, self.follow, client, turn)
+
+    def test_follow_up_uses_only_existing_writer_and_exact_turn(self):
+        for guest in (True, False):
+            for desktop in (True, False):
+                with self.subTest(guest=guest, desktop=desktop):
+                    self.target(guest=guest, desktop=desktop)
+                    self.active_collaboration()
+                    for client in ("first", "second"):
+                        self.assertEqual(self.correct(client), ("new", "插话"))
+                        self.api.call.assert_called_with(
+                            "turn/steer", threadId="thread", expectedTurnId="new",
+                            input=self.follow, clientUserMessageId=client)
+                    for duplicate in ("client", "first", "second"):
+                        with self.assertRaises(native.Unknown):
+                            self.correct(duplicate)
+                    self.assertEqual(self.methods(), ["thread/read", "turn/steer"] * 2)
+                    self.assertFalse(self.api.call.call_args_list[0].kwargs["includeTurns"])
+                    self.assertIs(self.client.writers["thread"], self.api)
+                    self.client._connect.assert_not_called()
+                    self.api.close.assert_not_called()
+
+    def test_follow_up_rechecks_identity_scope_and_text(self):
+        self.target(desktop=True)
+        self.active_collaboration()
+        for change in (dict(uid="owner"), dict(member="other"), dict(cid="other:helper"),
+                       dict(verifiedProfile="other"), dict(cwd=str(self.root))):
+            with self.subTest(change=change), self.assertRaises(native.Rejected):
+                self.client.steer_collaboration(self.member, dict(self.c, **change),
+                                                self.follow, "follow", "new")
+        for payload in ([], self.payload, self.follow * 2, [dict(type="image")],
+                        [dict(type="text", text="【协作补充】 ")]):
+            with self.subTest(payload=payload), self.assertRaises(native.Rejected):
+                self.client.steer_collaboration(self.member, self.c, payload, "follow", "new")
+        with self.assertRaises(native.Rejected):
+            self.correct(turn="")
+        with self.assertRaises(native.Rejected):
+            self.correct(client="")
+        self.api.call.assert_not_called()
+        self.pre["projectId"] = "elsewhere"
+        with self.assertRaises(native.Rejected):
+            self.correct()
+        self.assertEqual(self.methods(), ["thread/read"])
+
+    def test_missing_stale_or_unrelated_writer_never_starts_or_queues(self):
+        self.follow = [dict(type="text", text="【协作补充】减少数量")]
+        with self.assertRaises(native.Busy):
+            self.correct()
+        self.client._connect.assert_not_called()
+        self.client.reader.call.assert_not_called()
+        self.active_collaboration()
+        with self.assertRaises(native.Busy):
+            self.correct(turn="other")
+        with patch.multiple(self.api, started="other", turn="other"), self.assertRaises(native.Busy):
+            self.correct(turn="other")
+        for change in (dict(started="other"), dict(completed="new"), dict(turn="other"),
+                       dict(proc=Mock()), dict(resumed="other"), dict(collaboration=None)):
+            with self.subTest(change=change), patch.multiple(self.api, **change), self.assertRaises(native.Busy):
+                self.correct()
+        self.api.call.assert_not_called()
+        self.pre["status"] = dict(type="idle")
+        with self.assertRaises(native.Busy):
+            self.correct()
+        self.assertEqual(self.methods(), ["thread/read"])
+        self.client._connect.assert_not_called()
+        self.client._enqueue.assert_not_called()
+
+    def test_follow_up_lost_start_receipt_needs_original_client_on_active_turn(self):
+        self.active_collaboration(lost=True)
+        self.post["turns"][-1]["items"][0]["clientId"] = "other"
+        with self.assertRaises(native.Busy):
+            self.correct()
+        self.post["turns"][-1]["items"][0]["clientId"] = "client"
+        self.assertEqual(self.correct(), ("new", "插话"))
+        self.assertEqual(self.methods(), ["thread/read", "thread/read", "turn/steer"])
+        self.assertTrue(self.api.call.call_args_list[0].kwargs["includeTurns"])
+
+    def test_follow_up_preflight_and_explicit_busy_can_wait_without_restart(self):
+        self.active_collaboration()
+        self.api.call.side_effect = native.Unknown()
+        with self.assertRaises(native.Busy):
+            self.correct()
+        self.api.call.side_effect = self.rpc
+        self.steer_receipt = native.Busy()
+        with self.assertRaises(native.Busy):
+            self.correct()
+        self.assertEqual(self.methods(), ["thread/read", "thread/read", "turn/steer"])
+        self.assertNotIn("follow", self.api.steer_clients)
+
+    def test_uncertain_follow_up_cannot_replay(self):
+        self.active_collaboration()
+        for index, reply in enumerate((native.Unknown(), OSError(), None, {}, dict(turnId="other"),
+                                       dict(turnId="new", threadId="other"),
+                                       dict(turnId="new", clientUserMessageId="other"))):
+            self.steer_receipt = reply
+            self.api.call.reset_mock()
+            for attempt in (1, 2):
+                with self.subTest(reply=reply, attempt=attempt), self.assertRaises(native.Unknown):
+                    self.correct(str(index))
+            self.assertEqual(self.methods(), ["thread/read", "turn/steer"])
+
+    def test_concurrent_corrections_with_same_client_are_sent_once(self):
+        self.active_collaboration()
+        entering = threading.Barrier(2, timeout=3)
+
+        def submit():
+            entering.wait()
+            try:
+                return self.correct()
+            except native.Unknown:
+                return "reconcile"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(submit) for _ in range(2)]
+            self.assertCountEqual([j.result() for j in jobs], [("new", "插话"), "reconcile"])
+        self.assertEqual(self.methods(), ["thread/read", "turn/steer"])
+
+    def test_follow_up_pins_process_and_rechecks_completion_after_read(self):
+        for race in ("complete", "replace", "none"):
+            with self.subTest(race=race):
+                self.target()
+                self.active_collaboration()
+                del self.api.call
+                self.api.start = Mock(side_effect=AssertionError("must not start"))
+                methods = []
+
+                def write(proc, request):
+                    methods.append(request["method"])
+                    reply = self.rpc(request["method"], **request["params"])
+                    self.api.wait[request["id"]].put(dict(result=reply))
+                    if race == "complete":
+                        self.api.completed = "new"
+                    if race == "replace":
+                        self.api.proc = Mock()
+
+                self.api._write = write
+                if race == "none":
+                    self.assertEqual(self.correct(), ("new", "插话"))
+                    self.assertEqual(methods, ["thread/read", "turn/steer"])
+                else:
+                    with self.assertRaises(native.Busy):
+                        self.correct()
+                    self.assertEqual(methods, ["thread/read"])
+                self.api.start.assert_not_called()
 
     def test_owner_and_isolated_guest_only_start_new_turn_with_original_permissions(self):
         for desktop in (False, True):
@@ -364,6 +532,99 @@ class Collaboration(Fixture):
                     self.assertNotIn("turn/start", self.methods())
                     self.assertEqual(self.methods().count("thread/resume"), index)
                     self.client._enqueue.assert_not_called()
+
+    def held_desktop(self):
+        self.target(guest=False, desktop=True)
+        self.resume = native.OtherWriter("thread/resume")
+        self.payload = [dict(type="text", text="【协作】Original", text_elements=[])]
+        home = self.root / "home"
+        file = home / ".codex/sessions/one-thread.jsonl"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.touch()
+        cwd = self.c["cwd"]
+        self.saved = dict(model="demo", reasoning_effort="medium", cwd=cwd,
+                          approval_policy="on-request", approvals_reviewer="auto_review",
+                          active_permission_profile=dict(id=":workspace"), runtime_workspace_roots=[cwd],
+                          permission_profile=dict(network="restricted", file_system=dict(type="restricted",
+                              entries=[dict(path=dict(type="path", path=cwd), access="write")])))
+        self.enterContext(patch.object(Path, "home", return_value=home))
+        self.enterContext(patch.object(native, "latest_desktop_settings", return_value=self.saved))
+        for view in (self.pre, self.post):
+            view.update(path=str(file), updatedAt=9)
+        self.post["turns"][0].update(completedAt=9)
+        self.queued = dict(id="entry", clientUserMessageId="client", input=self.payload)
+
+        def rpc(method, **params):
+            if method == "thread/queue/add":
+                self.assertEqual(params, dict(threadId="thread", input=self.payload,
+                                              clientUserMessageId="client"))
+                if isinstance(self.queued, Exception):
+                    raise self.queued
+                return dict(queuedSubmission=self.queued)
+            return self.rpc(method, **params)
+        self.api.call.side_effect = rpc
+
+    def test_only_confirmed_idle_owner_handoff(self):
+        self.held_desktop()
+        self.assertEqual(self.send(), ("entry", "已入原队列"))
+        self.assertEqual(self.methods(), ["thread/read", "thread/queue/list", "thread/resume",
+                                         "thread/read", "thread/read", "thread/queue/list", "thread/queue/add"])
+        self.api.close.assert_called_once()
+        self.watcher.assert_not_called()
+
+    def test_handoff_fails_closed(self):
+        for case in ("active","incomplete","changed","pending","permission","network","root","wrong","already"):
+            with self.subTest(case=case):
+                self.held_desktop()
+                if case == "active": self.post["turns"][-1].update(status="inProgress")
+                if case == "incomplete": self.post["turns"][-1].pop("completedAt")
+                if case == "changed": self.post["updatedAt"] = 8
+                if case == "pending": self.queue[-1] = dict(data=[dict(id="other")])
+                if case == "permission": self.saved["approval_policy"] = "never"
+                if case == "network": self.saved["permission_profile"]["network"] = "enabled"
+                if case == "root": self.saved["runtime_workspace_roots"].append(str(self.root))
+                if case == "wrong": self.pre["projectId"] = "other"
+                if case == "already":
+                    self.post["turns"][0]["items"] = [dict(type="userMessage", content=self.payload)]
+                with self.assertRaises(native.Unknown if case == "already" else native.Rejected):
+                    self.send()
+                self.assertNotIn("thread/queue/add", self.methods())
+
+    def test_handoff_never_replays_missing_or_changed_receipts(self):
+        for receipt in (native.Busy(), {}, dict(id="item", clientUserMessageId="other"),
+                        dict(id="item", clientUserMessageId="client", input=[])):
+            with self.subTest(receipt=receipt):
+                self.held_desktop()
+                self.queued = receipt
+                with self.assertRaises(native.Unknown):
+                    self.send()
+                self.assertEqual(self.methods().count("thread/queue/add"), 1)
+
+    def test_lost_queue_receipt_requires_unique_client(self):
+        self.held_desktop()
+        self.client._queue_target = Mock()
+        self.client.reader.rows = Mock()
+        for ids, expected in ((["one"],"one"), (["one","two"],None), ([" "],None), ([],None)):
+            self.client.reader.rows.return_value = [
+                dict(clientUserMessageId="client", id=q) for q in ids
+            ]
+            self.assertEqual(self.client.queued(self.c, "client"), expected)
+
+    def test_handoff_unknown_before_queue_can_wait(self):
+        self.held_desktop()
+        self.queue[-1] = None
+        with self.assertRaises(native.Busy):
+            self.send()
+        self.assertNotIn("thread/queue/add", self.methods())
+
+    def test_handoff_never_for_guests_or_standalone(self):
+        self.payload = [dict(type="text", text="【协作】Original")]
+        for guest, desktop in ((True,True), (True,False), (False,False)):
+            self.target(guest=guest, desktop=desktop)
+            self.resume = native.OtherWriter("thread/resume")
+            with self.assertRaises(native.Busy):
+                self.send()
+            self.assertEqual(self.methods(), ["thread/read","thread/queue/list","thread/resume"])
 
     def test_unknown_preflight_is_safe_to_wait_but_does_not_submit(self):
         self.resume = native.Unknown()

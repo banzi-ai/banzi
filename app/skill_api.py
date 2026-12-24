@@ -29,7 +29,8 @@ def dispatch(team, bridge, profile, nonce, op, request, *, browser, clients):
         )
         member = data["members"][chat["member"]]
         source = member.get("business", {}).get(skill)
-        ensure(source and clients.trusted(skill, source))
+        # A portable workflow never activates a local API adapter by name.
+        ensure(source and ".referrals" not in Path(source).parts and clients.trusted(skill, source))
         pipe = bridge.pipes.get(chat["member"])
         ensure(pipe is not None)
         return grant, chat, source, pipe

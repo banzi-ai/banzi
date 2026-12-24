@@ -163,6 +163,279 @@ class DispatcherTest(TestCase):
         self.d.help.scan()
         return lambda: json.loads(reply.read_text("utf8"))
 
+    def steer_help(self, m, c, payload, client, tid):
+        self.writer.resume(m, c)
+        response = self.writer.call("turn/steer", threadId=c["thread"], expectedTurnId=tid,
+                                    input=payload, clientUserMessageId=client)
+        return response["turnId"], "插话"
+
+    def update_help(self, src, tag="test_change_01", **options):
+        return self.request_help(src, tag=tag, **{
+            "task": "Only the first page.", "followUpTo": "test_request_01", **options,
+        })
+
+    def test_updates_steer_one_active_request_from_each_channel_before_other_jobs(self):
+        dest = self.app.owner(self.helper())
+        src = self.app.owner("deputy")
+        self.team.mockapi.steer_collaboration = self.steer_help
+        for i, channel in enumerate(("desktop", "web", "feishu")):
+            if channel == "web":
+                self.d.accept(src, "sample", "Proceed")
+            if channel == "feishu":
+                self.receive(123, who="owner")
+            if channel != "desktop":
+                self.pump(src)
+            first = "test_request_" + channel
+            reply = self.request_help(src, tag=first)
+            self.pump(dest)
+            current = self.current(dest)
+            later = self.request_help(src, tag="independent_" + channel, task="Separate sample.")
+            n = len(self.sent())
+            changes = [self.update_help(src, f"correction_{i}_{j}", followUpTo=first,
+                                        task=f"Change {j}") for j in range(2)]
+            self.pump(dest, 3)
+            self.d.help.scan()
+            self.assertEqual([u() for u in changes], [dict(status="received", via="steer")] * 2)
+            self.assertEqual(reply()["status"], "running")
+            self.assertEqual(later()["status"], "queued")
+            self.assertIs(current, self.current(dest))
+            self.assertEqual(len(current["items"]), 3)
+            for j, item in enumerate(current["items"][1:]):
+                self.assertTrue(item["content"][0]["text"].endswith(f"Change {j}"))
+            self.finish(dest, "Adjusted")
+            self.assertEqual(len(self.current(dest)["items"]), 1)
+            self.finish(dest, "Separate")
+            self.d.help.scan()
+            self.assertEqual((reply()["answer"], later()["answer"]), ("Adjusted", "Separate"))
+            self.assertEqual(len(self.sent()), n)
+            if channel != "desktop":
+                self.finish(src)
+        self.assertEqual(sum(op == "turn/steer" for op, _ in self.log), 6)
+
+    def test_rejected_update_is_not_resurrected_for_a_later_request_on_restart(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        bad = self.update_help(src)
+        self.assertEqual(bad()["status"], "failed")
+        result = self.request_help(src)
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.pump(dest)
+        self.assertNotIn("Only the first page.", self.current(dest)["items"][0]["content"][0]["text"])
+        self.finish(dest)
+        self.d.help.scan()
+        self.assertEqual(result()["status"], "done")
+        self.assertEqual(bad()["status"], "failed")
+
+    def test_updates_arriving_before_first_scan_are_bundled_even_after_busy(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.d.help.scan()
+        root = Path(src["cwd"]) / ".banzi-help"
+        ref = dict(scope=self.d.help.scope(src), to="Finch")
+        for tag, spec in (("test_change_01", dict(task="Stop here", followUpTo="test_request_01")),
+                          ("test_request_01", dict(task="Original task"))):
+            (root / f"ask-{tag}.json").write_text(json.dumps({**ref, **spec}), encoding="utf8")
+        self.d.help.scan()
+        first = root / "reply-test_change_01.json"
+        self.assertEqual(json.loads(first.read_text("utf8"))["status"], "queued")
+        with patch("messages.time.time", return_value=500):
+            self.writer.error = "busy"
+            self.pump(dest)
+        second = self.update_help(src, "test_change_02", task="One page only")
+        self.pump(dest, 2)
+        self.d.help.scan()
+        [item] = self.current(dest)["items"]
+        text = item["content"][0]["text"]
+        self.assertLess(text.index("Stop here"), text.index("One page only"))
+        self.assertEqual(json.loads(first.read_text("utf8")), dict(status="received", via="original"))
+        self.assertEqual(second(), dict(status="received", via="original"))
+        self.finish(dest)
+        self.assertEqual(len(self.d.batch(dest["cid"])), 1)
+
+    def test_uncertain_followup_recovers_exact_client_after_restart_without_resubmitting(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.team.mockapi.steer_collaboration = self.steer_help
+        result = self.request_help(src)
+        self.pump(dest)
+        self.writer.error = "committed"
+        change = self.update_help(src)
+        self.pump(dest)
+        self.d.help.scan()
+        self.assertEqual(change()["status"], "uncertain")
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.pump(dest, 2)
+        self.finish(dest)
+        self.d.help.scan()
+        self.assertEqual(change(), dict(status="received", via="steer"))
+        self.assertEqual(result()["answer"], "Done")
+        self.assertEqual([op for op, _ in self.log], ["turn/start", "turn/steer"])
+
+    def test_guest_followups_are_bound_to_original_identity_and_fail_closed(self):
+        mid = self.helper()
+        src = self.receive()
+        other = self.receive(2, who="B")
+        self.team.mockapi.steer_collaboration = self.steer_help
+        result = self.request_help(src)
+        dest = self.team.get()["chats"][src["uid"] + ":" + mid]
+        self.pump(dest)
+        self.d.help.scan()
+
+        def directory(c):
+            return json.loads((Path(c["cwd"]) / ".banzi-help/directory.json").read_text("utf8"))
+
+        self.assertEqual(directory(src)["openRequests"], [dict(to="Finch", followUpTo="test_request_01")])
+        for chat in (other, dest, self.app.owner("deputy")):
+            self.assertNotIn("openRequests", directory(chat))
+        for i, bad in enumerate((dict(scope="bad"), dict(name="Missing"), dict(followUpTo="missing_order"),
+                                 dict(followUpTo="../test_request_01"))):
+            self.assertEqual(self.update_help(src, f"invalid_code_{i}", **bad)()["status"], "failed")
+        self.assertEqual(self.update_help(other)()["status"], "failed")
+        update = self.update_help(src)
+        self.pump(dest)
+        self.d.help.scan()
+        self.assertEqual(update()["via"], "steer")
+        self.assertEqual(self.request_help(src, tag="test_change_01")()["status"], "failed")
+        self.finish(dest)
+        self.d.help.scan()
+        self.assertEqual(result()["answer"], "Done")
+        self.assertNotIn("openRequests", directory(src))
+        self.assertEqual(self.update_help(src, "test_change_02")()["status"], "failed")
+        self.assertEqual(len(self.d.batch(dest["cid"])), 1)
+        self.assertFalse(self.team.mockapi.read(self.app.owner(mid))["turns"])
+
+    def test_mailbox_needs_new_read_receipt_for_each_change_and_no_new_turn(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.team.mockapi.steer_collaboration = self.steer_help
+        result = self.request_help(src)
+        self.pump(dest)
+        self.writer.error = "busy"
+        one = self.update_help(src)
+        self.pump(dest, 2)
+        self.d.help.scan()
+        self.assertEqual(one()["status"], "pending")
+        root = Path(dest["cwd"]) / ".banzi-help"
+        [file] = root.glob("updates-*.json")
+        self.assertIn(file.name, self.current(dest)["items"][0]["content"][0]["text"])
+        body = json.loads(file.read_text("utf8"))
+        ack = body["receipt"]
+        seen = root / ("seen-" + ack["read"] + ".json")
+        seen.write_text("{}", encoding="utf8")
+        self.start_dispatcher()
+        two = self.update_help(src, "test_change_02", task="Stop.")
+        self.pump(dest)
+        self.d.help.scan()
+        self.assertEqual([one()["status"], two()["status"]], ["pending"] * 2)
+        seen.write_text(json.dumps(ack), encoding="utf8")
+        self.pump(dest)
+        self.d.help.scan()
+        self.assertEqual(one(), dict(status="received", via="read"))
+        self.assertEqual(two()["status"], "pending")
+        self.finish(dest)
+        self.d.help.scan()
+        self.assertEqual(two()["status"], "failed")
+        self.assertEqual(result()["status"], "done")
+        self.assertEqual(json.loads(file.read_text("utf8"))["updates"], [])
+        self.assertEqual([op for op, _ in self.log], ["turn/start", "turn/steer"])
+
+    def test_desktop_queued_request_gets_early_mail_then_read_before_completion(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        result = self.request_help(src)
+        with patch("messages.settings.desktop", return_value=True), patch.object(
+            self.team.mockapi, "send_collaboration", create=True, return_value=("q1", "已入原队列")
+        ) as send:
+            self.pump(dest)
+            update = self.update_help(src)
+            root = Path(dest["cwd"]) / ".banzi-help"
+            [file] = root.glob("updates-*.json")
+            body = json.loads(file.read_text("utf8"))
+            self.assertEqual(body["request"], "test_request_01")
+            self.assertEqual(update()["status"], "pending")
+            self.start_dispatcher()
+            self.writer.send(*send.call_args.args)
+            self.pump(dest)
+            self.d.help.scan()
+            self.assertEqual(update()["status"], "pending")
+            ack = body["receipt"]
+            (root / ("seen-" + ack["read"] + ".json")).write_text(json.dumps(ack), encoding="utf8")
+            self.pump(dest)
+            self.d.help.scan()
+            self.assertEqual(update(), dict(status="received", via="read"))
+            self.assertEqual(result()["status"], "running")
+            self.finish(dest)
+            self.d.help.scan()
+            self.assertEqual(result()["status"], "done")
+            send.assert_called_once()
+            self.assertEqual([op for op, _ in self.log], ["turn/start"])
+
+    def test_no_replay_when_update_has_unknown_outcome_and_no_matching_input(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.team.mockapi.steer_collaboration = self.steer_help
+        result = self.request_help(src)
+        self.pump(dest)
+        update = self.update_help(src)
+        self.writer.error = "unconfirmed"
+        self.pump(dest, 2)
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.pump(dest, 2)
+        self.finish(dest)
+        self.d.help.scan()
+        self.assertEqual(update()["status"], "uncertain")
+        self.assertEqual(result()["status"], "failed")
+        self.assertEqual([op for op, _ in self.log], ["turn/start", "turn/steer"])
+        self.assertFalse(list((Path(dest["cwd"]) / ".banzi-help").glob("updates-*.json")))
+
+    def test_revocation_before_delivery_blocks_update_and_original_result(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.team.mockapi.steer_collaboration = self.steer_help
+        result = self.request_help(src)
+        self.pump(dest)
+        update = self.update_help(src)
+        state = self.team.get()
+        state["revoked"].append(dest["cid"])
+        self.team.save(state)
+        self.pump(dest)
+        self.d.help.scan()
+        self.assertEqual(update()["status"], "failed")
+        self.assertEqual(result()["status"], "failed")
+        self.assertEqual([op for op, _ in self.log], ["turn/start"])
+
+    def test_exact_turn_receipts_allow_server_generated_item_ids_but_not_lost_receipts(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.team.mockapi.steer_collaboration = self.steer_help
+        for i, lost in enumerate((False, True)):
+            tag = f"test_request_{i}"
+            result = self.request_help(src, tag=tag)
+            self.pump(dest)
+            items = self.current(dest)["items"]
+            items[0].pop("clientId")
+            items[0]["id"] = "server-item-1"
+            update = self.update_help(src, f"test_change_{i}", followUpTo=tag)
+            if lost:
+                self.writer.error = "committed"
+            self.pump(dest)
+            self.assertEqual(len(items), 2)
+            items[1].pop("clientId")
+            items[1]["id"] = "server-item-2"
+            self.finish(dest)
+            self.d.help.scan()
+            self.assertEqual(update()["status"], "uncertain" if lost else "received")
+            self.assertEqual(result()["status"], "failed" if lost else "done")
+
+    def test_foreign_input_after_valid_correction_never_returns_combined_answer(self):
+        src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.team.mockapi.steer_collaboration = self.steer_help
+        result = self.request_help(src)
+        self.pump(dest)
+        self.update_help(src)
+        self.pump(dest)
+        items = self.current(dest)["items"]
+        items.append(dict(items[-1], clientId="foreign"))
+        self.finish(dest, "Private text")
+        self.d.help.scan()
+        self.assertEqual(result()["status"], "failed")
+        self.assertNotIn("Private text", str(result()))
+
     def test_all_three_sources_route_to_the_current_member_without_an_extra_dm(self):
         mid = self.helper()
         owner = self.app.owner("deputy")
@@ -249,6 +522,127 @@ class DispatcherTest(TestCase):
         self.d.help.scan()
         self.assertEqual(poll()["answer"], "Done once")
         self.assertEqual(len(self.team.mockapi.read(dest)["turns"]), 1)
+
+    def test_help_backoff_reserves_fifo_position_but_does_not_delay_direct_work(self):
+        mid = self.helper()
+        source, dest = self.app.owner("deputy"), self.app.owner(mid)
+        with patch("messages.time.time", return_value=500):
+            first = self.request_help(source, tag="test_request_02", task="Earlier")
+            with patch.object(self.team.mockapi, "send_collaboration", create=True,
+                              side_effect=Busy()) as send:
+                self.pump(dest)
+                second = self.request_help(source, task="Later")
+                self.pump(dest, 3)
+                send.assert_called_once()
+            self.start_dispatcher()
+            self.d.accept(dest, "web1", "Direct")
+            self.pump(dest)
+            self.finish(dest)
+            self.assertEqual(len(self.team.mockapi.read(dest)["turns"]), 1)
+        self.pump(dest)
+        self.assertIn("Earlier", self.current(dest)["items"][0]["content"][0]["text"])
+        self.finish(dest, "First")
+        self.assertIn("Later", self.current(dest)["items"][0]["content"][0]["text"])
+        self.finish(dest, "Second")
+        self.d.help.scan()
+        self.assertEqual((first()["answer"], second()["answer"]), ("First", "Second"))
+        self.assertEqual([op for op, _ in self.log], ["turn/start"] * 3)
+
+    def test_owner_queue_tracks_one_client_across_restart_without_steering(self):
+        mid = self.helper()
+        source, dest = self.app.owner("deputy"), self.app.owner(mid)
+        poll = self.request_help(source)
+        with patch("messages.settings.desktop", return_value=True), patch.object(
+            self.team.mockapi, "send_collaboration", create=True, return_value=("q1", "已入原队列")
+        ) as send:
+            self.pump(dest)
+            self.start_dispatcher()
+            with patch.object(self.d, "guide") as guide:
+                self.pump(dest, 2)
+                guide.assert_not_called()
+            self.d.help.scan()
+            self.assertEqual(poll()["status"], "uncertain")
+            [job] = self.d.batch(dest["cid"])
+            self.assertEqual((job["queue_id"], job["client"]), ("q1", send.call_args.args[-1]))
+            self.assertNotIn("turn", job)
+            # Even the exact text in another turn cannot claim this receipt.
+            m, c, payload, client = send.call_args.args
+            self.writer.send(m, c, payload, "unrelated")
+            self.finish(dest, "Not ours")
+            self.writer.send(m, c, payload, client)
+            self.pump(dest)
+            self.finish(dest, "Answer")
+            self.d.help.scan()
+            self.assertEqual(poll(), dict(status="done", answer="Answer"))
+            send.assert_called_once()
+            self.assertFalse(self.sent())
+            # An old receipt id cannot be reused, even after a restart.
+            self.start_dispatcher()
+            self.request_help(source, tag="test_request_02")
+            self.pump(dest, 2)
+            [job] = self.d.batch(dest["cid"], states=self.d.IN_FLIGHT)
+            self.assertEqual(job["status"], "核实中")
+            self.assertNotIn("queue_id", job)
+            self.assertEqual(send.call_count, 2)
+
+    def test_help_recovers_lost_queue_receipt_then_rejects_mixed_or_ambiguous_results(self):
+        mid = self.helper()
+        source, dest = self.app.owner("deputy"), self.app.owner(mid)
+        for i, mode in enumerate(("missing", "mixed", "duplicate", "instant", "ok")):
+            poll = self.request_help(source, tag=f"test_request_{i:02}")
+            with self.subTest(mode=mode), patch("messages.settings.desktop", return_value=True), patch.object(
+                self.team.mockapi, "send_collaboration", create=True, side_effect=Unknown()
+            ) as send:
+                self.pump(dest)
+                self.start_dispatcher()
+                if mode != "instant":
+                    with patch.object(self.team.mockapi, "queued", return_value=f"q{i}") as queued:
+                        self.pump(dest, 2)
+                        queued.assert_called_once_with(dest, send.call_args.args[-1])
+                self.writer.send(*send.call_args.args)
+                turn = self.current(dest)
+                if mode == "ok":
+                    item = turn["items"][0]
+                    item["id"] = item.pop("clientId")
+                if mode == "duplicate":
+                    twin = dict(turn, id="twin", status="completed")
+                    self.team.mockapi.threads[dest["thread"]]["turns"].insert(0, twin)
+                else:
+                    self.pump(dest)
+                    if mode == "missing":
+                        turn["items"][0].pop("clientId")
+                    if mode == "mixed":
+                        turn["items"].append(dict(type="userMessage", content=[]))
+                    if mode == "instant":
+                        turn["items"][0]["content"].append(dict(type="image",url="example"))
+                self.finish(dest, "Synthetic result")
+                self.d.help.scan()
+                send.assert_called_once()
+                if mode == "ok":
+                    self.assertEqual(poll(), dict(status="done", answer="Synthetic result"))
+                else:
+                    self.assertEqual(poll()["status"], "failed")
+                    self.assertNotIn("answer", poll())
+
+    def test_help_queue_receipt_requires_owner_desktop_and_nonempty_id(self):
+        for i, (desktop, guest, qid) in enumerate(((False, False, "q"), (True, True, "q"),
+                                                   (True, False, " "), (True, False, 123))):
+            name = f"Finch{i}"
+            mid = self.helper(name)
+            source = self.receive() if guest else self.app.owner("deputy")
+            self.request_help(source, name=name, tag=f"test_request_{i:02}")
+            dest = self.team.get()["chats"][source["uid"] + ":" + mid]
+            with self.subTest(i=i), patch("messages.settings.desktop", return_value=desktop), patch.object(
+                self.team.mockapi, "send_collaboration", create=True, return_value=(qid, "已入原队列")
+            ) as send, patch.object(self.team.mockapi, "queued", return_value=qid) as lookup:
+                self.pump(dest, 3)
+                send.assert_called_once()
+                if guest or not desktop:
+                    lookup.assert_not_called()
+                [job] = self.d.batch(dest["cid"])
+                self.assertEqual(job["status"], "核实中")
+                self.assertNotIn("queue_id", job)
+                self.assertNotIn("turn", job)
 
     def test_collaboration_refuses_linked_input_and_linked_output(self):
         self.helper()

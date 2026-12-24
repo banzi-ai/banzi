@@ -10,7 +10,10 @@ function resumeView(){
 }
 document.addEventListener('visibilitychange',resumeView);
 globalThis.addEventListener?.('focus',resumeView);
-const drafts=new Map();
+// A draft belongs to the local owner's selected dialog, never to a teammate
+// being viewed. Keep selections and unsent files in memory in this tab only.
+const drafts=new Map(),ownerDialogs=new Map(),creatingDialogs=new Set();
+const draftKey=id=>JSON.stringify([id,ownerDialogs.get(id)||'']);
 // Only paged, server-identified chats may reuse a recent first page. Keep raw
 // rows in this logged-in tab, never DOM nodes, credentials or persistent data.
 const latestCount=16,olderCount=40,recentPages=new Map();
@@ -93,6 +96,15 @@ function avatar(id,cls){
  const i=el('img',null,cls),a=data.avatars.find(p=>p.no===id)||data.avatars[0];
  if(a)i.src='/'+a.file;
  i.alt='';return i
+}
+function referralPortrait(no){
+ // A referral carries the portable file number. Desktop roster IDs can differ.
+ if(typeof no!=='string'||!/^(?:0[1-9]|[1-5][0-9]|6[0-4])$/.test(no))return;
+ const path='avatars/'+no+'.png';
+ if(!data.avatars.some(a=>a.file===path))return;
+ const pic=el('img');
+ pic.src='/'+path;pic.alt='';
+ return pic
 }
 function avatarName(a){
  return ()=>language==='en'&&a.nameEn||a.name||a.no
@@ -267,8 +279,8 @@ function skillHint(node,hint){
  }
  return node
 }
-function hireSkills(grid){
- const names=[...new Set(Object.values(data.skills||{}))].sort((a,b)=>a.localeCompare(b));
+function hireSkills(choices=Object.values(data.skills||{}),source=()=>null){
+ const names=[...new Set(choices)].sort((a,b)=>a.localeCompare(b));
  const selected=new Set(),controls=[];
  const group=el('fieldset',null,'hire-skills wide'),legend=el('legend',msg('业务 Skill（可多选）'));
  const count=el('span',null,'skill-count'),list=box('skill-options');
@@ -293,15 +305,21 @@ function hireSkills(grid){
    if(check.checked)selected.add(name);else selected.delete(name);
    display(count,selected.size?msg('已选 {0} 项',selected.size):'')
   };
-  label.append(check,el('span',name));list.append(label);controls.push(check)
+  const detail=source(name),title=el('span',name);
+  label.append(check,detail?box('skill-source',title,el('small',detail)):title);
+  list.append(label);controls.push(check)
  }
  group.append(count,names.length?list:el('small',msg('暂无可绑定的本地 Skill。')));
- grid.append(group);
- return {selected,disable:on=>{for(const x of controls)x.disabled=on}}
+ return {group,selected,disable:on=>{for(const x of controls)x.disabled=on},fill(values){
+  for(const x of controls){
+   if(x.type==='search'){x.value='';x.oninput()}
+   else{x.checked=values.includes(x.value);x.onchange()}
+  }
+ }}
 }
 function askDeputy(deputy){
  dialog.close();mid=deputy.id;tab=0;render();
- const draft=drafts.get(mid),area=draft.area;
+ const draft=drafts.get(draftKey(mid)),area=draft.area;
  const template=msg('我做的是【业务】，想招一位帮我【具体工作】的牛马，希望交付【成果】。请你帮我选类型、配技能。');
  const insert=()=>{
   const text=template();
@@ -321,6 +339,69 @@ function askDeputy(deputy){
  }
  area.focus()
 }
+function practices(grid){
+ const field=addField(grid,'工作经验',el('textarea'),'wide');
+ field.className='practices';field.maxLength=4000;
+ return field
+}
+const canRefer=m=>data.role==='owner'&&m.id!=='deputy';
+async function refer(m){
+ if(!canRefer(m)||dialog.open)return;
+ const close=button(msg('取消'),()=>dialog.close());
+ const title=el('h2',msg('内推给班友')),status=el('small',msg('正在整理你和这位牛马聊过的工作经验…'));
+ status.setAttribute('role','status');
+ const controller=new AbortController();
+ dialog.addEventListener('close',()=>controller.abort(),{once:true});
+ const live=()=>dialog.open&&dialog.contains(title)&&!controller.signal.aborted;
+ dialog.replaceChildren(title,status,box('row',close));
+ dialog.showModal();
+ try{
+  const r=await api('referral-preview',{mid:m.id},controller.signal);
+  if(!live())return;
+  const grid=box('config'),name=addField(grid,'姓名',el('input')),role=addField(grid,'岗位',el('input'));
+  const duty=addField(grid,'职责',el('textarea'),'wide'),experience=practices(grid);
+  name.value=r.name;role.value=r.role;duty.value=r.duty;experience.value=r.experience;
+  const skills=hireSkills(r.skills,slug=>{
+   if(r.localOnly?.includes(slug))return msg('仅名称');
+   if(r.bundled?.includes(slug))return r.filtered?.includes(slug)?
+    msg('随包文档有删减或需本机工具'):msg('随包文档');
+  });
+  grid.append(skills.group);skills.fill(r.skills);
+  const head=box('referral-summary',avatar(r.avatar),box('referral-details',
+   el('b',msg('类型 · {0}',msg(r.kind))),
+   el('small',msg('班友会收到头像、下方资料和勾选的技能名称。')),
+   ...(r.bundled?.length?[el('small',msg('勾选带文档的技能会附上可分享的 SKILL.md 正文和参考文档。'))]:[]),
+   el('small',msg('内推包不含聊天记录、附件、登录凭据、脚本或本机配置。分享前请核对资料和文档，避免泄露隐私。')),
+   el('small',msg('可以直接修改下面的信息，只影响这次内推。'))));
+  const note=el('small',r.notice,'referral-note');note.hidden=!r.notice;
+  display(status,'');status.className='form-error';
+  const save=button(msg('下载内推包'),async()=>{
+   if(save.disabled||!live())return;
+   display(status,'');save.disabled=true;skills.disable(true);
+   try{
+    const pack=await api('referral-export',{mid:m.id,name:name.value.trim(),role:role.value.trim(),
+     duty:dutyText(duty),kind:r.kind,avatar:r.avatar,experience:experience.value.trim(),
+     skills:[...skills.selected],skillRevision:r.skillRevision},controller.signal);
+    if(!live())return;
+    const bytes=Uint8Array.from(atob(pack.data),s=>s.charCodeAt(0));
+    const link=el('a');link.href=URL.createObjectURL(new Blob([bytes],{type:'application/zip'}));
+    link.download=pack.name;link.click();setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+    dialog.close()
+   }catch(e){if(live())display(status,errorLabel(e))}
+   finally{save.disabled=false;skills.disable(false)}
+  },'cta');
+  dialog.replaceChildren(title,head,note,grid,status,box('row hire-actions',close,save));
+  dialog.scrollTop=0
+ }catch(e){if(live())display(status,errorLabel(e))}
+}
+function referralData(file){
+ return new Promise((resolve,reject)=>{
+  const reader=new FileReader();
+  reader.onload=()=>resolve(reader.result.split(',')[1]);
+  reader.onabort=reader.onerror=()=>reject(Error('无法读取内推包'));
+  reader.readAsDataURL(file)
+ })
+}
 function hire(){
  const grid=box('config'),error=el('small',null,'form-error');
  const name=addField(grid,'姓名',el('input')),role=addField(grid,'岗位',el('input'));
@@ -336,14 +417,16 @@ function hire(){
  const model=addField(grid,'模型',select(Object.keys(data.models).map(x=>[x,x]),current().model));
  const effort=addField(grid,'推理强度',el('select'));
  model.onchange=()=>populateEfforts(model,effort,current().effort);model.onchange();
- const skills=hireSkills(grid),deputy=data.rows.find(m=>m.id==='deputy');
+ const skillSlot=box('wide'),deputy=data.rows.find(m=>m.id==='deputy');
+ let skills=hireSkills(),referralPayload;
+ skillSlot.append(skills.group);grid.append(skillSlot);
  const recommend=button('',()=>askDeputy(deputy),'hire-deputy');
  if(deputy){
   const title=el('b',msg('找{0}招',deputy.name));
   recommend.append(avatar(deputy.avatar),box('hire-tip',box('hire-title',title,el('span',msg('推荐'))),
    el('small',msg('说说你要做什么，帮你定岗位、选牛马、配技能。'))))
  }
- let pic;
+ let pic,experience;
  function portraits(){
   const choice=preferredAvatar(kind.value,picks.get(kind.value));
   pic=choice?.no;portrait.disabled=!choice;
@@ -353,18 +436,106 @@ function hire(){
   portrait.replaceChildren(avatar(pic),el('span',title))
  }
  kind.onchange=portraits;portraits();
+ const chooser=el('input');chooser.type='file';chooser.accept='.zip';chooser.hidden=true;
+ const use=button(msg('使用内推'),()=>chooser.click(),'minor');
+ const filename=el('small',msg('选择内推包，或拖到这里'));
+ const trust=el('small',msg('只导入可信来源的内推包。'));
+ const referral=box('referral-input',use,box('referral-details',filename,trust));
+ const hint=el('small',null,'referral-note'),missing=el('small',null,'referral-warning');
+ const issue=el('small',null,'referral-warning'),renamed=box('referral-note');
+ issue.setAttribute('role','alert');issue.hidden=hint.hidden=missing.hidden=renamed.hidden=true;
+ const collision=el('small',msg('已有同名成员，请改名后再招聘。'),'referral-warning');
+ collision.setAttribute('role','alert');collision.hidden=true;
+ grid.children[0].append(collision);
+ const taken=()=>experience&&data.rows.some(row=>row.name.trim().toLowerCase()===name.value.trim().toLowerCase());
+ const suggest=()=>{
+  collision.hidden=!taken();
+  name.setAttribute('aria-invalid',String(!collision.hidden))
+ };
+ name.oninput=suggest;
+ chooser.onchange=()=>{
+  const file=chooser.files[0];chooser.value='';return readReferral(file)
+ };
+ referral.ondragover=e=>{
+  if(!Array.from(e.dataTransfer?.types||[]).includes('Files'))return;
+  e.preventDefault();e.dataTransfer.dropEffect=use.disabled?'none':'copy';
+  referral.classList.toggle('drag-active',!use.disabled)
+ };
+ referral.ondragleave=e=>{if(!referral.contains(e.relatedTarget))referral.classList.toggle('drag-active',false)};
+ referral.ondrop=e=>{
+  e.preventDefault();referral.classList.toggle('drag-active',false);
+  const files=e.dataTransfer?.files;
+  if(files?.length===1)return readReferral(files[0]);
+  display(issue,msg('请一次导入一个内推包。'));issue.hidden=false
+ };
+ async function readReferral(file){
+  if(!file||use.disabled||!dialog.open)return;
+  issue.hidden=true;use.disabled=create.disabled=true;display(use,msg('读取中…'));
+  try{
+   if(!file.size||file.size>1024*1024)throw Error('请选择不超过 1 MiB 的内推包');
+   const encoded=await referralData(file);
+   if(!dialog.open||!dialog.contains(use))return;
+   const r=await api('referral-read',{data:encoded});
+   if(!dialog.open||!dialog.contains(use))return;
+   const {bundled=[],local=[],missing:gaps=[],aliases={}}=r;
+   if(![r.name,r.role,r.duty,r.experience,r.avatar].every(x=>typeof x==='string')||
+      !['牛','马'].includes(r.kind)||
+      ![r.skills,bundled,local,gaps].every(names=>Array.isArray(names)&&names.every(x=>typeof x==='string'))||
+      (bundled.length&&!r.review)||!aliases||typeof aliases!=='object'||Array.isArray(aliases))throw Error('无法读取内推包');
+   const changes=Object.entries(aliases);
+   if(changes.some(([from,to])=>!from||!bundled.includes(to)||!r.skills.includes(to)||Object.hasOwn(aliases,to)))
+    throw Error('无法读取内推包');
+   // Keep the reviewed names exactly as returned, including extended short IDs.
+   const choices=[...Object.values(data.skills||{}),...r.skills,...bundled]
+    .filter(s=>!gaps.includes(s)&&!Object.hasOwn(aliases,s));
+   const next=hireSkills(choices,slug=>local.includes(slug)?msg('使用本机版'):bundled.includes(slug)?msg('随包导入'):null);
+   next.fill(r.skills);
+   // Swap the reviewed bytes and the skill list together, only after a successful read.
+   // Even a names-only package depends on the local skill catalog at preview time.
+   referralPayload=r.review?{referralData:encoded,referralReview:r.review}:undefined;
+   skills=next;skillSlot.replaceChildren(skills.group);
+   name.value=r.name;role.value=r.role;duty.value=r.duty;
+   kind.value=r.kind;picks.clear();picks.set(r.kind,r.avatar);portraits();
+   if(!experience)experience=practices(grid);
+   experience.value=r.experience;
+   display(filename,file.name);
+   trust.hidden=Boolean(r.notice);
+   display(hint,()=>[msg('点击「确认招聘」后才会创建新成员。')(),r.notice].filter(Boolean).join(' '));
+   hint.hidden=false;
+   renamed.hidden=!changes.length;
+   renamed.replaceChildren();
+   if(changes.length){
+    // Older servers return only partial renames. Use a neutral heading for those.
+    const suffix=changes[0][1].match(/-([a-z0-9]{6,})$/)?.[1];
+    const shared=suffix&&changes.length===bundled.length&&bundled.every(s=>s.endsWith('-'+suffix));
+    renamed.append(el('small',shared?msg('所有随包技能名都加上新成员的短 ID「{0}」。',suffix):msg('随包技能改名对照')));
+    for(const [from,to] of changes)renamed.append(el('small',from+' → '+to))
+   }
+   missing.hidden=!gaps.length;
+   display(missing,gaps.length?msg('本机暂缺 {0}，可在招聘后补齐。',gaps.join('、')):'');
+   display(error,'');
+   suggest()
+  }catch(e){
+   display(issue,experience?msg('更换失败，仍保留原内推资料。{0}',errorLabel(e)):errorLabel(e));issue.hidden=false
+  }finally{
+   use.disabled=create.disabled=false;display(use,experience?msg('更换文件'):msg('使用内推'))
+  }
+ }
  const cancel=button(msg('取消'),()=>dialog.close());
  const create=button(msg('确认招聘'),async()=>{
   if(create.disabled)return;
   if(!pic)return display(error,msg('头像或类型不可用'));
   if(![name,role,duty].every(x=>x.value.trim()))return display(error,msg('请填写姓名、岗位和职责。'));
+  if(taken()){suggest();name.focus();return}
   if(!model.value||!data.models[model.value]?.includes(effort.value))return display(error,msg('请选择可用的模型和推理强度。'));
-  display(error,'');create.disabled=cancel.disabled=recommend.disabled=true;skills.disable(true);display(create,msg('招聘中…'));
+  display(error,'');create.disabled=cancel.disabled=recommend.disabled=use.disabled=true;skills.disable(true);display(create,msg('招聘中…'));
   const selected=[...skills.selected];
   let hired=false;
   try{
    const r=await api('hire',{name:name.value.trim(),role:role.value.trim(),duty:dutyText(duty),
-    kind:kind.value,avatar:pic,model:model.value,effort:effort.value,...(selected.length?{skills:selected}:{})});
+    kind:kind.value,avatar:pic,model:model.value,effort:effort.value,...(selected.length||referralPayload?{skills:selected}:{}),
+    ...referralPayload,
+    ...(experience?{experience:experience.value.trim()}:{})});
    hired=true;
    dialog.close();mid=r.mid;tab=1;await refresh();
    if(selected.length&&!selected.every(s=>current()?.id===r.mid&&current().business.includes(s)))
@@ -376,12 +547,13 @@ function hire(){
    else if(e.message==='名字已使用')display(error,msg('名字已使用。若上次招聘中断，请先核对原成员，避免重复招聘。'));
    else display(error,errorLabel(e))
   }
-  finally{create.disabled=cancel.disabled=recommend.disabled=false;skills.disable(false);display(create,msg('确认招聘'))}
+  finally{create.disabled=cancel.disabled=recommend.disabled=use.disabled=false;skills.disable(false);display(create,msg('确认招聘'))}
  },'cta');
  dialog.oncancel=e=>{if(create.disabled)e.preventDefault()};
- dialog.addEventListener('close',()=>dialog.oncancel=null,{once:true});
- const intro=deputy?[recommend,el('div',msg('自己招聘'),'hire-divider')]:[];
- dialog.replaceChildren(el('h2',msg('招聘牛马')),...intro,grid,error,box('row hire-actions',cancel,create),picker);
+ dialog.addEventListener('close',()=>{dialog.oncancel=null;referralPayload=undefined},{once:true});
+ const intro=deputy?[recommend]:[];
+ dialog.replaceChildren(el('h2',msg('招聘牛马')),...intro,referral,issue,hint,renamed,missing,el('div',msg('自己招聘'),'hire-divider'),
+  grid,error,box('row hire-actions',cancel,create),picker,chooser);
  dialog.showModal();dialog.scrollTop=0;(deputy?recommend:name).focus({preventScroll:true})
 }
 function clipboardFiles(clip){
@@ -411,9 +583,13 @@ async function previewImage(f,item,draw){
 }
 function chat(m,v){
  const id=m.id,log=box('log'),list=box('uploads'),area=el('textarea'),file=el('input');
+ const ownerDialog=ownerDialogs.get(id)||'',dialogs=box('dialog-bar');
+ let topic=ownerDialog,webPending='',webUntil=0;
+ dialogs.hidden=true;
+ const target=()=>topic?{dialog:topic}:{};
  // Only the owner composer has a draft. Do not persist private text to storage.
- const draft=drafts.get(id)||{text:'',files:[]},files=draft.files;
- drafts.set(id,draft);
+ const draft=drafts.get(draftKey(id))||{text:'',files:[]},files=draft.files;
+ drafts.set(draftKey(id),draft);
  area.value=draft.text;area.oninput=()=>{draft.text=area.value};
  draft.area=area;
  disposeView=()=>{
@@ -445,7 +621,7 @@ function chat(m,v){
  let ownerKey=m.ownerChatKey||'',menuRequest,loadingMenu=false;
  const controller=()=>typeof AbortController==='function'?new AbortController():null;
  const pageKey=(key=selected)=>data.role==='owner'&&(key||ownerKey)
-  ?JSON.stringify([id,key?'viewer':'owner',key||ownerKey]):'';
+  ?JSON.stringify([id,key?'viewer':'owner',key||ownerKey,key?topic:ownerDialog]):'';
  function cancelHistory(){
   pending?.controller?.abort();pending=null;
   feed?.paging?.abort()
@@ -460,8 +636,56 @@ function chat(m,v){
  }
  let entries=[{key:'',name:'班长',mine:true,state:''}];
  const label=x=>x.mine?msg('班长（我）'):()=>x.label()+(x.state?' · '+valueOfLabel(statusLabel(x.state)):'');
+ // Re-mount on owner dialog changes. An in-flight upload or a failed send
+ // can then only update the draft it captured, not the next composer.
+ function openOwnerDialog(key){
+  if(v!==version||selected||typeof key!=='string')return;
+  ownerDialogs.set(id,key);render()
+ }
+ const addDialog=button('＋',async()=>{
+  if(v!==version||selected||creatingDialogs.has(id)||data.role!=='owner')return;
+  const start=generation;webPending='';
+  creatingDialogs.add(id);addDialog.disabled=true;
+  addDialog.setAttribute('aria-busy','true');
+  display(addDialog,msg('正在新建…'),'aria-label');
+  let next;
+  try{
+   next=await api('new-dialog',{mid:id,conversation:''});
+   if(typeof next.key!=='string'||!next.key)throw Error('未能完成操作')
+  }finally{
+   creatingDialogs.delete(id);addDialog.disabled=false;
+   addDialog.removeAttribute('aria-busy');display(addDialog,msg('新建对话'),'aria-label')
+  }
+  if(v===version&&generation===start&&!selected)openOwnerDialog(next.key)
+ },'minor new-dialog');
+ display(addDialog,msg('新建对话'),'aria-label');
+ display(addDialog,msg('新建对话'),'title');
+ function renderDialogs(row){
+  const options=row?.dialogs;
+  dialogs.hidden=!options?.length;
+  dialogs.replaceChildren();
+  if(dialogs.hidden)return;
+  const counts=new Map(),seen=new Map();
+  const titleOf=x=>x.title||msg(x.key?'新对话':'原对话')();
+  for(const x of options)counts.set(titleOf(x),(counts.get(titleOf(x))||0)+1);
+  const choices=options.map(x=>{
+   const name=titleOf(x),n=(seen.get(name)||0)+1;seen.set(name,n);
+   return [x.key,()=>titleOf(x)+(counts.get(name)>1?' · '+n:'')+
+    (x.busy?' · '+msg('正在回复…')():'')]
+  });
+  const list=select(choices,topic);list.className='dialog-list';
+  display(list,msg('切换对话'),'aria-label');
+  list.onchange=()=>{
+   if(v!==version||row.key!==selected||!options.some(x=>x.key===list.value))return;
+   if(!selected)return openOwnerDialog(list.value);
+   topic=list.value;openFeed()
+  };
+  dialogs.append(list);
+  if(!selected&&data.role==='owner')dialogs.append(addDialog)
+ }
  function menu(){
   const selectedRow=entries.find(x=>x.key===selected);
+  renderDialogs(selectedRow);
   const options=entries.map(x=>[x.key,label(x)]);
   const tabs=box('user-tabs'),dropdown=select(options,selected);
   tabs.setAttribute('role','group');display(tabs,msg('会话对象'),'aria-label');
@@ -472,6 +696,7 @@ function chat(m,v){
    b.setAttribute('aria-pressed',String(k===selected));tabs.append(b)
   }
   if(!selectedRow)dropdown.selectedIndex=-1;
+  selector.classList.toggle('solo',options.length===1&&selectedRow?.mine===true);
   selector.classList.toggle('many',options.length>4||options.some(x=>valueOfLabel(x[1]).length>12));
   selector.replaceChildren(el('small',msg('会话对象')),tabs,dropdown);
   display(note,selectedRow?msg('只读查看 · {0} 与 {1} 的会话',selectedRow.label,m.name):msg('当前会话已变更，请重新选择'));
@@ -482,8 +707,18 @@ function chat(m,v){
   menuRequest?.abort();menuRequest=controller();loadingMenu=true;
   const epoch=++menuTime,startedOn=ownerKey;
   try{
-   const {items}=await api('conversations',{mid:id},menuRequest?.signal);
-   if(v!==version||epoch!==menuTime||JSON.stringify(items)===menuVersion)return;
+   const {items,webRequest,webDialog}=await api('conversations',{mid:id},menuRequest?.signal);
+   if(v!==version||epoch!==menuTime)return;
+   // Follow only this tab's most recent automatic web post. Never switch
+   // on an unrelated Feishu reply, a read-only view, or over a new draft.
+   if(webPending&&webRequest===webPending&&typeof webDialog==='string'){
+    webPending='';
+    if(webDialog&&!selected&&!ownerDialogs.has(id)&&items.find(x=>x.mine)?.dialogs?.some(x=>x.key===webDialog)){
+     if(!area.value&&!files.length&&!draft.sending&&!dialog.open)return openOwnerDialog(webDialog);
+     toast(msg('已在另一段对话中处理，可点标题查看。'))
+    }
+   }
+   if(JSON.stringify(items)===menuVersion)return;
    menuVersion=JSON.stringify(items);
    const counts=new Map(),shown=new Map();
    for(let x of items)counts.set(x.alias||x.name,(counts.get(x.alias||x.name)||0)+1);
@@ -493,6 +728,9 @@ function chat(m,v){
    });
    const mine=entries.find(x=>x.mine);
    if(mine?.ownerChatKey&&startedOn===ownerKey)ownerChanged(mine.ownerChatKey);
+   if(ownerDialog&&!selected&&mine?.dialogs&&!mine.dialogs.some(x=>x.key===ownerDialog)){
+    toast(msg('会话已变更，请重新选择。'));return openOwnerDialog('')
+   }
    if(!entries.some(x=>x.key===selected)){
     recentPages.delete(pageKey());
     cancelHistory();generation++;feed=null;syncing.hidden=true;log.replaceChildren(el('p',msg('会话已变更，请重新选择。'),'empty'))
@@ -505,14 +743,16 @@ function chat(m,v){
  }
  function choose(k){
   if(v!==version||selected===k||!entries.some(x=>x.key===k))return;
-  selected=k;
+  selected=k;topic=k?'':ownerDialog;webPending='';
   toggleComposer();
   menu();openFeed()
  }
  display(area,msg('给{0}发消息…',m.name),'placeholder');file.type='file';file.multiple=true;file.hidden=true;
  async function download(path,mine){
   if(selected||v!==version)return;
-  let b=await api('file',{mid:id,file:path,bucket:mine?'附件':'交付'});
+  const start=generation;
+  let b=await api('file',{mid:id,...target(),file:path,bucket:mine?'附件':'交付'});
+  if(selected||v!==version||start!==generation)return;
   let a=el('a');a.href=URL.createObjectURL(b);a.download=path.split('/').pop();a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
  }
  function welcome(){
@@ -532,7 +772,7 @@ function chat(m,v){
  function bubble(x){
   const d=box('msg'+(x.mine?' mine':' answer'));
   if(x.mine||typeof renderAnswer!=='function')d.textContent=x.text;
-  else renderAnswer(d,x.text);
+  else renderAnswer(d,x.text,referralPortrait(x.referralAvatar));
   for(const f of x.files){
    const name=f.split(/[\\/]/).pop();
    d.append(selected?el('small',msg('附件 · {0}',name),'file-label'):button('↓ '+name,()=>download(f,x.mine)))
@@ -587,7 +827,7 @@ function chat(m,v){
   display(part.more,msg('正在加载…'));
   try{
    const {items,next,ownerChatKey}=active.local?localPage(active.local,part.next,olderCount):
-    await api('history',{mid:id,conversation:selected,pageSize:olderCount,before:part.next},active.paging?.signal);
+    await api('history',{mid:id,conversation:selected,...target(),pageSize:olderCount,before:part.next},active.paging?.signal);
    if(v!==version||active!==feed)return;
    if(!selected&&ownerChatKey&&ownerChatKey!==ownerKey)return ownerChanged(ownerChatKey);
    // If the service rolled back during paging, let the next poll switch formats.
@@ -625,7 +865,7 @@ function chat(m,v){
   const live=()=>v===version&&request.generation===generation&&pending===request;
   const timeout=request.controller&&setTimeout(()=>request.controller.abort(),30000);
   try{
-   const query={mid:id,conversation,pageSize:latestCount};
+   const query={mid:id,conversation,...target(),pageSize:latestCount};
    if(feed?.revision)query.known=feed.revision;
    const result=await api('history',query,request.controller?.signal);
    if(!live())return;
@@ -700,6 +940,7 @@ function chat(m,v){
  const drop=item=>{const i=files.indexOf(item);if(i>=0)files.splice(i,1)};
  function draw(){
   if(v!==version)return draft.redraw?.();
+  if(selected)return list.replaceChildren();
   list.replaceChildren(...files.map(item=>{
    const b=button(()=> (item.path?item.name:msg('上传中 · {0}',item.name)())+'  ×',()=>{if(!item.sending){drop(item);draw()}},'minor');
    b.disabled=!!item.sending;
@@ -708,7 +949,7 @@ function chat(m,v){
    return b
   }))
  }
- draft.redraw=draw;draw();
+ draft.redraw=draw;
  async function upload(batch){
   if(!activeDraft())return;
   // Keep completed attachments with their owner's draft. Switching to a
@@ -725,7 +966,8 @@ function chat(m,v){
     try{
      if(!f.size)throw Error('文件为空');
      previewImage(f,item,()=>{if(files.includes(item))draw()});
-     const r=await error(await fetch('/upload',{method:'POST',headers:{'X-Banzi':token,'X-Name':encodeURIComponent(item.name),'X-Member':id},body:f}));
+     const r=await error(await fetch('/upload',{method:'POST',headers:{'X-Banzi':token,'X-Name':encodeURIComponent(item.name),'X-Member':id,
+      ...(ownerDialog?{'X-Dialog':ownerDialog}:{})},body:f}));
      const result=await r.json();
      if(!currentBatch())break;
      if(!result.file)throw Error('未收到附件路径');
@@ -766,11 +1008,14 @@ function chat(m,v){
   if(files.some(item=>!item.path)){toast(msg('附件还在上传'));return}
   const text=area.value,submitted=[...files],f=submitted.map(item=>item.path),signature=JSON.stringify([text,f]);
   if(draft.previous!==signature){draft.req=crypto.randomUUID();draft.previous=signature}
+  const auto=!ownerDialogs.has(id)&&!f.length;
+  webPending='';
   draft.sending=true;area.value=draft.text='';
   for(const item of submitted)item.sending=true;
   draw();
   try{
-   try{await api('post',{id:draft.req,mid:id,text,files:f})}
+   const epoch=generation;
+   try{await api('post',{id:draft.req,mid:id,...target(),text,files:f,...(auto?{auto:true}:{})})}
    catch(e){
     draft.text=text+(text&&draft.text?'\n':'')+draft.text;
     if(draft.area)draft.area.value=draft.text;
@@ -778,6 +1023,9 @@ function chat(m,v){
    }
    draft.previous=null;
    for(const item of submitted)drop(item);
+   if(auto&&epoch===generation&&v===version){
+    webPending=draft.req;webUntil=Date.now()+60000
+   }
    draw();await update(true)
   }finally{
    draft.sending=false;
@@ -806,17 +1054,18 @@ function chat(m,v){
   return upload(clipboardFiles(e.dataTransfer))
  });
  function toggleComposer(){
-  composer.hidden=!!selected;reading.hidden=!selected
+  composer.hidden=!!selected;reading.hidden=!selected;draw()
  }
  toggleComposer();
- const head=box('head chat-head',who(m),selector);
+ const switches=box('chat-switches',selector,dialogs);
+ const head=box('head chat-head',who(m),switches);
  work.append(head,syncing,log,composer,reading);
  applyRoster=member=>{
   const changed=['name','role','kind','avatar','duty'].some(k=>member[k]!==m[k]);
   m=member;
   ownerChanged(m.ownerChatKey||'');
   if(!changed)return;
-  head.replaceChildren(who(m),selector);
+  head.replaceChildren(who(m),switches);
   display(area,msg('给{0}发消息…',m.name),'placeholder');
   toggleComposer();menu();
   if(feed&&!feed.head.length)log.replaceChildren(welcome())
@@ -824,7 +1073,12 @@ function chat(m,v){
  selector.append(el('small',msg('正在加载会话对象…')));
  resumeChat=()=>{update();users()};
  openFeed();
- function loop(){if(v===version){update();setTimeout(loop,2800)}}
+ function loop(){
+  if(v!==version)return;
+  update();
+  if(webPending&&Date.now()<webUntil)users();
+  setTimeout(loop,2800)
+ }
  setTimeout(loop,2800);
  (async function menuLoop(){await users();if(v===version)setTimeout(menuLoop,15000)})()
 }
@@ -889,6 +1143,7 @@ function card(m,v){
  }
  const chatButton=button(msg('开始对话'),()=>{tab=0;render()},data.demo?'cta':'minor');
  const cardActions=box('row',button(msg('保存修改'),save,'cta'));
+ if(canRefer(m))cardActions.prepend(button(msg('内推给班友'),()=>refer(m),'minor'));
  if(data.role==='owner'&&!data.demo)cardActions.prepend(chatButton);
  wrap.append(box('block',box('row',identity,cardActions),grid),box('block',el('h2',msg('工作环境')),el('p',m.cwd,'path'),el('small',statusLabel(m.permissions))));
  if(m.management?.length){

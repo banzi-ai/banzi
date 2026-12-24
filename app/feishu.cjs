@@ -212,6 +212,9 @@ function parse(m){
  }
  check(typeof text==='string'&&(text.trim()||media.length));
  const row={type:'in',message:m.messageId,chat:p.chat_id,from:m.senderId,union:s.union_id||'',at:Number(p.create_time||m.createTime||0),name:m.senderName||'',text,media};
+ for(const k of ['parent_id','root_id']){
+  if(typeof p[k]==='string'&&/^om_[\w-]{1,128}$/.test(p[k]))row[k]=p[k];
+ }
  if(media.length)row.mediaProof=mediaProof(row.from,row,p.message_type,data);
  return row;
 }
@@ -361,12 +364,13 @@ async function catchup(d){
   }
  }while(cursor);
 }
-async function upload(im,f){
+async function upload(im,f,avatar=false){
  check(typeof f==='string'&&path.isAbsolute(f)&&path.resolve(f)===f);
  const name=path.basename(f),image=imageName.test(name),video=videoName.test(name);
  check(!/[\x00-\x1f\x7f<>:"/\\|?*]/.test(name)&&(image||video||documentName.test(name)));
  const local=fs.lstatSync(f);
  check(local.isFile()&&local.nlink===1&&local.size>0);
+ if(avatar)check(image&&local.size<=10*MB&&fs.realpathSync(f)===f);
  if(local.size>30*MB)throw new MediaError('mediaTooLarge');
  const stream=fs.createReadStream(f,{start:0,end:local.size-1});
  try{
@@ -374,10 +378,12 @@ async function upload(im,f){
   const stat=fs.fstatSync(stream.fd);
   check(stat.isFile()&&stat.nlink===1&&stat.size===local.size&&stat.dev===local.dev&&stat.ino===local.ino);
   const ext=image||video?mediaExtension(stream.fd,image):null;
+  if(avatar)check(ext==='png'&&fs.realpathSync(f)===f);
   if(image&&stat.size<=10*MB){
    const u=await im.image.create({data:{image_type:'message',image:stream}});
    const image_key=u?.image_key??u?.data?.image_key;
-   check(image_key);
+   check((u?.code==null||u.code===0)&&typeof image_key==='string'&&image_key.trim());
+   if(avatar)check(Buffer.byteLength(image_key)<=512);
    return {msg_type:'image',value:{image_key}};
   }
   // Standard files, large originals and MOV use the generic file endpoint.
@@ -389,7 +395,7 @@ async function upload(im,f){
   return {msg_type:native?'media':'file',value:{file_key}};
  }finally{stream.destroy()}
 }
-function* messageParts(j,msg_type,value){
+function* messageParts(j,msg_type,value,avatarKey){
  const base={uuid:j.token};
  if(!j.message)base.receive_id=j.to;
  if(msg_type==='text'&&value.text!=='收到'&&value.text!=='Received'){
@@ -399,9 +405,13 @@ function* messageParts(j,msg_type,value){
   let text=value.text.replace(/<(?=\s*\/?\s*at\b)/gi,'＜')
    .replace(/!\[([^\]\r\n]*)\]\(\s*img_[\w-]+\s*\)/gi,s=>'！'+s.slice(1));
   // Measure serialized UTF-8 including escaping. Keep normal posts intact.
-  const post=text=>({...base,msg_type:'post',content:JSON.stringify({[english?'en_us':'zh_cn']:{content:[[{tag:'md',text}]]}})});
   const fits=data=>Buffer.byteLength(JSON.stringify(data))<=30*1024;
   for(let index=0;text.length;index++){
+   // IM v1 requires each image and Markdown body to occupy separate paragraphs.
+   const first=index===0&&avatarKey?[[{tag:'img',image_key:avatarKey}]]:[];
+   const post=text=>({...base,msg_type:'post',content:JSON.stringify({[english?'en_us':'zh_cn']:{
+    content:[...first,[{tag:'md',text}]]
+   }})});
    if(index)base.uuid=crypto.createHash('sha256').update(j.token+'-md-'+index).digest('hex').slice(0,32);
    const data=post(text.slice(0,30720));
    if(text.length<=30720&&fits(data)){yield data;return}
@@ -431,9 +441,24 @@ async function send(j){
   if(hasMedia(j))return stopped();
   throw Error('unverified');
  }
- let msg_type='text',value={text:j.text};
+ let msg_type='text',value={text:j.text},avatarKey;
  const im=ch.rawClient.im.v1;
- if(j.file){
+ if(j.referralAvatar!==undefined){
+  // Only an owner preview may request a packaged avatar. Never interpret a
+  // pathname or an image key in the message body as an upload instruction.
+  const no=j.referralAvatar;
+  if(j.to!==app.user_info.open_id||!/^om_[\w-]+$/.test(j.message)||!/^oc_[\w-]+$/.test(j.chat)
+    ||j.file!==undefined||hasMedia(j)||j.confirmedRevision!==undefined
+    ||typeof no!=='string'||!/^(?:0[1-9]|[1-5][0-9]|6[0-4])$/.test(no)
+    ||typeof j.text!=='string'||!j.text.trim()||j.text==='收到'||j.text==='Received')return stopped();
+  try{
+   const image=await upload(im,path.join(__dirname,'avatars',no+'.png'),true);
+   avatarKey=image.value.image_key;
+  }catch{
+   // No message has been submitted yet. The text preview remains usable.
+  }
+  if(await visible(j.to,j)!==true)return stopped();
+ }else if(j.file){
   try{({msg_type,value}=await upload(im,j.file))}
   catch(e){
    // Upload failed before any attempt to create/reply to a message.
@@ -445,7 +470,7 @@ async function send(j){
  }
  const reply=!!j.message;
  let receipt;
- for(const data of messageParts(j,msg_type,value)){
+ for(const data of messageParts(j,msg_type,value,avatarKey)){
   if(receipt&&((await proof())!==principal||await visible(j.to,j)!==true))return stopped();
   let r;
   try{

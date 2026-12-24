@@ -43,6 +43,17 @@ test('a cancelled update reconnects once and asks for fresh history cursors',asy
  await f.push(event('om_after','text',{text:'ok'}));
  assert.equal(f.events[1].message,'om_after');
 });
+test('retain verified direct and root message references in a DM',async t=>{
+ const f=await fixture(t), first=event('om_direct','text',{text:'continue'});
+ Object.assign(first.raw.message,{parent_id:'om_ack',root_id:'om_start'});
+ await f.push(first);
+ assert.equal(f.events[0].parent_id,'om_ack');
+ assert.equal(f.events[0].root_id,'om_start');
+ const second=event('om_invalid','text',{text:'next'});
+ second.raw.message.parent_id='not-a-message';
+ await f.push(second);
+ assert.equal(Object.hasOwn(f.events[1],'parent_id'),false);
+});
 test('an ongoing download prevents disconnect',async t=>{
  let release;
  const blocked=new Promise(r=>release=r);
@@ -171,11 +182,14 @@ test('one denied history and one failed resource do not swallow later history',a
   create_time:'1010',msg_type:type,body:{content:JSON.stringify(content)}});
  const f=await fixture(t,{dialogues,get:async()=>{throw Error('offline fixture')},
   list:async({params})=>params.container_id==='oc_denied'?{code:1}:{code:0,data:{items:[
-   item('om_seen','image',picture),item('om_error','image',picture),item('om_later','text',{text:'ok'})]}}});
+   item('om_seen','image',picture),item('om_error','image',picture),
+   {...item('om_later','text',{text:'ok'}),parent_id:'om_late_ack',root_id:'om_earlier'}]}}});
  await f.until(()=>f.events.length===3);
  assert.deepEqual(f.events.map(e=>e.type).sort(),['failure','in','incomplete']);
  assert.deepEqual(f.requests.map(q=>q.path.message_id),['om_error']);
  assert.equal(f.events.find(e=>e.type==='in').message,'om_later');
+ assert.equal(f.events.find(e=>e.type==='in').parent_id,'om_late_ack');
+ assert.equal(f.events.find(e=>e.type==='in').root_id,'om_earlier');
 });
 async function directory(t,{visible=true,blacklisted=visible===false,messageGet,openId='ou_guest',code=0,offline=false,pending,deadline,timers}={}){
  const calls=[];

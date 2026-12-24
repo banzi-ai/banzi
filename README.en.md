@@ -55,7 +55,23 @@ Select one of the new agents in the sidebar and send the message below. The exam
 
 ## Building your team
 
+**Refer an agent.** In **My team**, select an agent you hired and choose **Refer to a teammate**. Review the suggested practices, including tips distilled from your recent chats. You can edit the preview. Changes apply only to this referral. Select the skills to recommend and download the `.banzi.zip` file.
+
+You can also tell Old Ox “I'd like to refer Alex” or “Export a referral for Alex” in a Feishu direct message or the web chat.
+
+Reply “Change role to Editor” or “Clear experience” to update the referral. Each change gives you a new preview and leaves the original agent unchanged. Say “Show referral” to review it again. **Reply “Confirm export” in the same chat within 30 minutes.** Only you receive the file. You decide who to share it with.
+
+The package includes shareable `SKILL.md` instructions and referenced Markdown guides for selected skills. The preview flags filtered content, local dependencies and skills included by name only. Review the documents under `skills/` before forwarding the archive. Chat histories, attachments, scripts, device settings, permissions and account sessions stay on your computer.
+
+**Send the file to your own Old Ox and reply “Confirm hire” after reviewing the preview.** You can also select **Hire an agent → Use a referral**. Accept files only from trusted sources. The new agent gets a fresh conversation, workspace and Ego space.
+
+Banzi installs bundled skills for the new agent only. The preview shows the same short agent ID on each skill, such as `notes-a7c2f4` and `charts-a7c2f4`. Banzi starts with the first six characters of the agent ID and uses a longer prefix for the whole group if a name is taken. Existing skills and assignments stay unchanged. Set up required tools, scripts and accounts locally.
+
+Recipients should use 0.2.0-alpha.42 or later. Packages that already include skill documents work as they are. Skills listed by name only must already be installed or exported again by the sender.
+
 **Team members can ask each other for help by default.** For example, an agent drafting your weekly report can ask an analyst to check the figures and then reply to you. Existing and new agents can coordinate without asking for permission each time. They share only what the task needs and keep the original requester's permissions and chat boundaries.
+
+**Change an instruction in the same chat.** Try “For that report you asked the analyst to check, review just the first two pages.” Pending requests start with the update included. For work in progress, Banzi sends the change to the original turn. If the desktop app controls the chat, the helper checks for updates before the next step. A receipt confirms delivery. Check the final reply for what changed. Actions already submitted are not automatically reversed.
 
 **We recommend asking Old Ox.** Select **Hire an agent** in the sidebar, then **Ask Old Ox to hire**. Fill in the field, task and outcome in the editable template before sending. Old Ox will choose a role, agent type and skills. If you have an unsent draft, **Insert hiring template** keeps your original text.
 
@@ -71,6 +87,14 @@ Select an agent in Chats to review a teammate’s conversation in read-only mode
 
 If Codex reports that a shared desktop conversation is open in another app, check whether Banzi is still working on that turn. Send follow-ups through your own web chat or the original Feishu chat if connected. Banzi releases the conversation when it confirms the turn has ended. Select **Retry** in Codex to continue in the original thread.
 
+### Chat about several things at once
+
+Pick an agent and use the title at the top to switch chats. Select **＋** beside the title to start a new chat. Each chat has its own history and can run independently. Your preferences and the agent’s skills still apply. Selecting a chat manually keeps your web messages in that chat.
+
+In Feishu, send a separate question while the agent is busy. Banzi can open a new chat and return each answer as soon as it is ready. Reply to a specific message to follow up or add a file. You can also say “New chat, draft a weekly report”, “List chats” or “Switch to” followed by the exact title.
+
+Automatic routing and referral summaries may use your configured Codex model and quota to process short text excerpts. If routing fails, Banzi continues the current chat or asks which one you meant. Chats share the same browser space. Avoid changing the same draft or publishing the same thing in two chats at once.
+
 ### Optional messaging with Feishu in China
 
 Skip this section if you only use the web interface. To connect an agent, open its profile in **My team** and select **Connect Feishu**. Scan the QR code with your Feishu account to create an app. Check its avatar and permissions, then wait for the connected status. You can reopen a valid code or request a new one after expiry. Each agent you choose to connect needs its own app. Your organization may require approval.
@@ -84,7 +108,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.34/Banzi-Community-0.2.0-alpha.34.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.42/Banzi-Community-0.2.0-alpha.42.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

@@ -171,11 +171,14 @@ def grant(cwd, shared, member):
         slug
         for slug, entry in member.get("business", {}).items()
         if Path(entry).parent in trusted
+        and ".referrals" not in Path(entry).parts
         and Path(entry).parent.name == slug
         and Path(entry).name == "SKILL.md"
         and Path(entry).is_file()
         and Path(entry).resolve() == Path(entry)
     ]
+    if not skills:
+        return {}
     try:
         records = pages(root, skills)
     except (OSError, UnicodeError, ValueError, RecursionError):

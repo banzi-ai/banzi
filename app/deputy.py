@@ -39,7 +39,13 @@ def owner_chat(c):
     )
 
 
-def intent(c, text, files):
+def intent(c, text, files, *, team=None, via="web", origin=None):
+    if team and owner_chat(c):
+        import referral
+
+        card = referral.intake(team, c, text, files, via, origin)
+        if card:
+            return card
     if (
         not owner_chat(c)
         or files
@@ -105,6 +111,9 @@ def guidance(team, t, *, live=False, cached_models=False):
 
 
 def request_note(team, request):
+    if request.get("referral"):
+        return tr("班子将在本机核对内推资料并返回结果。只回复收到，不打开附件、不执行操作、不生成管理计划。",
+                  "Banzi will check the referral locally. Only acknowledge. Do not open files, take actions or generate a plan.")
     # Include the current roster on each management request. Running turns may
     # retain an older copy of AGENTS.md after a concurrent web edit.
     return (
@@ -336,7 +345,7 @@ def summary(team, mid):
     return f"- **{m['name']}** · {kind} · {m['role']} · {skills} · {channel}\n  {m['duty']}"
 
 
-def apply_plan(team, c, turn, answer, b):
+def apply_plan(team, c, turn, answer, b, *, transfer=None):
     """Only called at verified completion. Never apply on history reads."""
     rid = receipt_id(c, turn)
     with team.lock:
@@ -344,11 +353,17 @@ def apply_plan(team, c, turn, answer, b):
         if saved:
             return saved["text"]
         t = team.get()
+        from dialogs import matches
+
         ensure(
             owner_chat(c)
-            and t["chats"].get(c["cid"]) == c
+            and matches(team, t["chats"].get(c["cid"]), c)
             and c["cid"] not in t["revoked"]
         )
+        if (b.get("plan") or {}).get("referral"):
+            import referral
+
+            return referral.apply(team, c, b, rid, transfer=transfer)
         try:
             changes = prepare(team, t, parse_plan(answer), b.get("plan"))
         except (ValueError, KeyError, IndexError, TypeError, Rejected, RecursionError):

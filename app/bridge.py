@@ -12,7 +12,7 @@ from queue import Empty, Queue
 from urllib.parse import quote, urlsplit
 
 import settings
-from messages import ticket
+from messages import preview_avatar, ticket
 from native import Rejected, Unknown, key
 from settings import is_guest_enabled, language, tr
 from team import BASE, allowed, ensure, sender_name
@@ -666,7 +666,9 @@ class Bridge:
             for cid, c in list(t["chats"].items()):
                 if c["uid"] == pid:
                     self.revoke(t, cid)
-                    self.team.client(c).call("thread/archive", threadId=c["thread"])
+                    import dialogs
+                    for chat in dialogs.all_chats(self.team, c):
+                        self.team.client(c).call("thread/archive", threadId=chat["thread"])
                     t["archived"].append(t["chats"].pop(cid))
             t["owners"].append(pid)
         t["apps"][mid] = r
@@ -729,9 +731,11 @@ class Bridge:
                     self.s.put(prefix + c["verifiedProfile"], None)
                 self.s.put("desktop-proof:" + cid, None)
             api = self.team.client(c)
-            for turn in api.read(c)["turns"]:
-                if turn["status"] == "inProgress":
-                    api.call("turn/interrupt", threadId=c["thread"], turnId=turn["id"])
+            import dialogs
+            for chat in dialogs.all_chats(self.team, c):
+                for turn in api.read(chat)["turns"]:
+                    if turn["status"] == "inProgress":
+                        api.call("turn/interrupt", threadId=chat["thread"], turnId=turn["id"])
 
     def info(self, mid):
         with self.s.lock:
@@ -1097,6 +1101,9 @@ class Bridge:
                 origin["at"] = x["at"]
             if x["files"] and "mediaProof" in x:
                 origin["mediaProof"] = x["mediaProof"]
+            for field in ("parent_id", "root_id"):
+                if isinstance(x.get(field), str) and re.fullmatch(r"om_[\w-]{1,128}", x[field]):
+                    origin[field] = x[field]
             paths = receive_files(c, stage, x["files"], x.get("fileNames"))
             self.d.accept(c, x["message"], x["text"], paths, "飞书", origin)
             if external:
@@ -1169,7 +1176,7 @@ class Bridge:
         if not origin.get("at") or origin.get("person") == "owner":
             return False
         original = self.s.get("direct:" + b["cid"]) or {}
-        return bool(original.get("thread") and original["thread"] == b.get("thread") and all(
+        return bool(original.get("thread") and original["thread"] == b.get("baseThread", b.get("thread")) and all(
             original.get(k) and original[k] == origin.get(k)
             for k in ("version", "person", "chat", "from")
         ))
@@ -1243,8 +1250,18 @@ class Bridge:
     def send(self, b, text, paths):
         origin = b["origin"]
         results = []
+        part_text = dict(text=text)
+        if (text and not paths and not b.get("privacyNotice") and b.get("turn")
+                and b.get("cid") == "owner:deputy" and origin.get("person") == "owner"
+                and (b.get("plan") or {}).get("referral") in ("export-preview", "export-edit")):
+            import deputy
+
+            receipt = self.s.get(deputy.receipt_id(b, dict(id=b["turn"])))
+            avatar = preview_avatar(receipt)
+            if avatar and receipt.get("text") and text.endswith(receipt["text"]):
+                part_text["referralAvatar"] = avatar
         for i, part in enumerate(
-            ([dict(text=text)] if text else []) + [dict(file=str(f)) for f in paths]
+            ([part_text] if text else []) + [dict(file=str(f)) for f in paths]
         ):
             if not self.access(b):
                 return "已停止", results
@@ -1259,7 +1276,7 @@ class Bridge:
                     to=origin["from"],
                     chat=origin["chat"],
                     message=origin["message"],
-                    token=key(b["id"], i)[:32],
+                    token=key(b["id"], "dialog-control", i)[:32] if b.get("control") else key(b["id"], i)[:32],
                     **media_check_fields(b),
                     **({"confirmedRevision": b["text"], "boundDirect": self.bound_dm(b)} if b.get("editedDM") else {}),
                     **({"at": origin["at"]} if "at" in origin else {}),

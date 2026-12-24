@@ -92,6 +92,43 @@ class SpaceGuardTests(TestCase):
             self.ensure()
         self.probe.assert_not_called()
 
+    def test_owner_lock_denied_is_preflight_only(self):
+        with (patch.object(Path, "cwd", return_value=self.cwd),
+              patch.object(Path, "open", side_effect=PermissionError()),
+              self.assertRaises(guard.LockNotOpened)):
+            guard.owner(self.store)
+        self.instance.assert_not_called()
+        self.probe.assert_not_called()
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+        with (patch.object(Path, "cwd", return_value=self.cwd),
+              patch.object(Path, "open", side_effect=PermissionError())):
+            self.team["revoked"].append(self.chat["cid"])
+            with self.assertRaises(RuntimeError):
+                guard.owner(self.store)
+
+    def test_permission_failure_during_create_is_never_a_lock_retry(self):
+        self.pin.write_text(self.live[0], encoding="ascii")
+        self.probe.side_effect = [self.missing] * 3 + [PermissionError(), self.missing]
+        with patch.object(Path, "cwd", return_value=self.cwd):
+            with self.assertRaises(PermissionError) as caught:
+                guard.owner(self.store)
+            self.assertNotIsInstance(caught.exception, guard.LockNotOpened)
+            self.assertEqual(len(list(self.private.glob("ego-pending-*"))), 1)
+            with self.assertRaises(RuntimeError):
+                guard.owner(self.store)
+        self.assertEqual(sum(len(c.args) == 3 for c in self.probe.call_args_list), 1)
+
+    def test_owner_thread_rebound_during_inventory_aborts_before_create(self):
+        self.pin.write_text(self.live[0], encoding="ascii")
+        def switch(*args):
+            self.chat["thread"] = "different"
+            return self.missing
+        self.probe.side_effect = switch
+        with patch.object(Path, "cwd", return_value=self.cwd), self.assertRaises(RuntimeError):
+            guard.owner(self.store)
+        self.assertTrue(all(len(c.args) == 2 for c in self.probe.call_args_list))
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+
     def test_only_enrolled_legacy_marker_is_accepted(self):
         self.desktop.return_value = True
         self.member.update(spaceName="Helper · 012345", creatingSpace=True)

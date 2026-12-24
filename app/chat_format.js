@@ -1,7 +1,7 @@
 'use strict';
 
 // The transcript is untrusted. Only create known tags; keep links and markup as text.
-function renderAnswer(container, text) {
+function renderAnswer(container, text, referralPortrait) {
  const lines=String(text??'').replace(/\r\n?/g,'\n').split('\n');
  function add(parent,tag,cls) {
   const node=document.createElement(tag);
@@ -63,6 +63,11 @@ function renderAnswer(container, text) {
   return end;
  }
  container.replaceChildren();
+ if(referralPortrait){
+  const heading=add(container,'div','referral-heading');
+  heading.append(referralPortrait);
+  inline(add(heading,'span'),lines.shift());
+ }
  let paragraph=null, list=null, kind='';
  for(let i=0;i<lines.length;i++){
   const line=lines[i], fence=line.match(/^ {0,3}(```|~~~)[\w.+#-]*\s*$/);

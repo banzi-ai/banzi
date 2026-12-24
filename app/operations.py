@@ -212,7 +212,9 @@ def maintain(server, x):
             for c in data["chats"].values():
                 if c["member"] == mid:
                     server.f.revoke(data, c["cid"])
-                    t.client(c).call("thread/archive", threadId=c["thread"])
+                    import dialogs
+                    for chat in dialogs.all_chats(t, c):
+                        t.client(c).call("thread/archive", threadId=chat["thread"])
             m["retired"] = True
             t.save(data)
             t.sync()

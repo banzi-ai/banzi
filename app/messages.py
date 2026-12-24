@@ -11,6 +11,8 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import unquote
 
 import deputy
+import dialogs
+import help_updates
 from native import Busy, GuidePending, Rejected, Unknown, find_turn, in_progress, key
 from settings import tr
 from team import Team as Team, allowed, atomic, ensure
@@ -53,6 +55,8 @@ def file_ok(c, bucket, f):
     ensure(bucket in ("附件", "交付"))
     home = Path(c["cwd"])
     directory = home / bucket
+    if bucket == "交付" and c.get("dialog"):
+        ensure(Path(f).parts and Path(f).parts[0] == c["dialog"], "请核对本对话交付目录")
     ensure(
         home.resolve() == home
         and directory.resolve() == directory
@@ -237,6 +241,12 @@ def feishu_delivery(c, answer):
     return body, files, False
 
 
+def preview_avatar(receipt):
+    """Only a locally validated referral receipt can supply an avatar."""
+    no = (receipt or {}).get("referralAvatar")
+    return no if isinstance(no, str) and re.fullmatch(r"0[1-9]|[1-5][0-9]|6[0-4]", no) else None
+
+
 class Collaboration:
     """A chat-local inbox. Only the dispatcher selects identities and submits turns."""
 
@@ -249,6 +259,7 @@ class Collaboration:
         self.s = dispatcher.s
         self.finished = {}
         self.directories = {}
+        self.updates = help_updates.FollowUps(self)
 
     @staticmethod
     def enabled(t, c):
@@ -307,6 +318,13 @@ class Collaboration:
 
     def scan(self):
         t = self.team.get()
+        # A new turn may have only the directory, not the sending turn's
+        # context. Advertise its own request IDs without copying task text.
+        open_requests = defaultdict(list)
+        for job in self.d.batch(states=self.d.IN_FLIGHT):
+            if job["via"] == self.VIA and self.valid(t, job):
+                ref = job["help"]
+                open_requests[ref["scope"]].append(dict(to=ref["to"], followUpTo=ref["tag"]))
         for c in t["chats"].values():
             if not self.enabled(t, c):
                 continue
@@ -315,19 +333,33 @@ class Collaboration:
                 directory = dict(scope=self.scope(c), members=[
                     dict(name=m["name"], role=m["role"]) for m in self.roster(t, c)
                 ])
+                if requests := open_requests.get(directory["scope"]):
+                    directory.update(
+                        openRequests=sorted(requests, key=lambda r: r["followUpTo"]),
+                        updateInstructions=tr(
+                            "补充、更正或暂停时用新编号，保留 scope、to、task 并加上原单的 followUpTo。"
+                            "请按原单分别补充，不另派任务。",
+                            "For corrections, pauses or updates, use a fresh ID with scope, to, task and "
+                            "the original followUpTo. Update each request separately without redispatching.",
+                        ),
+                    )
                 path = folder / "directory.json"
                 if self.directories.get(path) != directory or not path.is_file():
                     self.publish(folder, path.name, directory)
                     self.directories[path] = directory
-                for ask in folder.glob("ask-*.json"):
+                # A correction and its parent can arrive within one scan.
+                later = []
+                for ask in sorted(folder.glob("ask-*.json"), key=lambda p: p.lstat().st_mtime_ns):
                     match = self.NAME.fullmatch(ask.name)
                     if match:
-                        self.handle(c, folder, ask, match[1])
+                        self.handle(c, folder, ask, match[1], later)
+                for ask, tag in later:
+                    self.handle(c, folder, ask, tag)
             except (OSError, Rejected, ValueError, RuntimeError):
                 # A broken or replaced workspace cannot hold up other members.
                 continue
 
-    def handle(self, c, folder, ask, tag):
+    def handle(self, c, folder, ask, tag, later=None):
         reply = "reply-" + tag + ".json"
         stamp = None
         try:
@@ -340,24 +372,39 @@ class Collaboration:
                 raw = file.read(32769)
             ensure(len(raw) == stamp[2])
             request = json.loads(raw.decode("utf-8-sig"))
-            ensure(isinstance(request, dict) and set(request) == {"scope", "to", "task"}
+            fields = {"scope", "to", "task"}
+            ensure(isinstance(request, dict) and set(request) in (fields, fields | {"followUpTo"})
                    and request["scope"] == stamp[0] and isinstance(request["to"], str)
                    and isinstance(request["task"], str) and request["task"].strip()
                    and len(request["task"]) <= 8000 and "\x00" not in request["task"])
             rid = "msg:" + key(self.VIA, stamp[0], tag.lower())
-            b = self.s.get(rid)
-            if b is None:
-                ensure(not self.s.get("help-failed:" + rid))
+            if "followUpTo" in request:
+                if later is not None:
+                    later.append((ask, tag))
+                    return
                 try:
-                    b = self.accept(c, request, rid, tag)
+                    b, result = self.updates.request(c, request, rid, tag)
                 except (OSError, Rejected, Unknown, KeyError, ValueError):
-                    self.s.put("help-failed:" + rid, True)
+                    # A rejected correction must not wake up on restart if
+                    # another job later happens to use the missing parent ID.
+                    with self.s.lock:
+                        if self.s.get(rid) is None and not self.s.get("help-parent:" + rid):
+                            self.s.put("help-failed:" + rid, True)
                     raise
-            ensure(b["via"] == self.VIA and b["help"]["source"] == c["cid"]
-                   and b["help"]["tag"] == tag
-                   and b["help"]["scope"] == stamp[0] and b["help"]["to"] == request["to"]
-                   and b["text"] == request["task"])
-            result = self.result(b)
+            else:
+                b = self.s.get(rid)
+                if b is None:
+                    ensure(not self.s.get("help-failed:" + rid) and not self.s.get("help-parent:" + rid))
+                    try:
+                        b = self.accept(c, request, rid, tag)
+                    except (OSError, Rejected, Unknown, KeyError, ValueError):
+                        self.s.put("help-failed:" + rid, True)
+                        raise
+                ensure(b["via"] == self.VIA and b["help"]["source"] == c["cid"]
+                       and b["help"]["tag"] == tag
+                       and b["help"]["scope"] == stamp[0] and b["help"]["to"] == request["to"]
+                       and b["text"] == request["task"])
+                result = self.result(b)
         except (OSError, ValueError, Rejected, Unknown, KeyError, RecursionError) as exc:
             result = dict(status="failed", reason=tr(
                 "请核对成员全名、当前会话、请求编号和内容。", "Check the name, chat, request ID and content."))
@@ -369,16 +416,17 @@ class Collaboration:
                 fresh = self.team.get()
                 if not self.enabled(fresh, c) or self.directory(c) != folder:
                     return
-                if result["status"] == "done" and not self.valid(fresh, b):
+                if result["status"] in ("done", "received") and not self.valid(fresh, b):
                     result = dict(status="failed", reason=tr("会话已变更。", "Chat changed."))
                 self.publish(folder, reply, result)
-                if stamp and result["status"] in ("done", "failed"):
+                if stamp and result["status"] in ("done", "received", "failed"):
                     self.finished[ask] = stamp
         except (OSError, Rejected, ValueError, RuntimeError):
             return
 
     def accept(self, c, request, rid, tag):
         with self.s.lock:
+            ensure(not self.s.get("help-parent:" + rid) and "followUpTo" not in request)
             t = self.team.get()
             ensure(self.enabled(t, c))
             self.team.check_path(c)
@@ -409,7 +457,8 @@ class Collaboration:
             ref = dict(source=c["cid"], scope=self.scope(c), destination=self.scope(dst),
                        name=t["members"][c["member"]]["name"], to=m["name"], tag=tag)
             b = dict(id=rid, via=self.VIA, cid=dest, thread=dst["thread"], origin=None,
-                     help=ref, text=request["task"], files=[], status="排队", created=time.time())
+                     help=ref, text=request["task"], files=[], status="排队", created=time.time(),
+                     arrival=self.d.next_arrival())
             ensure(self.valid(t, b) and self.s.get(rid) is None)
             self.s.put(rid, b)
             self.d.wake.set()
@@ -433,16 +482,40 @@ class Collaboration:
             f"[Team help] From {ref['name']}, request {ref['tag']}. Keep the original scope. "
             "Return a final answer for the requesting member. Do not contact the user separately, "
             "delegate back to the sender or execute a management plan.",
-        ))
+        ) + help_updates.hint(b))
+
+    @staticmethod
+    def desktop_queue(c):
+        return settings.desktop() and c["uid"] == "owner"
+
+    def queue_receipt(self, c, b, queue_id):
+        # A queue id is a receipt for one owner submission, never a turn id.
+        # Apply the same checks when recovering a lost add receipt.
+        if (not self.desktop_queue(c) or c["cid"] != b["cid"]
+                or c["thread"] != b["thread"] or not b.get("client")
+                or not isinstance(queue_id, str) or not queue_id.strip()):
+            return False
+        with self.s.lock:
+            self.d._index_jobs()
+            return (self.valid(self.team.get(), b)
+                    and (b["thread"], queue_id) not in self.d.queue_ids)
 
     def complete(self, b, turn):
         # An unrelated steer or a mixed turn must never be relayed as a result.
         inputs = [x for x in turn["items"] if x["type"] == "userMessage"]
         finals = [x for x in turn["items"] if x["type"] == "agentMessage"
                   and x.get("phase") in (None, "final_answer") and content(x)]
-        if (not self.valid(self.team.get(), b) or len(inputs) != 1 or not finals
+        t = self.team.get()
+        if (not self.valid(t, b) or not inputs or not finals
+                or not self.updates.valid_inputs(b, turn, inputs)
                 or content(inputs[0]) != b.get("submittedText")
                 or inputs[0].get("clientId") not in (None, b.get("client"))
+                or (b.get("queue_id") and not self.desktop_queue(t["chats"][b["cid"]]))
+                or ((b.get("queue_id") or b.get("recoveredByClient")) and (
+                    len(finals) != 1
+                    or len(inputs[0].get("content", [])) != 1
+                    or (inputs[0].get("clientId") or inputs[0].get("id")) != b.get("client")
+                ))
                 or is_question(finals[-1]) or deputy.OPEN in content(finals[-1])):
             self.d.change(b, "明确失败")
             return
@@ -463,13 +536,21 @@ class Dispatcher:
         self.wake = threading.Event()
         self.running = set()
         self.last_arrival = 0
+        self.queue_ids = set()
         self._job_rows = {}
         self._job_versions = {}
         self._last_row = 0
         self._anchors = OrderedDict()
         self.help = Collaboration(self)
+        self.dialogs = dialogs.Router(self)
+        self._intake = set()
 
-    def accept(self, c, request, text, files=(), via="web", origin=None):
+    def next_arrival(self):
+        # Call under the intake lock, including for same-tick help requests.
+        self.last_arrival = max(self.last_arrival + 1, time.perf_counter_ns())
+        return self.last_arrival
+
+    def accept(self, c, request, text, files=(), via="web", origin=None, *, auto=False):
         ensure(
             isinstance(text, str)
             and (text.strip() or files)
@@ -479,7 +560,8 @@ class Dispatcher:
         with self.s.lock:
             t = self.team.get()
             cid = c["cid"]
-            ensure(t["chats"].get(cid) == c and cid not in t["revoked"])
+            base = t["chats"].get(cid)
+            ensure(dialogs.matches(self.team, base, c) and cid not in t["revoked"])
             ensure(
                 (via == "web" and c["uid"] == "owner" and not origin)
                 or (via == "飞书" and origin)
@@ -490,7 +572,6 @@ class Dispatcher:
                 return old["status"]
             for f in files:
                 file_ok(c, "附件", f)
-            self.last_arrival = max(self.last_arrival + 1, time.perf_counter_ns())
             B = dict(
                 cid=cid,
                 thread=c["thread"],
@@ -501,10 +582,12 @@ class Dispatcher:
                 id=rid,
                 status="排队",
                 created=time.time(),
-                arrival=self.last_arrival,
+                arrival=self.next_arrival(),
+                dialog=c.get("dialog",""), baseThread=base["thread"],
+                routed=False, autoRoute=via=="飞书" or auto, request=request,
             )
             ensure(self.valid(t, B))
-            if plan := deputy.intent(c, text, files):
+            if plan := deputy.intent(c, text, files, team=self.team, via=via, origin=origin):
                 B["plan"] = plan
             if via == "飞书" and self.ack:
                 B.update(ack="待发送", dm_hint=True)
@@ -517,9 +600,17 @@ class Dispatcher:
         if (
             not c
             or b["cid"] in t["revoked"]
-            or c.get("thread") != b["thread"]
+            or c.get("thread") != b.get("baseThread", b["thread"])
             or t["members"][c["member"]].get("retired")
         ):
+            return False
+        if b.get("dialog"):
+            try:
+                if dialogs.select(self.team,c,b["dialog"])["thread"] != b["thread"]:
+                    return False
+            except Rejected:
+                return False
+        elif b["thread"] != c.get("thread"):
             return False
         if b["via"] == "web":
             return c["uid"] == "owner"
@@ -555,7 +646,12 @@ class Dispatcher:
                 (self._last_row,),
             ):
                 b = self.s.get(k)
+                if isinstance(b.get("queue_id"), str):
+                    self.queue_ids.add((b["thread"], b["queue_id"]))
                 self._job_rows.pop(k, None)
+                self._intake.discard(k)
+                if b.get("routed") is False and b["status"] in ("排队", "交付中"):
+                    self._intake.add(k)
                 self._job_rows[k] = (
                     b["cid"], b.get("thread"), b.get("turn"), b.get("client"),
                     b["status"], (b.get("followup") or {}).get("sourceTurn"),
@@ -685,7 +781,7 @@ class Dispatcher:
         try:
             invoked = api.desktop_steer(
                 c,
-                m["name"],
+                dialogs.codex_name(self.team, m, c),
                 b["queue_id"],
                 b["client"],
                 turns[-1]["id"],
@@ -719,6 +815,8 @@ class Dispatcher:
             return self.help.note(b)
         if b.get("queue_id") and b.get("queue_text"):
             return b["queue_text"]
+        if (b.get("plan") or {}).get("referral") and deputy.owner_chat(c):
+            return "【" + b["via"] + "】" + b["text"] + "\n" + deputy.request_note(self.team,b["plan"])
         lines = ["【" + b["via"] + "】" + b["text"]] + [
             "附件原件 " + str(file_ok(c, "附件", f)) for f in b["files"]
         ]
@@ -737,6 +835,8 @@ class Dispatcher:
             )
         if b.get("plan") and deputy.owner_chat(c):
             lines.append(deputy.request_note(self.team, b["plan"]).lstrip("\n"))
+        if c.get("dialog"):
+            lines.append(dialogs.delivery_hint(c))
         return "\n".join(lines)
 
     def relay_question(self, c, b, turn, todo, question):
@@ -797,19 +897,24 @@ class Dispatcher:
             state, receipts = self.sender(dict(b, id=qid), body, [])
             record = dict(state=state, receipts=receipts)
             self.s.put(qid, record)
+            self.dialogs.remember(b, receipts)
         except Exception:
             pass
         return record
 
-    def work(self, cid):
-        if not self.gates[cid].acquire(False):
+    def work(self, job):
+        cid, tid = job
+        if not self.gates[job].acquire(False):
             return
         try:
-            self.pump(cid)
+            if tid is None:
+                self.route_pending(cid)
+            else:
+                self.pump_thread(cid,tid)
         except (OSError, Rejected, Unknown, ValueError, KeyError):
             pass
         finally:
-            self.gates[cid].release()
+            self.gates[job].release()
 
     def resolve_plan(self, c, turn, todo):
         if not deputy.owner_chat(c):
@@ -822,7 +927,11 @@ class Dispatcher:
             ),
             "",
         )
-        if deputy.OPEN not in answer:
+        if deputy.OPEN not in answer and not any(
+            (b.get("plan") or {}).get("referral") and
+            (b.get("turn") == turn["id"] or not b.get("turn") and find_turn([turn], b))
+            for b in todo
+        ):
             return None
         prior = self.s.get(deputy.receipt_id(c, turn))
         if prior:
@@ -841,6 +950,10 @@ class Dispatcher:
             )
             self.s.put(deputy.receipt_id(c, turn), dict(text=result))
             return result
+        transfer = None
+        if (source.get("plan") or {}).get("referral") in ("export-preview","export-edit","export-confirm"):
+            import referral
+            transfer = referral.prepare_transfer(self.team, c, source)
         with self.s.lock:
             stored = self.s.get(source["id"])
             if (
@@ -851,12 +964,51 @@ class Dispatcher:
                 result = tr("请求已失效。", "Request expired.")
                 self.s.put(deputy.receipt_id(c, turn), dict(text=result))
                 return result
-            return deputy.apply_plan(self.team, c, turn, answer, stored)
+            return deputy.apply_plan(self.team, c, turn, answer, stored, transfer=transfer)
 
     def pump(self, cid):
+        """Synchronous drain for local tools and isolated tests."""
+        self.route_pending(cid)
+        for tid in dict.fromkeys(b["thread"] for b in self.batch(cid, states=self.IN_FLIGHT)):
+            self.pump_thread(cid, tid)
+
+    def route_pending(self,cid):
+        t = self.team.get()
+        base = t["chats"].get(cid)
+        batch = self.batch(cid, states=self.IN_FLIGHT)
+        pending = []
+        active = set()
+        for b in sorted(batch, key=lambda b: (b["created"],b.get("arrival",0),b["id"])):
+            if not self.valid(t,b):
+                if b.get("routed") is False:
+                    self.change(b,"已停止")
+                continue
+            if b.get("routed") is not False:
+                if b["via"] != Collaboration.VIA:
+                    active.add(b["thread"])
+                continue
+            if b["status"] == "交付中":
+                self.change(b,"回执不明")
+                continue
+            if b["status"] == "排队" and self.check_access(b):
+                self.acknowledge(b)
+                if b["status"] == "排队":
+                    pending.append(b)
+        for b in pending:
+            if not self.valid(self.team.get(), b) or self.s.get(b["id"]) != b:
+                continue
+            self.dialogs.route(base,b,active)
+            if b.get("routed") and b["status"] == "排队":
+                active.add(b["thread"])
+            self.wake.set()
+
+    def pump_thread(self, cid, tid):
         t = self.team.get()
         c = t["chats"].get(cid)
-        todo = self.batch(cid, states=self.IN_FLIGHT)
+        todo = [b for b in self.batch(cid, states=self.IN_FLIGHT)
+                if b["thread"] == tid and b.get("routed") is not False]
+        if not todo:
+            return
         # Store.put replaces rows. Row order therefore changes on every retry.
         # Equal wall-clock timestamps must keep intake order, not request hash order.
         todo.sort(key=lambda b: (b["created"], b.get("arrival", 0), b["id"]))
@@ -867,6 +1019,12 @@ class Dispatcher:
                 self.change(b, "回执不明")
         if not c or cid in t["revoked"]:
             return
+        if tid != c["thread"]:
+            child = next((b for b in todo if self.valid(t,b)), None)
+            if not child:
+                return
+            c = dialogs.select(self.team, c, child.get("dialog",""))
+            ensure(c["thread"] == tid)
         m = self.team.member(t, c["member"])
         api = self.team.client(c)
         turns = None
@@ -881,19 +1039,30 @@ class Dispatcher:
                 else:
                     turns = api.read(c)["turns"]
             turn = find_turn(turns, b)
+            if turn and b["via"] == Collaboration.VIA and not b.get("turn"):
+                # A client id may pair a lost receipt to exactly one turn.
+                if sum(find_turn([t], b) is not None for t in turns) != 1:
+                    self.change(b, "明确失败")
+                    continue
+                # A desktop can consume the item before the first queue poll.
+                # Keep the same final checks even if queue/add lost its receipt.
+                b["recoveredByClient"] = True
             if not turn:
                 # A queued submission is not a turn. Match the original client id
                 # across restarts and lost receipts. Never re-submit on a missing read.
-                if not b.get("queue_id") and b.get("client") and not b.get("turn"):
+                if (not b.get("queue_id") and b.get("client") and not b.get("turn")
+                        and (b["via"] != Collaboration.VIA or self.help.desktop_queue(c))):
                     try:
                         queued = api.queued(c, b["client"])
                     except (Rejected, Unknown, OSError):
                         queued = None
-                    if queued:
+                    if queued and (b["via"] != Collaboration.VIA
+                                   or self.help.queue_receipt(c, b, queued)):
                         self.change(b, "核实中", queue_id=queued)
                 if b["status"] != "核实中":
                     self.change(b, "核实中")
-                self.guide(api, c, m, b, todo, turns)
+                if b["via"] != Collaboration.VIA:
+                    self.guide(api, c, m, b, todo, turns)
                 continue
             if not b.get("turn") or b["status"] in ("提交中", "核实中"):
                 self.change(
@@ -903,6 +1072,8 @@ class Dispatcher:
                     guided=bool(b.get("targetTurn") == turn["id"]),
                 )
             active = in_progress(turn)
+            if b["via"] == Collaboration.VIA:
+                self.help.updates.progress(b, turn, api, c, m, active)
             if b["via"] == "飞书" and (active or turn["status"] == "completed"):
                 item = next(
                     (
@@ -962,6 +1133,7 @@ class Dispatcher:
             if not self.sender or not self.check_access(b):
                 continue
             body, files, notice = feishu_delivery(c, answer)
+            body = self.dialogs.label(c,body)
             with self.s.lock:
                 if not self.valid(self.team.get(), b):
                     self.change(b, "已停止")
@@ -972,10 +1144,16 @@ class Dispatcher:
                     b, body, [file_ok(c, "交付", x) for x in files]
                 )
                 self.change(b, state, receipts=receipts)
+                self.dialogs.remember(b, receipts)
             except Exception:
                 self.change(b, "回执不明")
         pending = []
+        first_help = next((b for b in todo if b["status"] == "排队"
+                           and b["via"] == Collaboration.VIA), None)
         for b in todo:
+            # A helper in backoff retains its place. User messages still take priority.
+            if b["via"] == Collaboration.VIA and b is not first_help:
+                continue
             if (b["status"] == "排队" and b.get("helpRetryAt", 0) <= time.time()
                     and self.check_access(b)):
                 self.acknowledge(b)
@@ -997,6 +1175,18 @@ class Dispatcher:
             return
         else:
             pending = pending[:1]
+        # Never batch an edit and a confirmation into a single Codex turn.
+        # The acceptance check must see the revision actually shown to the user.
+        def export_step(job):
+            return (job.get("plan") or {}).get("referral") in ("export-preview", "export-edit", "export-confirm")
+
+        if any(export_step(job) for job in ongoing):
+            return
+        first_export = next((i for i, job in enumerate(pending) if export_step(job)), None)
+        if first_export is not None:
+            if not first_export and ongoing:
+                return
+            pending = pending[:first_export or 1]
         helping = pending[0]["via"] == Collaboration.VIA
         payload, accepted = [], []
         for b in pending:
@@ -1016,9 +1206,20 @@ class Dispatcher:
             if not all(self.valid(fresh, b) and b["status"] == "排队"
                        and self.s.get(b["id"]) == b for b in pending):
                 return
+            # Check under the same lock as the transition to submitting.
+            # A competing writer must see that transition before it can start.
+            targets = {dialogs.write_target(b["text"]) for b in pending} - {""}
+            if targets and any(
+                other["thread"] != tid and dialogs.write_target(other["text"]) in targets
+                for other in self.batch(cid,states=self.IN_FLIGHT-{"排队"})
+            ):
+                return
             for b in pending:
                 if helping:
-                    self.change(b, "提交中", client=client, submittedText=payload[0]["text"])
+                    note, included = self.help.updates.bundle(b, payload[0]["text"])
+                    payload[0]["text"] = note
+                    self.change(b, "提交中", client=client, submittedText=note,
+                                includedUpdates=included)
                 else:
                     self.change(b, "提交中", client=client)
         try:
@@ -1028,7 +1229,10 @@ class Dispatcher:
                     send = api.send
                 ensure(send is not None)
                 tid, action = send(m, c, payload, client)
-                if not tid or action != "已提交":
+                if action == "已入原队列":
+                    if not self.help.queue_receipt(c, pending[0], tid):
+                        raise Unknown("Unconfirmed collaboration queue receipt")
+                elif action != "已提交" or not isinstance(tid, str) or not tid.strip():
                     raise Unknown("Unconfirmed collaboration")
             else:
                 tid, action = api.send(m, c, payload, client)
@@ -1065,10 +1269,11 @@ class Dispatcher:
                 # A broken workspace must not interrupt the main delivery loop.
                 pass
             with self.s.lock:
-                todo = {r[0] for r in self._index_jobs().values() if r[4] in self.IN_FLIGHT}
-            for cid in todo:
-                if not self.gates[cid].locked():
-                    threading.Thread(target=self.work, args=(cid,), daemon=True).start()
+                todo = {(r[0], None if k in self._intake else r[1])
+                        for k,r in self._index_jobs().items() if r[4] in self.IN_FLIGHT}
+            for job in todo:
+                if not self.gates[job].locked():
+                    threading.Thread(target=self.work, args=(job,), daemon=True).start()
             self.wake.wait(1.2)
             self.wake.clear()
 
@@ -1078,7 +1283,9 @@ class Dispatcher:
         if owner_view:
             ensure(
                 c["uid"] != "owner"
-                and (cfg["chats"].get(c["cid"]) == c or c in cfg.get("archived", []))
+                and (dialogs.matches(self.team, cfg["chats"].get(c["cid"]),c)
+                     or any(dialogs.matches(self.team, a,c) for a in cfg.get("archived", [])
+                            if a.get("cid")==c["cid"]))
             )
         reader = self.team.api if settings.desktop() else self.team.client(c)
         return cfg, reader
@@ -1115,7 +1322,7 @@ class Dispatcher:
         for token in (before, known):
             ensure(isinstance(token, str) and (not token or re.fullmatch("[0-9a-f]{64}", token)))
         cfg, reader = self._history_source(c, owner_view)
-        ensure(owner_view or cfg["chats"].get(c["cid"]) == c)
+        ensure(owner_view or dialogs.matches(self.team, cfg["chats"].get(c["cid"]),c))
         scope = key(c["cid"], c["thread"], owner_view)
         with self.s.lock:
             cursor, revision = self._anchors.get((scope, before), (None, ""))
@@ -1291,7 +1498,10 @@ class Dispatcher:
                     continue
                 mine = i["type"] == "userMessage"
                 files = []
+                avatar = None
                 if mine:
+                    if c.get("dialog"):
+                        v = v.replace("\n"+dialogs.delivery_hint(c),"")
                     if deputy.owner_chat(c):
                         v = re.sub(
                             r"(?m)^\[Banzi request\] [^\n]*(?:\n|$)", "", v
@@ -1321,8 +1531,10 @@ class Dispatcher:
                                 if f not in files:
                                     files.append(f)
                 else:
-                    if deputy.owner_chat(c) and deputy.OPEN in v:
+                    if deputy.owner_chat(c) and i.get("phase") in (None,"final_answer") and (deputy.OPEN in v or any(
+                            (jobs[n].get("plan") or {}).get("referral") for n in related)):
                         receipt = self.s.get(deputy.receipt_id(c, turn))
+                        avatar = preview_avatar(receipt)
                         v = (
                             receipt["text"]
                             if receipt
@@ -1353,6 +1565,8 @@ class Dispatcher:
                         .rstrip()
                     )
                 out.append(dict(mine=mine, text=v, files=visible(files)))
+                if avatar:
+                    out[-1]["referralAvatar"] = avatar
                 identity = (i["type"], i.get("id") or i.get("clientId"))
                 occurrence[identity] += 1
                 tag("item", turn["id"], identity, occurrence[identity])

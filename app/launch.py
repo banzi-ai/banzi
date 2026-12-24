@@ -201,11 +201,14 @@ def serve(team, port, launch_browser):
         jobs = [lambda: app.d.service(stopping), lambda: team.watch_records(stopping)]
         live = not getattr(team, "demo", False)
         if live:
+            import space_service
             from space_guard import startup
 
             jobs.append(app.f.listener)
             jobs.append(lambda: review_service(team, stopping))
             jobs.append(lambda: startup(team, stopping))
+            # run() admits these jobs only after the update gate is installed.
+            jobs.append(lambda: space_service.serve(team, stopping, gate=gate))
         admitted = threading.Event()
 
         def run(job):

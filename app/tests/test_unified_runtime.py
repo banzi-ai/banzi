@@ -128,6 +128,41 @@ class InstalledRuntime(unittest.TestCase):
             with self.assertLogs("extensions"):
                 self.assertIsNone(extensions.start_recovery(team, stop))
 
+    def test_desktop_stops_on_demand_worker_with_startup_recovery(self):
+        from contextlib import nullcontext
+        import site_app
+
+        team = Mock(root=self.workspace, visitors={})
+        team.get.return_value = {"members": {"a": {}}}
+        http = Mock()
+        http.app.f.pipes = {}
+        started, finished = threading.Event(), threading.Event()
+
+        def serve(owner, stop):
+            started.set()
+            if stop.wait(5):
+                finished.set()
+
+        def shutdown():
+            self.assertTrue(started.wait(3))
+            raise KeyboardInterrupt
+
+        http.serve_forever = shutdown
+        team.s.db.close.side_effect = lambda: self.assertTrue(finished.is_set())
+        with patch.object(site_app, "Team", return_value=team), patch.object(
+            site_app, "listen", return_value=nullcontext(http)
+        ), patch.object(extensions, "refresh_guest_connectors"), patch.object(
+            extensions, "start_recovery"
+        ) as startup, patch.object(sidebar, "watch_owner"), patch(
+            "space_service.serve", side_effect=serve
+        ) as worker:
+            with self.assertRaises(KeyboardInterrupt):
+                site_app.main()
+        startup.assert_called_once()
+        worker.assert_called_once_with(team, startup.call_args.args[1])
+        startup.return_value.join.assert_called_once()
+        team.s.db.close.assert_called_once()
+
     def test_saved_profile_keeps_original_id_and_config(self):
         with patch.object(guest_config, "BASE", self.root):
             p = isolation.profile(self.guest, [self.shared])

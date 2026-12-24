@@ -96,9 +96,12 @@ class StandaloneModels(TestCase):
                 self.t.setup()
             for chat in (owner, guest):
                 guide = (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
-                self.assertEqual(guide.count(".banzi-help/directory.json"), 1)
+                self.assertEqual(guide.count(".banzi-help/directory.json"), 2 if chat is owner else 1)
+                self.assertEqual(guide.count(".banzi-help/space-request-<id>.json"), int(chat is owner))
                 self.assertEqual(guide.count(".banzi-help/ask-<id>.json"), 1)
                 self.assertEqual(guide.count(".banzi-help/reply-<id>.json"), 1)
+                self.assertEqual(guide.count('"followUpTo"'), 1)
+                self.assertIn(team.HELP_CHECK_UPDATES[0], guide)
                 if chat is guest:
                     self.assertNotIn("codex://threads/", guide)
                     self.assertNotIn(owner["cwd"], guide)
@@ -232,14 +235,27 @@ class Upgrade(TestCase):
         return (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
 
     def _check_help(self, guide, lang, *, owner):
+        # Space recovery shares the chat directory, but has a separate request schema.
+        guide = guide.replace(team.RECOVERY[0 if lang == "zh" else 1], "")
         for path in ("directory.json", "ask-<id>.json", "reply-<id>.json"):
             self.assertEqual(guide.count(".banzi-help/" + path), 1)
         for field in ("members", "name", "role", "[A-Za-z0-9_-]{12,48}", "status",
                       "queued", "running", "uncertain", "failed", "reason", "done", "answer"):
             self.assertIn(field, guide)
         start = guide.index('{"scope":')
-        example, _ = json.JSONDecoder().raw_decode(guide[start:])
+        example, end = json.JSONDecoder().raw_decode(guide[start:])
         self.assertEqual(set(example), {"scope", "to", "task"})
+        change = guide.index('{"scope":', start + end)
+        update, _ = json.JSONDecoder().raw_decode(guide[change:])
+        self.assertEqual(set(update), {"scope", "to", "task", "followUpTo"})
+        self.assertEqual(guide.count('"followUpTo"'), 1)
+        locale = 0 if lang == "zh" else 1
+        self.assertIn("逐单补充" if lang == "zh" else "one update per request", guide)
+        self.assertIn("禁止另发普通单" if lang == "zh" else "Never send a change as a separate task", guide)
+        for state in ("queued", "pending", "received", "uncertain", "failed", "reason"):
+            self.assertIn(state, team.HELP_FOLLOW_REPLY[locale])
+        self.assertIn(team.HELP_FOLLOW_REPLY[locale], guide)
+        self.assertIn(team.HELP_CHECK_UPDATES[locale], guide)
         self.assertIn("子代理 ID" if lang == "zh" else "subagent ID", guide)
         self.assertIn("不传凭据" if lang == "zh" else "Never include credentials", guide)
         self.assertIn("不重复派单" if lang == "zh" else "dispatch twice", guide)
@@ -299,6 +315,26 @@ class Upgrade(TestCase):
         self.t.edit(mid, {"kind": "马", "avatar": old["avatar"]})
         self.assertEqual(original, path.read_bytes())
         self.ego.assert_not_called()
+
+    def test_desktop_dialog_survives_role_changes_and_keeps_original_scope(self):
+        import dialogs
+        mid, _ = self._planner()
+        t = self.t.get()
+        original = [c for c in t["chats"].values() if c["member"] == mid]
+        self.assertEqual(len(original), 2)
+        children = [dialogs.create(self.t, c, "Draft") for c in original]
+        with patch("team.is_guest_enabled", return_value=True):
+            self.t.edit(mid, dict(kind="牛", name="After", role="Editor", duty="Review"))
+        self.ego.assert_not_called()
+        self.assertEqual(self.t.get()["members"][mid]["spaceName"], t["members"][mid]["spaceName"])
+        for c,child in zip(original,children):
+            self.assertEqual(self.t.get()["chats"][c["cid"]], c)
+            self.assertTrue(dialogs.matches(self.t,c,child))
+            self.assertEqual(child["uid"], c["uid"])
+            self.assertEqual(child["cwd"], c["cwd"])
+            self.assertTrue(self.api.read(child)["name"].startswith("After · Draft"))
+            self.assertEqual(self.api.read(child)["turns"],[])
+            self.assertEqual(child.get("verifiedProfile"), c.get("verifiedProfile"))
 
     def test_desktop_switch_and_rename_avoids_resuming_or_replacing_threads(self):
         mid, path = self._planner()
@@ -394,6 +430,10 @@ class Upgrade(TestCase):
             with self.subTest(lang=lang), patch.dict(os.environ, BANZI_LANG=lang):
                 def check_guide(chat, guide):
                     self._check_help(guide, lang, owner=True)
+                    self.assertIn(team.recovery_line(), guide)
+                    self.assertEqual(guide.count(".banzi-help/space-request-<id>.json"), 1)
+                    self.assertEqual(guide.count(".banzi-help/space-result-<id>.json"), 1)
+                    self.assertNotIn("require_escalated", guide)
                     self.assertIn(direct, guide.lower())
                     self.assertIn(approval, guide.lower())
                     self.assertNotIn(obsolete, guide.lower())
@@ -448,6 +488,8 @@ class Upgrade(TestCase):
                 self.t.sync()
                 isolated = self._guide(guest)
                 self._check_help(isolated, lang, owner=False)
+                self.assertNotIn("space-request-<id>.json", isolated)
+                self.assertNotIn("space-result-<id>.json", isolated)
                 self.assertIn(warning, isolated)
                 self.assertIn(
                     "无需另行授权" if lang == "zh" else "without additional approval", isolated
@@ -498,6 +540,51 @@ class Upgrade(TestCase):
             self.t.refresh_collaboration()
         self.assertEqual(self.t.get(), t)
 
+    def test_recovery_note_migrates_only_exact_owner_block_once(self):
+        _, original = self.existing()
+        path = Path(original["cwd"]) / "AGENTS.md"
+        command = team._legacy_recovery_command()
+        for lang, locale in enumerate(("zh", "en")):
+            with patch.dict(os.environ, BANZI_LANG=locale):
+                self.t.sync()
+                new = team.recovery_line()
+                guide = self._guide(original)
+            self.assertIn(new, guide)
+            self.assertIn("space_guard.py", new)  # Prevent old helpers re-inserting the command.
+            self.assertNotIn(command, guide)
+            self.assertNotIn("require_escalated", guide)
+            self.assertNotIn("space-request.json", new)
+            self.assertNotIn("space-result.json", new)
+            self.assertEqual(len(new.splitlines()), 2)
+            self.assertEqual(new.count("<id>"), 3)
+            self.assertIn('[A-Za-z0-9_-]{12,48}', new)
+            example, _ = json.JSONDecoder().raw_decode(new[new.index('{"scope":'):])
+            self.assertEqual(set(example), {"scope", "id"})
+            for status in ("ready", "pending", "failed", "uncertain"):
+                self.assertIn(status, new)
+            # Keep the saved language after a UI language change. Preserve handwritten text.
+            prefix = "\ufeff# Guide\nQuoted: " + team.LEGACY_RECOVERY[lang] + "\n"
+            expected = (prefix + guide + "\n- Keep my workflow.  \n").replace("\n", "\r\n")
+            replacement = new.replace("\n", "\r\n") + "\r\n"
+            with patch.dict(os.environ, BANZI_LANG="en" if lang == 0 else "zh"):
+                for old in (None, team.LEGACY_RECOVERY[lang], team.APPROVAL_RECOVERY[lang]):
+                    block = old + "\r\n" + command + "\r\n" if old else ""
+                    body = expected.replace(replacement, block)
+                    if old:
+                        for raw, owner in ((body, False),
+                                           (body.replace(command, command + " --custom"), True),
+                                           (body.replace(block, "Note " + block), True),
+                                           (body.replace(block, block + block), True),
+                                           (body.replace("finish({", "custom({"), True)):
+                            path.write_bytes(raw.encode())
+                            self.t._refresh_help_guide(original, owner)
+                            self.assertEqual(path.read_bytes(), raw.encode())
+                    path.write_bytes(body.encode())
+                    self.t._refresh_help_guide(original, True)
+                    self.assertEqual(path.read_bytes(), expected.encode())
+                    with patch.object(team._ProfileFiles, "replace", side_effect=AssertionError("repeat")):
+                        self.t._refresh_help_guide(original, True)
+
     def test_refresh_collaboration_updates_existing_guides_without_rebuilding_them(self):
         _, original = self.existing()
         mid = self._hire_editor("Finch")
@@ -542,6 +629,40 @@ class Upgrade(TestCase):
                     self._check_help(self._guide(chat), lang, owner=owner)
             with patch.object(team._ProfileFiles, "replace", side_effect=AssertionError("redundant write")):
                 self.t.refresh_collaboration()
+        self.assertEqual(self.t.get(), t)
+
+    def test_follow_ups_inserted_after_original_receipt_in_existing_guides(self):
+        _, owner = self.existing()
+        mid = self._hire_editor("Finch")
+        t = self.t.get()
+        uid = "a" * 64
+        t["people"][uid] = dict(name="Guest")
+        guest = self.t.chat(t, t["members"][mid], uid)
+        self.t.save(t)
+        contact = "Finch codex://threads/" + t["chats"]["owner:" + mid]["thread"]
+        for i, lang in enumerate(("zh", "en")):
+            expected = {}
+            for chat in (owner, guest):
+                path = Path(chat["cwd"]) / "AGENTS.md"
+                owner_chat = chat is owner
+                policy = [team.OWNER_POLICY[i]] if owner_chat else [team.GUEST_SCOPE[i], team.GUEST_POLICY[i]]
+                # Existing .35 guides can include personal lines between the generated instructions.
+                prefix = ["\ufeff# Keep the header", *policy, team.HELP_DIRECTORY[i],
+                          team.HELP_REQUEST[i], "My workflow stays here.  ", team.HELP_REPLY[i]]
+                suffix = ([team.OWNER_FALLBACK[i], contact] if owner_chat else []) + [
+                    "My footer", f"> {team.HELP_DIRECTORY[i]}", "",
+                ]
+                path.write_bytes("\r\n".join([*prefix, *suffix]).encode())
+                expected[path] = "\r\n".join([
+                    *prefix, team.HELP_FOLLOW_UP[i], team.HELP_FOLLOW_REPLY[i],
+                    team.HELP_CHECK_UPDATES[i], *suffix,
+                ]).encode()
+            with patch.dict(os.environ, BANZI_LANG="en" if lang == "zh" else "zh"):
+                self.t.refresh_collaboration()
+                with patch.object(team._ProfileFiles, "replace", side_effect=AssertionError("rewritten")):
+                    self.t.refresh_collaboration()
+            for path, contents in expected.items():
+                self.assertEqual(path.read_bytes(), contents)
         self.assertEqual(self.t.get(), t)
 
     def test_management_uses_current_space_including_zero_without_changing_saved_grants(self):

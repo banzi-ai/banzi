@@ -65,6 +65,9 @@ class IdleTests(unittest.TestCase):
         f = Bridge(team, d)
         http = NS(app=NS(d=d, f=f), server_port=0)
         names_started = threading.Event()
+        spaces_started = threading.Event()
+        startup_started = threading.Event()
+        gate = u.Gate()
         original_names = f.name_worker
 
         def names():
@@ -79,20 +82,49 @@ class IdleTests(unittest.TestCase):
             threads.append(thread)
             start(thread)
 
+        def spaces(owner, stop, *, gate):
+            spaces_started.set()
+            self.assertTrue(stop.wait(5))
+
         def handoff():
             self.assertTrue(names_started.wait(3))
+            self.assertTrue(spaces_started.wait(3))
+            self.assertTrue(startup_started.wait(3))
+            self.assertTrue(gate.drain(application(), 0))
 
         http.serve_forever = handoff
         with patch("site_app.listen", return_value=nullcontext(http)), patch.object(
-            u, "ready", return_value=NS(closed=True)
-        ), patch.object(threading.Thread, "start", track), patch.object(
+            u, "ready", return_value=gate
+        ), patch("space_guard.startup", side_effect=lambda *_: startup_started.set()) as startup, patch(
+            "space_service.serve", side_effect=spaces
+        ) as worker, patch.object(threading.Thread, "start", track), patch.object(
             threading, "excepthook"
         ) as failed:
             self.assertEqual(launch.serve(team, 0, False), u.SWITCH)
             failed.assert_not_called()
+        startup.assert_called_once()
+        worker.assert_called_once_with(team, startup.call_args.args[1], gate=gate)
         self.assertGreaterEqual(len(threads), 5)
         self.assertFalse(any(thread.is_alive() for thread in threads))
         self.assertTrue(f.stopping.is_set())
+
+    def test_no_space_worker_in_demo_or_on_failed_update_admission(self):
+        from contextlib import nullcontext
+
+        team = Mock(demo=True, visitors={}, update_worker=None)
+        http = Mock(server_port=0)
+        http.app.f.pipes = {}
+        with patch("site_app.listen", return_value=nullcontext(http)), patch(
+            "space_service.serve"
+        ) as worker, patch("space_guard.startup") as startup:
+            launch.serve(team, 0, False)
+            team.demo = False
+            team.update_worker = "a" * 32
+            with patch.object(u, "ready", side_effect=RuntimeError("declined")):
+                with self.assertRaisesRegex(RuntimeError, "declined"):
+                    launch.serve(team, 0, False)
+            worker.assert_not_called()
+            startup.assert_not_called()
 
     def test_all_workers_and_deliveries_must_be_idle(self):
         app = application()

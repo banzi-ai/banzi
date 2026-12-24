@@ -10,6 +10,7 @@ from urllib.parse import quote, unquote, urlsplit
 from textwrap import dedent
 
 import settings
+import dialogs
 import sidebar
 from bridge import Bridge
 from login import DesktopLogin
@@ -152,7 +153,7 @@ class App:
 
     def upload(self, x, r, n):
         ensure(x.get("conversation", "") == "", "班友的会话仅供查看")
-        c = self.owner(x["mid"])
+        c = dialogs.select(self.t, self.owner(x["mid"]), x.get("dialog", ""))
         name = Path(x["name"]).name
         ensure(
             name not in (".", "..", "")
@@ -421,6 +422,13 @@ class App:
 
             return maintain(self, x)
         ensure(role == "owner", "该操作仅限班长本人")
+        if act in ("referral-preview", "referral-read", "referral-export"):
+            import referral
+            return referral.handle(self, role, act, x)
+        if act == "new-dialog":
+            ensure(x.get("conversation", "") == "", "班友的会话仅供查看")
+            c = dialogs.create(team, self.owner(mid))
+            return dict(key=c["dialog"], title="")
         if act == "hire":
             skills = x.get("skills", [])
             ensure(
@@ -429,7 +437,12 @@ class App:
                 and len(set(skills)) == len(skills),
                 tr("请重新选择可用的业务 Skill。", "Select currently available business skills."),
             )
-            result = team.hire(x, skills=skills)
+            if "referralData" in x or "referralReview" in x:
+                import referral
+                ensure(not x.get("conversation"))
+                result = referral.hire_from_package(team,x,skills)
+            else:
+                result = team.hire(x, skills=skills)
             if self.demo:
                 self.f.link(result)
             return dict(mid=result)
@@ -437,7 +450,10 @@ class App:
             rows = self.conversations(t, mid)
             if len(rows) > 1:
                 self.f.request_names(mid, t["apps"].get(mid))
-            return dict(items=[row for _, row in rows.values()])
+            for base, row in rows.values():
+                row["dialogs"] = self.d.dialogs.listing(base)
+            active = self.d.dialogs.web_state(rows[""][0])
+            return dict(items=[row for _, row in rows.values()], **active)
         selection = x.get("conversation", "")
         if act == "view-name":
             name = x.get("name")
@@ -483,7 +499,7 @@ class App:
                 chat, owner_view=owner_view, page_size=size, before=before, known=known
             )
             if not owner_view and role == "owner":
-                return dict(page, ownerChatKey=owner_chat_key(mid, chat))
+                return dict(page, ownerChatKey=owner_chat_key(mid, self.owner(mid)))
             return page
 
         if act == "history" and selection != "":
@@ -497,13 +513,14 @@ class App:
             ensure(
                 not info["mine"] and Path(chat["cwd"]).resolve() == Path(chat["cwd"])
             )
-            return history(chat, owner_view=True)
+            return history(dialogs.select(team, chat, x.get("dialog", "")), owner_view=True)
         ensure(selection == "", "班友的会话仅供查看")
-        c = self.owner(mid)
+        c = dialogs.select(team, self.owner(mid), x.get("dialog", ""))
         if act == "history":
             return history(c)
         if act == "post":
-            return dict(status=self.d.accept(c, x["id"], x["text"], x["files"]))
+            return dict(status=self.d.accept(c, x["id"], x["text"], x["files"],
+                                             auto=x.get("auto") is True and not c.get("dialog")))
         if act == "bind":
             self.f.start_pair(mid)
         elif act == "confirm":
@@ -601,6 +618,7 @@ class Handler(BaseHTTPRequestHandler):
             result = app.upload(
                 dict(
                     mid=self.headers.get("X-Member", ""),
+                    dialog=self.headers.get("X-Dialog", ""),
                     name=unquote(self.headers.get("X-Name", "")),
                 ),
                 self.rfile,
@@ -643,7 +661,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if route == "/api/file":
                 ensure(role == "owner" and x.get("conversation", "") == "")
-                f = file_ok(app.owner(x["mid"]), x["bucket"], x["file"])
+                chat = dialogs.select(app.t, app.owner(x["mid"]), x.get("dialog", ""))
+                f = file_ok(chat, x["bucket"], x["file"])
                 self.reply(200, f, "application/octet-stream", f.name)
                 return
             result = app.handle(role, route[5:], x)
@@ -691,6 +710,7 @@ def main():
         settings.desktop(),
         tr("新安装请使用 launch.py。", "Run launch.py for a new installation."),
     )
+    import space_service
     from extensions import refresh_guest_connectors, start_recovery
     from updater import Preference, private
 
@@ -716,10 +736,17 @@ def main():
             )
             watcher.start()
             recovery = start_recovery(team, stop)
+            on_demand = threading.Thread(
+                target=space_service.serve, args=(team, stop), daemon=True
+            )
+            on_demand.start()
             try:
                 http.serve_forever()
             finally:
                 stop.set()
+                # Stop taking requests and finish the in-flight guard before
+                # its shared store is closed, even if a probe is still running.
+                on_demand.join()
                 watcher.join(timeout=3)
                 if recovery is not None:
                     recovery.join(timeout=3)

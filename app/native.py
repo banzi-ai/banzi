@@ -250,6 +250,55 @@ def latest_desktop_settings(path):
     return None
 
 
+def desktop_owner_policy(c, thread, m):
+    """Only the original owner's saved workspace may take a desktop handoff."""
+    try:
+        if (not settings.desktop() or c["uid"] != "owner"
+                or c["cid"] != "owner:" + m["id"] or m["id"] != c["member"]
+                or thread["id"] != c["thread"] or thread["projectId"] != c["project"]
+                or not same(thread["cwd"], c["cwd"]) or thread.get("canAcceptDirectInput") is False):
+            return False
+        path, _ = _codex_child(Path(thread["path"].removeprefix("\\\\?\\")), "sessions")
+        if not path.name.endswith(c["thread"] + ".jsonl") or not path.is_file():
+            return False
+        saved = latest_desktop_settings(path)
+        expected = thread_permissions(c, False)
+        policy = saved["permission_profile"]
+        fs = policy["file_system"]
+        if (saved["active_permission_profile"]["id"] != expected["permissions"]
+                or saved["approval_policy"] != expected["approvalPolicy"]
+                or saved["approvals_reviewer"] != expected["approvalsReviewer"]
+                or not same(saved["cwd"], c["cwd"]) or saved["model"] != m["model"]
+                or (m.get("effort") and saved["reasoning_effort"] != m["effort"])
+                or policy["network"] != "restricted" or fs["type"] != "restricted"):
+            return False
+        cwd = Path(c["cwd"])
+        roots = [Path(p.removeprefix("\\\\?\\")) for p in saved["runtime_workspace_roots"]]
+        if roots.count(cwd) != 1 or len(roots) not in (1, 2):
+            return False
+        for root in roots:
+            if root != cwd:
+                _, rel = _codex_child(root, "visualizations")
+                if (len(rel.parts) != 4 or rel.name != c["thread"]
+                        or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", rel.parent.as_posix())):
+                    return False
+        writable = set()
+        for row in fs["entries"]:
+            if row["access"] in ("read", "deny"):
+                continue
+            ref = row["path"]
+            if row["access"] != "write":
+                return False
+            if ref["type"] == "path":
+                writable.add(Path(ref["path"].removeprefix("\\\\?\\")))
+            elif ref not in ({"type":"special","value":{"kind":"slash_tmp"}},
+                             {"type":"special","value":{"kind":"tmpdir"}}):
+                return False
+        return writable == set(roots)
+    except (KeyError, TypeError, ValueError, OSError, AttributeError, RuntimeError):
+        return False
+
+
 def desktop_proof(c, t, expected=None):
     if not settings.desktop():
         return None
@@ -345,6 +394,8 @@ class _Connection:
         self.pending_client = None
         self.started = None
         self.completed = None
+        self.collaboration = None
+        self.steer_clients = set()
 
     def _home(self):
         # Never let a missing launcher configuration fall back to ~/.codex.
@@ -661,10 +712,10 @@ class _Connection:
         self.wake.set()
 
     @contextmanager
-    def history_process(self):
+    def history_process(self, process=None):
         # Pin only this caller. The general reader can also serve unrelated
         # requests while delivery polls use a short page.
-        self._history.process = None
+        self._history.process = process
         try:
             yield
         finally:
@@ -680,6 +731,10 @@ class _Connection:
             with self.lock:
                 proc = self.proc
                 if proc is None or (expected is not None and proc is not expected):
+                    # The write has not happened. Only an explicitly pinned
+                    # follow-up can safely switch to the original inbox here.
+                    if method == "turn/steer" and expected is not None:
+                        raise Busy(method)
                     raise Unknown(tr("Codex 连接中断", "Codex connection interrupted."))
                 if method == "thread/read" and hasattr(self._history, "process"):
                     self._history.process = proc
@@ -986,6 +1041,59 @@ class _Connection:
             opts = dict(input=payload, threadId=c["thread"], clientUserMessageId=client_id)
             return self._start_turn(m, opts, prior={t["id"] for t in turns})
 
+    def steer_collaboration(self, c, payload, client_id, turn_id):
+        # Never resume a thread or let call() start a replacement process. A
+        # completed writer or a different desktop writer cannot take this note.
+        if not self.collaboration:
+            raise Busy()
+        proc, original, bound_turn = self.collaboration
+        if client_id == original or client_id in self.steer_clients:
+            raise Unknown(tr("协作补充回执待核实", "Unconfirmed follow-up receipt."))
+
+        def current():
+            with self.lock:
+                return (proc is not None and self.proc is proc and proc.poll() is None
+                        and self.resumed == c["thread"] and self.completed != turn_id
+                        and self.started in (None, turn_id) and self.turn in (None, turn_id))
+
+        if bound_turn not in (None, turn_id) or not current():
+            raise Busy()
+        with self.history_process(proc):
+            try:
+                # A normal writer already has the turn/start receipt. For a
+                # lost receipt, prove the original client on this exact turn.
+                thread = self.read(c, full=bound_turn is None)
+                if thread["status"]["type"] != "active":
+                    raise Busy()
+                if bound_turn is None:
+                    turns = thread["turns"]
+                    if (self.pending_client != original or not turns
+                            or turns[-1]["id"] != turn_id or turns[-1]["status"] != "inProgress"
+                            or turns[-1].get("completedAt") is not None or turns[-1].get("error")
+                            or find_turn(turns, dict(client=original)) is not turns[-1]
+                            or find_turn(turns[:-1], dict(client=original))):
+                        raise Busy()
+            except (Unknown, OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise Busy() from exc
+            if not current():
+                raise Busy()
+            self.steer_clients.add(client_id)
+            try:
+                result = self.call("turn/steer", threadId=c["thread"],
+                                   expectedTurnId=turn_id, input=payload,
+                                   clientUserMessageId=client_id)
+            except Rejected:
+                # Only an explicit rejection proves no input was accepted.
+                self.steer_clients.discard(client_id)
+                raise
+            except Exception as exc:
+                raise Unknown("Unconfirmed collaboration follow-up") from exc
+            if (not isinstance(result, dict) or result.get("turnId") != turn_id
+                    or result.get("threadId", c["thread"]) != c["thread"]
+                    or result.get("clientUserMessageId", client_id) != client_id):
+                raise Unknown("Unconfirmed collaboration follow-up")
+            return turn_id, "插话"
+
     def send(self, m, c, payload, client_id):
         self.resume(m, c)
         opts = dict(input=payload, threadId=c["thread"], clientUserMessageId=client_id)
@@ -1033,6 +1141,8 @@ class _Connection:
                 raise Busy()
             self.turn = self.started = self.completed = None
             self.pending_client = opts["clientUserMessageId"]
+            self.collaboration = (self.proc, self.pending_client, None) if prior is not None else None
+            self.steer_clients = set()
         try:
             o = self.call("turn/start", **_model_args(m), **opts)
         except Rejected:
@@ -1046,6 +1156,9 @@ class _Connection:
                     or any(k in row and row[k] != opts[k] for row in (o, turn)
                            for k in ("threadId", "clientUserMessageId"))):
                 raise Unknown(tr("协作回执待核实", "Unconfirmed collaboration receipt."))
+            # Normal messages can advance self.turn. Never use that as proof
+            # of the original collaboration's identity.
+            self.collaboration = (*self.collaboration[:2], turn_id)
         self.turn = o["turn"]["id"]
         self.pending_client = None
         return self.turn, "已提交"
@@ -1411,7 +1524,9 @@ class Native:
         if p.get("name") != c.get("verifiedProfile") or not same(self.root, c["cwd"]):
             raise Busy("等待原工作环境可用")
         thread = self.reader.read(c, False)
-        saved = p.get("desktopProof")
+        # The base proof includes its exact thread id. A separately registered
+        # thread must pass the entire current guest profile check on every use.
+        saved = None if c.get("dialog") else p.get("desktopProof")
         if saved:
             if saved != desktop_proof(c, thread):
                 raise Busy("等待原工作环境可用")
@@ -1422,14 +1537,11 @@ class Native:
 
     def queued(self, c, client_id):
         self._queue_target(c)
-        return next(
-            (
-                q["id"]
-                for q in self.reader.rows("thread/queue/list", threadId=c["thread"])
-                if q.get("clientUserMessageId") == client_id
-            ),
-            None,
-        )
+        matches = [q.get("id") for q in self.reader.rows("thread/queue/list", threadId=c["thread"])
+                   if client_id and q.get("clientUserMessageId") == client_id]
+        if len(matches) == 1 and isinstance(matches[0], str) and matches[0].strip():
+            return matches[0]
+        return None
 
     def desktop_steer(self, c, title, queue_id, client_id, turn_id, expected):
         # An independent app-server cannot turn/steer a desktop-owned turn.
@@ -1536,8 +1648,7 @@ class Native:
                 return api.send(m, c, payload, client_id)
             return self._new_writer(m, c, payload, client_id)
 
-    def send_collaboration(self, m, c, payload, client_id):
-        """Start a separate turn on the caller's verified target. Never steer or enqueue."""
+    def _collaboration_target(self, m, c, client_id):
         uid, mid, tid = c.get("uid"), c.get("member"), c.get("thread")
         # Older chats can retain "creating" after the thread was saved. As in
         # Team.chat, use only the bound ID and verify that original thread.
@@ -1548,7 +1659,9 @@ class Native:
             or m.get("retired")
             or c.get("cid") != uid + ":" + mid
             or self.guest != (uid != "owner")
-            or (self.guest and not re.fullmatch("[0-9a-f]{64}", uid))
+            or (self.guest and (not re.fullmatch("[0-9a-f]{64}", uid)
+                                or not c.get("verifiedProfile")
+                                or c["verifiedProfile"] != (self.profile or {}).get("name")))
         ):
             raise Rejected(tr("协作会话不匹配", "Collaboration target mismatch."))
         # Desktop read access alone does not prove write access to that chat.
@@ -1559,12 +1672,76 @@ class Native:
             or cwd.parent.name != (uid if self.guest else "班长")
         ):
             raise Rejected(tr("工作范围不匹配。", "Conversation workspace mismatch."))
+        return tid
+
+    def steer_collaboration(self, m, c, payload, client_id, turn_id):
+        """Only the original writer can steer a specific active collaboration."""
+        tid = self._collaboration_target(m, c, client_id)
+        if (not isinstance(turn_id, str) or not turn_id.strip()
+                or not isinstance(payload, list) or len(payload) != 1
+                or not isinstance(payload[0], dict) or payload[0].get("type") != "text"
+                or not isinstance(payload[0].get("text"), str)
+                or not payload[0]["text"].startswith("【协作补充】")
+                or not payload[0]["text"].removeprefix("【协作补充】").strip()):
+            raise Rejected(tr("无效的协作补充", "Invalid collaboration follow-up."))
+        with self._gate(tid):
+            writer = self.writers.get(tid)
+            if not writer:
+                raise Busy()
+            return writer.steer_collaboration(c, payload, client_id, turn_id)
+
+    def send_collaboration(self, m, c, payload, client_id):
+        """Start a distinct collaboration. Only an explicit follow-up may steer it."""
+        tid = self._collaboration_target(m, c, client_id)
         with self._gate(tid):
             # Only the watcher/full read may retire an existing writer. Even a
             # missing start receipt can hide a running turn on that connection.
             if tid in self.writers:
                 raise Busy()
             return self._new_writer(m, c, payload, client_id, collaboration=True)
+
+    def _idle_handoff(self, api, m, c, payload, client_id):
+        # Only called for an explicit pre-start writer conflict. The other
+        # process can look unloaded even during a turn. Check committed history
+        # and the native queue again before submitting exactly one original item.
+        if (self.guest or not settings.desktop() or api.resumed is not None
+                or len(payload) != 1 or payload[0].get("type") != "text"
+                or not payload[0].get("text", "").startswith("【协作】")):
+            raise Busy()
+        try:
+            thread = api.read(c)
+            turns = thread["turns"]
+            if (not turns or turns[-1]["status"] != "completed" or not turns[-1].get("completedAt")
+                    or any(t["status"] not in ("completed", "failed", "interrupted") for t in turns)
+                    or not desktop_owner_policy(c, thread, m)):
+                raise Busy()
+            duplicate = find_turn(turns, dict(client=client_id)) or any(
+                i.get("type") == "userMessage" and any(
+                    part.get("text") == payload[0]["text"] for part in i.get("content", [])
+                ) for t in turns for i in t["items"]
+            )
+            current = api.read(c, False)
+            if ((thread.get("status") or {}).get("type") not in ("idle","notLoaded")
+                    or current.get("updatedAt") != thread.get("updatedAt")
+                    or not current.get("updatedAt") or not desktop_owner_policy(c, current, m)):
+                raise Busy()
+            api._require_idle(c, current)
+        except (OSError, KeyError, TypeError, AttributeError, Rejected, Unknown) as error:
+            raise Busy() from error
+        if duplicate:
+            raise Unknown("Unconfirmed collaboration")
+        try:
+            response = api.call("thread/queue/add", threadId=c["thread"], input=payload,
+                                clientUserMessageId=client_id)
+            item = response["queuedSubmission"]
+            if (not isinstance(item["id"], str) or not item["id"].strip()
+                    or item["clientUserMessageId"] != client_id or item["input"] != payload):
+                raise Unknown("Unconfirmed collaboration")
+            return item["id"], "已入原队列"
+        except Exception as error:
+            # Even a transport-level Busy after queue/add is not proof that
+            # the original item was not accepted. Reconcile by client ID only.
+            raise Unknown("Unconfirmed collaboration") from error
 
     def _new_writer(self, m, c, payload, client_id, *, collaboration=False):
         tid = c["thread"]
@@ -1575,9 +1752,12 @@ class Native:
             result = send(m, c, payload, client_id)
             keep = True
             return result
-        except OtherWriter:
+        except OtherWriter as error:
             if collaboration:
-                raise
+                if str(error) != "thread/resume":
+                    raise
+                with api.history_process():
+                    return self._idle_handoff(api, m, c, payload, client_id)
             return self._enqueue(c, payload, client_id)
         except Rejected:
             # A post-resume check may have observed new activity. Let the

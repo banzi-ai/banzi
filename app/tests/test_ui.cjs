@@ -27,6 +27,7 @@ class Node {
   showModal(){this.open=true}
   close(){this.open=false}
   addEventListener(){}
+  contains(x){return this.all().includes(x)}
   querySelector(selector){return this.all().find(x=>x.className.split(' ').includes(selector.slice(1)))}
   all(){return [this,...this.children.flatMap(x=>x.all())]}
   button(text){return this.all().find(x=>x.tag==='button' && x.textContent===text)}
@@ -303,7 +304,7 @@ test('demo signs in with hidden code, disables external actions, creates a membe
   assert.equal(n['#sign'].textContent,'Explore demo');
   await n['#sign'].click();
   assert.match(calls.find(x=>x[0]==='/api/login')[1].digits,/^\d{6}$/);
-  assert.equal(n['#work'].button('＋').disabled,true);
+  assert.equal(n['#work'].querySelector('.composer').button('＋').disabled,true);
   await n['#people'].button('Hire an agent').click();
   assert.equal(n['#dialog'].children[0].textContent,'Hire an agent');
   const inputs=n['#dialog'].all().filter(x=>['input','textarea'].includes(x.tag));
@@ -525,6 +526,298 @@ test('new agent keeps its draft and its own selection for each kind across a ful
   assert.deepEqual(calls.find(([url])=>url==='/api/edit')[1],{mid:'new-agent',duty:'整理日报 核实来源'});
 });
 
+test('the deputy cannot be referred after renaming or switching cards and languages',async()=>{
+  const {nodes:n,c,calls,rows}=await fixture();
+  rows[0].name='Coordinator';
+  rows.push({...rows[0],id:'writer',kind:'马',avatar:'07',name:'Writer',management:[]});
+  await n['#sign'].click();await n.nav.children[1].click();
+  assert.equal(n['#work'].button('内推给班友'),undefined);
+  assert.ok(n['#work'].button('保存修改'));
+  await n['#people'].children[1].click();
+  assert.ok(n['#work'].button('内推给班友'));
+  await n['#language'].click();
+  assert.ok(n['#work'].button('Refer to a teammate'));
+  await n['#people'].children[0].click();
+  assert.equal(n['#work'].button('Refer to a teammate'),undefined);
+  await c.refer(rows[0]);
+  assert.ok(!n['#dialog'].open);
+  assert.ok(!calls.some(([url])=>url.startsWith('/api/referral-')));
+});
+
+test('management cannot refer an ordinary agent',async()=>{
+  const {nodes:n,c,calls,rows}=await fixture({members:()=>({role:'management',desktop:true})});
+  rows.push({...rows[0],id:'writer',name:'Writer',management:[]});
+  await n['#sign'].click();await n.nav.children[1].click();
+  await n['#people'].children[1].click();
+  assert.equal(n['#work'].button('内推给班友'),undefined);
+  await c.refer(rows[1]);
+  assert.ok(!n['#dialog'].open);
+  assert.ok(!calls.some(([url])=>url.startsWith('/api/referral-')));
+});
+
+test('the owner can review distilled experience, omit a skill and download only the approved referral',async()=>{
+  const {nodes:n,c,calls,rows}=await fixture();
+  const fetch=c.fetch,requests=[],downloads=[];
+  const skillRevision={charts:'a'.repeat(64),spelling:'b'.repeat(64),syntax:'c'.repeat(64)};
+  const sample={name:'Delta',role:'Editor',kind:'牛',avatar:'01',duty:'Edit copy',skills:['charts','spelling','syntax'],
+    bundled:['charts','spelling'],filtered:['charts'],localOnly:['syntax'],skillRevision,
+    experience:'Check units.',notice:'Review the details.'};
+  rows.push({...rows[0],id:'editor',name:sample.name,role:sample.role,duty:sample.duty,business:sample.skills,management:[]});
+  const original=structuredClone(rows[1]);
+  c.fetch=async(url,opts)=>{
+    if(!url.startsWith('/api/referral-'))return fetch(url,opts);
+    requests.push([url,JSON.parse(opts.body)]);
+    return {ok:true,json:async()=>url.endsWith('preview')?sample:{name:'sample.banzi.zip',data:'UEs='}}
+  };
+  c.atob=atob;c.Blob=Blob;
+  const element=c.document.createElement;
+  c.document.createElement=tag=>{
+    const node=element(tag);
+    if(tag==='a')node.click=()=>downloads.push(node.download);
+    return node
+  };
+  await n['#sign'].click();await n.nav.children[1].click();
+  await n['#people'].children[1].click();
+  await n['#work'].button('内推给班友').click();
+  const form=n['#dialog'],experience=form.querySelector('.practices');
+  assert.deepEqual(requests,[['/api/referral-preview',{mid:'editor'}]]);
+  assert.equal(experience.value,'Check units.');
+  assert.ok(form.open&&form.all().some(el=>el.textContent==='Review the details.'));
+  const details=form.all().map(x=>x.textContent).join(' ');
+  for(const label of ['头像','工作经验','勾选的技能名称','可以直接修改下面的信息，只影响这次内推。',
+    'SKILL.md 正文和参考文档','脚本或本机配置','分享前请核对']){
+    assert.ok(details.includes(label),label)
+  }
+  const labels=form.querySelector('.skill-options').children;
+  assert.deepEqual(labels.map(row=>row.children[1].children[1].textContent),
+    ['随包文档有删减或需本机工具','随包文档','仅名称']);
+  assert.match(details,/不含[^。]*聊天记录[^。]*附件[^。]*登录/);
+  assert.doesNotMatch(details,/下载前请删除|请检查并删除私密信息|客户名|报价|副班长/);
+  const [name,role,duty]=form.querySelector('.config').all().filter(x=>x.tag==='input'||x.tag==='textarea');
+  assert.deepEqual([name.value,role.value,duty.value],['Delta','Editor','Edit copy']);
+  name.value=' Delta II ';role.value='Reviewer';duty.value='Check copy\nVerify sources';
+  experience.value='  Check totals. ';
+  const tick=form.querySelector('.skill-options').children[0].children[0];
+  assert.ok(tick.checked);tick.checked=false;tick.onchange();
+  await n['#language'].click();
+  const english=form.all().map(x=>x.textContent).join(' ');
+  assert.match(english,/selected skills/);
+  assert.match(english,/SKILL\.md content and reference documents/);
+  assert.match(english,/Name only/);
+  assert.match(english,/local tools/);
+  assert.match(english,/attachments[^.]*sign-in/i);
+  assert.match(english,/below/i);
+  assert.match(english,/only[^.]*referral|referral only/i);
+  assert.doesNotMatch(english,/Remove private and business data|client names|prices|deputy/i);
+  await form.button('Download referral').click();
+  assert.equal(requests.length,2);
+  assert.deepEqual(requests[1],['/api/referral-export',{mid:'editor',name:'Delta II',role:'Reviewer',kind:'牛',avatar:'01',
+    duty:'Check copy Verify sources',skills:['spelling','syntax'],experience:'Check totals.',skillRevision}]);
+  assert.ok(!calls.some(([url])=>url==='/api/edit'));
+  assert.deepEqual(rows[1],original);
+  assert.deepEqual(downloads,['sample.banzi.zip']);
+  assert.equal(form.open,false)
+});
+test('referral import checks size, previews gaps and keeps local settings until explicitly hired',async()=>{
+  const {nodes:n,c,calls,rows}=await fixture({skills:{localA:'charts',localB:'other'}});
+  const fetch=c.fetch,requests=[];
+  rows[0].name=' DELTA ';
+  c.FileReader=class{readAsDataURL(){this.result='data:application/zip;base64,UEs=';this.onload()}};
+  c.fetch=async(url,opts)=>{
+    if(url!=='/api/referral-read')return fetch(url,opts);
+    requests.push(JSON.parse(opts.body));
+    return {ok:true,json:async()=>({name:'Delta',role:'Writer',duty:'Review books',kind:'马',avatar:'07',experience:'Keep sources.',
+      skills:['charts'],missing:['format'],model:'remote',effort:'high',owner:true})}
+  };
+  await n['#sign'].click();await n['#people'].button('招聘牛马').click();
+  const form=n['#dialog'],chooser=form.all().find(x=>x.type==='file');
+  assert.ok(form.button('使用内推'));
+  chooser.files=[{size:1024*1024+1}];await chooser.onchange();
+  assert.equal(requests.length,0);
+  assert.match(form.querySelector('.referral-warning').textContent,/1 MiB/);
+  const file={size:1024*1024,name:'test.banzi.zip'},zone=form.querySelector('.referral-input');
+  await zone.ondrop({preventDefault(){},dataTransfer:{files:[file,file]}});
+  assert.equal(requests.length,0);
+  await zone.ondrop({preventDefault(){},dataTransfer:{files:[file]}});
+  assert.deepEqual(requests,[{data:'UEs='}]);
+  assert.equal(form.querySelector('.avatar-preview').title,'珊瑚');
+  assert.ok(form.all().some(x=>x.textContent.includes('format')&&!x.hidden));
+  assert.equal(form.querySelector('.practices').value,'Keep sources.');
+  assert.ok(form.all().some(x=>x.textContent.includes('点击「确认招聘」后才会创建新成员。')&&!x.hidden));
+  assert.ok(!form.all().some(x=>x.textContent.includes('管理权限')&&!x.hidden));
+  assert.ok(form.all().some(x=>x.textContent.includes('已有同名成员')&&!x.hidden));
+  assert.equal(form.querySelector('.skill-count').textContent,'已选 1 项');
+  assert.equal(calls.filter(([url])=>url==='/api/hire').length,0);
+  await form.button('确认招聘').click();
+  assert.equal(calls.filter(([url])=>url==='/api/hire').length,0);
+  const name=form.querySelector('.config').all().find(x=>x.tag==='input');
+  name.value='Delta II';name.oninput();
+  assert.equal(name.getAttribute('aria-invalid'),'false');
+  assert.ok(!form.all().some(x=>x.textContent.includes('已有同名成员')&&!x.hidden));
+  form.querySelector('.practices').value='Check sources.';
+  await form.button('确认招聘').click();
+  assert.deepEqual(calls.filter(([url])=>url==='/api/hire'),[['/api/hire',{name:'Delta II',role:'Writer',duty:'Review books',
+    kind:'马',avatar:'07',model:'local',effort:'medium',experience:'Check sources.',skills:['charts']}]])
+});
+async function referralForm(skills={a:'local',b:'extra'},notice=''){
+  const {nodes:n,c,calls}=await fixture({skills});
+  const fetch=c.fetch,read=[];
+  c.FileReader=class{readAsDataURL(file){this.result='data:application/zip;base64,'+file.data;this.onload()}};
+  c.fetch=async(url,opts)=>{
+    if(url!=='/api/referral-read')return fetch(url,opts);
+    const {data}=JSON.parse(opts.body);
+    read.push(data);
+    const base={name:'Editor',role:'Writer',duty:'Review books',kind:'马',avatar:'07',experience:'Keep sources.'};
+    if(data==='YmFk')throw Error('无法读取内推包');
+    if(data==='b2xk')return {ok:true,json:async()=>({...base,skills:['local'],missing:[]})};
+    if(data==='bG9j')return {ok:true,json:async()=>({...base,skills:['local'],local:['local'],bundled:[],review:'local-only'})};
+    if(data==='djE=')return {ok:true,json:async()=>({...base,skills:['local'],missing:[],review:'v1-review'})};
+    if(data==='Y29weQ=='||data==='b29wcw=='||data==='bG9uZw=='){
+      const suffix=data==='bG9uZw=='?'a7c2f49d':'a7c2f4';
+      const bundled=['charts-'+suffix,'notes-'+suffix];
+      const aliases={charts:bundled[0],notes:data==='b29wcw=='?'not-in-package':bundled[1]};
+      return {ok:true,json:async()=>({...base,skills:['local',...bundled],local:['local'],bundled,aliases,notice,review:'renamed'})}
+    }
+    if(data==='djQw')return {ok:true,json:async()=>({...base,skills:['charts','notes-copy'],bundled:['charts','notes-copy'],
+      aliases:{notes:'notes-copy'},review:'older-server'})};
+    const next=data==='bmV3';
+    const bundled=next?['charts']:['citations','spelling'];
+    return {ok:true,json:async()=>({...base,name:next?'New':'First',skills:['local',...bundled],bundled,
+      local:['local'],missing:next?[]:['grammar'],notice:'<b>Review</b>',
+      review:data==='bm8='?null:next?'second-review':'first-review'})}
+  };
+  await n['#sign'].click();await n['#people'].button('招聘牛马').click();
+  const form=n['#dialog'],chooser=form.all().find(x=>x.type==='file');
+  const load=async data=>{chooser.files=[{data,size:100,name:data+'.zip'}];await chooser.onchange()};
+  const ticks=()=>form.querySelector('.skill-options').children.map(label=>label.children[0]);
+  return {n,form,read,load,ticks,calls}
+}
+test('bundled skills can be deselected and failed changes retain the last reviewed file and edits',async()=>{
+  const {n,form,read,load,ticks,calls}=await referralForm();
+  const trust=form.all().find(x=>x.textContent.includes('可信来源'));
+  assert.ok(trust&&!trust.hidden);
+  await n['#language'].click();
+  assert.match(trust.textContent,/trusted sources/);
+  await n['#language'].click();
+  await load('b25l');
+  assert.equal(trust.hidden,true);
+  assert.deepEqual(ticks().map(x=>[x.value,x.checked]),[['citations',true],['extra',false],['local',true],['spelling',true]]);
+  const name=form.querySelector('.config').all().find(x=>x.tag==='input');
+  name.value='My editor';
+  const omit=ticks()[0];omit.checked=false;omit.onchange();
+  await load('YmFk');
+  assert.ok(form.all().some(x=>!x.hidden&&x.textContent.includes('更换失败')));
+  await load('bm8=');
+  assert.deepEqual(read,['b25l','YmFk','bm8=']);
+  assert.equal(form.querySelector('.skill-count').textContent,'已选 2 项');
+  assert.equal(name.value,'My editor');
+  assert.ok(form.all().some(x=>x.textContent==='b25l.zip'));
+  assert.ok(form.all().some(x=>!x.hidden&&x.textContent.includes('grammar')));
+  await n['#language'].click();
+  const english=form.all().map(x=>x.textContent).join(' ');
+  assert.match(english,/Import from package/);
+  assert.match(english,/Use local version/);
+  assert.ok(english.includes('<b>Review</b>'));
+  await form.button('Confirm hire').click();
+  assert.deepEqual(calls.filter(([url])=>url==='/api/hire'),[['/api/hire',{name:'My editor',role:'Writer',duty:'Review books',
+    kind:'马',avatar:'07',model:'local',effort:'medium',experience:'Keep sources.',skills:['local','spelling'],
+    referralData:'b25l',referralReview:'first-review'}]])
+});
+const overlappingSkills={a:'notes',b:'other',c:'local'};
+test('even without a name conflict all packaged skills use the shared ID while a name-only skill stays local',async()=>{
+  const {form,load,ticks}=await referralForm({a:'local'});
+  await load('Y29weQ==');
+  assert.deepEqual(ticks().filter(x=>x.checked).map(x=>x.value),['charts-a7c2f4','local','notes-a7c2f4']);
+  assert.ok(form.all().some(x=>x.textContent==='使用本机版'));
+  assert.ok(form.all().some(x=>x.textContent.includes('短 ID「a7c2f4」')))
+});
+test('all bundled skills share the new agent ID even if only one overlaps with a local skill',async()=>{
+  const {n,form,load,ticks,calls}=await referralForm(overlappingSkills,'本机原版保留。');
+  await load('Y29weQ==');
+  const text=()=>form.all().map(x=>x.textContent).join(' ');
+  assert.match(text(),/本机原版保留.*所有随包技能名.*新成员的短 ID「a7c2f4」/);
+  assert.ok(text().includes('charts → charts-a7c2f4')&&text().includes('notes → notes-a7c2f4'));
+  assert.doesNotMatch(text(),/优先使用本机版本|同名的随包技能/);
+  assert.deepEqual(ticks().map(x=>[x.value,x.checked]),[
+    ['charts-a7c2f4',true],['local',true],['notes-a7c2f4',true],['other',false]
+  ]);
+  const omit=ticks()[0];omit.checked=false;omit.onchange();
+  await n['#language'].click();
+  assert.match(text(),/All bundled skill names.*new agent’s short ID \(a7c2f4\)/);
+  assert.ok(text().includes('notes → notes-a7c2f4'));
+  await load('b29wcw==');
+  assert.match(text(),/original referral is still in the form/);
+  assert.ok(!ticks()[0].checked&&text().includes('notes → notes-a7c2f4'));
+  await form.button('Confirm hire').click();
+  const body=calls.find(([url])=>url==='/api/hire')[1];
+  assert.deepEqual(body.skills,['local','notes-a7c2f4']);
+  assert.equal(body.referralData,'Y29weQ==');
+  assert.equal(body.referralReview,'renamed');
+  assert.ok(!('aliases' in body))
+});
+test('a longer shared ID and a legacy partial rename both display exactly as reviewed',async()=>{
+  const {form,load,ticks,calls}=await referralForm({...overlappingSkills,d:'notes-a7c2f4'});
+  const text=()=>form.all().map(x=>x.textContent).join(' ');
+  await load('djQw');
+  assert.match(text(),/随包技能改名对照.*notes → notes-copy/);
+  assert.doesNotMatch(text(),/短 ID/);
+  await load('bG9uZw==');
+  assert.match(text(),/短 ID「a7c2f49d」.*charts → charts-a7c2f49d.*notes → notes-a7c2f49d/);
+  assert.ok(ticks().some(x=>x.value==='notes-a7c2f4'&&!x.checked));
+  await form.button('确认招聘').click();
+  const body=calls.find(([url])=>url==='/api/hire')[1];
+  assert.deepEqual(body.skills,['charts-a7c2f49d','local','notes-a7c2f49d']);
+  assert.equal(body.referralData,'bG9uZw==');
+  assert.equal(body.referralReview,'renamed')
+});
+test('replacing or cancelling a referral restores the original local skills without stale aliases',async()=>{
+  const {n,form,load,ticks}=await referralForm(overlappingSkills);
+  const original=['local','notes','other'];
+  assert.deepEqual(ticks().map(x=>x.value),original);
+  await load('Y29weQ==');
+  assert.ok(form.all().some(x=>x.textContent.includes('短 ID「a7c2f4」')));
+  await load('b2xk');
+  assert.deepEqual(ticks().map(x=>x.value),original);
+  assert.deepEqual(ticks().filter(x=>x.checked).map(x=>x.value),['local']);
+  assert.ok(!form.all().some(x=>/notes →|短 ID/.test(x.textContent)));
+  await load('Y29weQ==');
+  assert.ok(ticks().some(x=>x.checked&&x.value==='notes-a7c2f4'));
+  await form.button('取消').click();
+  await n['#people'].button('招聘牛马').click();
+  assert.deepEqual(ticks().map(x=>x.value),original);
+  assert.ok(ticks().every(x=>!x.checked));
+  assert.ok(!form.all().some(x=>x.textContent.includes('notes →')))
+});
+test('replacing a referral drops stale choices and pairs the new review with the new file even when all skills are unchecked',async()=>{
+  const {form,load,ticks,calls}=await referralForm();
+  await load('b25l');await load('bmV3');
+  assert.deepEqual(ticks().map(x=>x.value),['charts','extra','local']);
+  assert.ok(!form.all().some(x=>x.textContent.includes('grammar')));
+  for(const tick of ticks()){tick.checked=false;tick.onchange()}
+  await form.button('确认招聘').click();
+  const body=calls.find(([url])=>url==='/api/hire')[1];
+  assert.deepEqual(body.skills,[]);
+  assert.equal(body.name,'New');
+  assert.equal(body.referralData,'bmV3');
+  assert.equal(body.referralReview,'second-review')
+});
+for(const [kind,file,review] of [
+  ['legacy server','b2xk',null],['local skills only','bG9j','local-only'],['v1 package','djE=','v1-review']
+]){
+  test('hiring after replacing a bundled file uses only the latest review when available: '+kind,async()=>{
+    const {form,load,ticks,calls}=await referralForm();
+    await load('b25l');await load(file);
+    assert.deepEqual(ticks().map(x=>x.value),['extra','local']);
+    assert.ok(form.all().some(x=>!x.hidden&&x.textContent.includes('可信来源')));
+    await form.button('确认招聘').click();
+    const body=calls.find(([url])=>url==='/api/hire')[1];
+    assert.deepEqual(body.skills,['local']);
+    if(review){
+      assert.equal(body.referralData,file);
+      assert.equal(body.referralReview,review)
+    }else assert.ok(!('referralData' in body)&&!('referralReview' in body))
+  })
+}
 test('recommendation opens the owner deputy chat with an editable unsent template and preserves prior drafts',async()=>{
   const {nodes:n,rows,calls}=await fixture();
   rows[0].name='老黄牛';
@@ -910,6 +1203,226 @@ test('returning to a chat reuses only that member’s latest page and verifies i
   assert.equal(bubbles(log()).at(-1).textContent,'row 61')
 });
 
+test('chat and person controls share the header, with a localized new-chat icon distinct from upload',async()=>{
+  const conversations=[{key:'',mine:true,name:'Owner',dialogs:[{key:'',title:'Main'}]},
+    {key:'friend',name:'Alex',dialogs:[{key:'',title:'View only'}]}];
+  const {nodes:n,rows,tick}=await fixture({conversations});
+  await n['#sign'].click();
+  const work=n['#work'];
+  function check(newLabel,attachLabel){
+    const header=work.querySelector('.chat-head'),switches=header.querySelector('.chat-switches');
+    assert.ok(switches);
+    const people=switches.querySelector('.conversation-picker'),dialogs=switches.querySelector('.dialog-bar');
+    assert.ok(switches.children.includes(people)&&switches.children.includes(dialogs));
+    assert.ok(people.button('Alex'));
+    assert.equal(dialogs.hidden,false);
+    assert.equal(dialogs.querySelector('.dialog-list').value,'');
+    const create=dialogs.querySelector('.new-dialog'),attach=work.querySelector('.composer').querySelector('.add');
+    for(const [button,label] of [[create,newLabel],[attach,attachLabel]]){
+      assert.equal(button.textContent,'＋');
+      assert.equal(button.getAttribute('aria-label'),label);
+      assert.equal(button.title,label)
+    }
+    assert.deepEqual(work.all().filter(x=>x.tag==='button'&&x.textContent==='＋'),[create,attach])
+  }
+  check('新建对话','添加图片、视频或文件');
+  await n['#language'].click();
+  check('New chat','Attach images, videos or files');
+  rows[0].role='Reviewer';
+  await tick(15000);
+  assert.ok(work.querySelector('.chat-head').all().some(el=>el.textContent.includes('Reviewer')));
+  check('New chat','Attach images, videos or files')
+});
+
+test('a pending new chat keeps the compact icon and restores its controls after failure',async()=>{
+  const {nodes:n,c}=await fixture({conversations:[{key:'',mine:true,name:'Owner',dialogs:[{key:'',title:'Main'}]}]});
+  await n['#sign'].click();
+  const create=n['#work'].querySelector('.new-dialog'),fetch=c.fetch;
+  let release;
+  const pending=new Promise(resolve=>release=resolve);
+  c.fetch=async(url,opts)=>{
+    if(url==='/api/new-dialog'){await pending;throw Error('Offline')}
+    return fetch(url,opts)
+  };
+  const running=create.click();
+  assert.ok(create.disabled);
+  assert.equal(create.getAttribute('aria-busy'),'true');
+  assert.equal(create.textContent,'＋');
+  await n['#language'].click();
+  assert.equal(create.getAttribute('aria-label'),'Creating…');
+  assert.equal(create.textContent,'＋');
+  release();await running;
+  assert.equal(create.disabled,false);
+  assert.equal(create.getAttribute('aria-busy'),undefined);
+  assert.equal(create.getAttribute('aria-label'),'New chat');
+  assert.equal(create.title,'New chat');
+  assert.equal(create.textContent,'＋')
+});
+
+test('separate web dialogs isolate drafts, file uploads, post targets and read-only dialogs',async()=>{
+  const key='d'.repeat(32),guest='e'.repeat(32);
+  const dialogs=[{key:'',title:'Main'}];
+  const conversations=[{key:'',mine:true,name:'Owner',dialogs},
+    {key:'friend',name:'Alex',dialogs:[{key:'',title:'Main'},{key:guest,title:'Guest only'}]}];
+  const {nodes:n,c,calls}=await fixture({conversations,historyPage:x=>({
+    items:[{key:'k',text:(x.conversation||'owner')+'/'+(x.dialog||'main'),files:['docs/readme.txt']}],next:'',revision:'shared'
+  })});
+  const fetch=c.fetch,uploads=[],downloads=[];
+  c.fetch=async(url,opts)=>{
+    if(url==='/api/new-dialog'){
+      assert.deepEqual(JSON.parse(opts.body),{mid:'deputy',conversation:''});
+      const item={key,title:'My chat',busy:true};dialogs.unshift(item);
+      return {ok:true,json:async()=>item}
+    }
+    if(url==='/upload')uploads.push(opts.headers['X-Dialog']);
+    if(url==='/api/file'){
+      downloads.push(JSON.parse(opts.body));
+      return {ok:true,blob:async()=>new Blob(['abc'])}
+    }
+    return fetch(url,opts)
+  };
+  const element=c.document.createElement;
+  c.document.createElement=tag=>{
+    const node=element(tag);
+    if(tag==='a')node.click=()=>{};
+    return node
+  };
+  await n['#sign'].click();
+  const work=n['#work'];
+  const area=()=>work.all().find(el=>el.tag==='textarea');
+  const draft=t=>{area().value=t;area().oninput()};
+  const choose=async k=>{
+    const list=work.querySelector('.dialog-list');list.value=k;list.onchange();await flush()
+  };
+  const upload=async name=>{
+    const picker=work.all().find(x=>x.type==='file');
+    picker.files=[{name,type:'text/plain',size:3}];await picker.onchange();
+  };
+  draft('Main unsent');await upload('first.txt');
+  await work.querySelector('.chat-head').querySelector('.new-dialog').click();
+  assert.equal(area().value,'');
+  assert.equal(work.querySelector('.uploads').children.length,0);
+  assert.equal(work.querySelector('.dialog-list').value,key);
+  assert.equal(bubbles(work.querySelector('.log'))[0].textContent,'owner/'+key);
+  draft('Other unsent');await upload('second.txt');
+  await work.button('↓ readme.txt').click();
+  assert.deepEqual(downloads,[{mid:'deputy',dialog:key,file:'docs/readme.txt',bucket:'交付'}]);
+  await work.button('Alex').click();
+  assert.equal(work.querySelector('.new-dialog'),undefined);
+  assert.ok(work.querySelector('.chat-head').querySelector('.dialog-list'));
+  assert.equal(work.querySelector('.uploads').children.length,0);
+  await choose(guest);
+  assert.equal(bubbles(work.querySelector('.log'))[0].textContent,'friend/'+guest);
+  assert.equal(work.button('↓ readme.txt'),undefined);
+  assert.equal(work.querySelector('.composer').hidden,true);
+  await work.button('回到我的会话').click();
+  assert.equal(area().value,'Other unsent');
+  assert.equal(work.querySelector('.uploads').children.length,1);
+  assert.equal(work.querySelector('.dialog-list').value,key);
+  await choose('');
+  assert.equal(area().value,'Main unsent');
+  await work.button('发送  ↑').click();
+  await choose(key);await work.button('发送  ↑').click();
+  const sent=calls.filter(([url])=>url==='/api/post').map(([,x])=>x);
+  assert.deepEqual(uploads,[undefined,key]);
+  assert.deepEqual(sent.map(x=>[x.text,x.dialog,x.files,x.auto]),[
+    ['Main unsent',undefined,['demo/first.txt'],undefined],['Other unsent',key,['demo/second.txt'],undefined]
+  ])
+});
+test('an automatic dialog follows only this web request and never replaces a newer draft or manual selection',async()=>{
+  for(const scenario of ['route','draft','elsewhere','manual']){
+    const key='a'.repeat(32),dialogs=[{key:'',title:'Main'}];
+    const menu={items:[{key:'',mine:true,name:'Owner',dialogs}]};
+    const {nodes:n,tick,calls}=await fixture({conversations:()=>menu});
+    await n['#sign'].click();
+    const work=n['#work'],text=work.all().find(x=>x.tag==='textarea');
+    text.value='new topic';text.oninput();await work.button('发送  ↑').click();
+    const sent=calls.find(([url])=>url==='/api/post')[1];
+    assert.equal(sent.auto,true);
+    if(scenario==='draft'){text.value='Keep this draft';text.oninput()}
+    if(scenario==='manual')work.querySelector('.dialog-list').onchange();
+    menu.webDialog=key;menu.webRequest=scenario==='elsewhere'?'another-id':sent.id;
+    dialogs.unshift({key,title:'Second'});
+    await tick(scenario==='manual'?15000:2800);await flush();
+    assert.equal(work.querySelector('.dialog-list').value,scenario==='route'?key:'');
+    if(scenario==='draft')assert.equal(work.all().find(x=>x.tag==='textarea').value,'Keep this draft')
+  }
+});
+test('delayed image previews stay in the owner draft even across a read-only conversation switch',async()=>{
+  const conversations=[{key:'',mine:true,name:'Owner'},{key:'friend',name:'Alex'}];
+  const {nodes:n,c,events}=await fixture({conversations});
+  const element=c.document.createElement;
+  c.document.createElement=tag=>{
+    const node=element(tag);
+    if(tag==='canvas')node.getContext=()=>({drawImage(){}});
+    return node
+  };
+  let ready;
+  c.createImageBitmap=()=>new Promise(resolve=>ready=resolve);
+  await n['#sign'].click();
+  const work=n['#work'],uploads=work.querySelector('.uploads');
+  await events.paste({clipboardData:{files:[{type:'image/png',size:100,name:'test.png'}]},preventDefault(){}});
+  assert.equal(uploads.children.length,1);
+  await work.button('Alex').click();
+  ready({width:32,height:32,close(){}});await flush();
+  assert.equal(uploads.children.length,0);
+  await work.button('回到我的会话').click();
+  assert.equal(uploads.children.length,1);
+  assert.equal(uploads.children[0].children[0].tag,'canvas')
+});
+test('switching dialogs while uploading or sending cannot move the attachment or failed draft',async()=>{
+  for(const stage of ['upload','post']){
+    const key='d'.repeat(32), dialogs=[{key:'',title:'Main'},{key,title:'Other'}];
+    const {nodes:n,c}=await fixture({conversations:[{key:'',mine:true,name:'Owner',dialogs}]});
+    await n['#sign'].click();
+    const work=n['#work'],fetch=c.fetch;
+    let complete;
+    const pause=new Promise(resolve=>complete=resolve);
+    c.fetch=async(url,opts)=>{
+      if(stage==='upload'&&url==='/upload')await pause;
+      if(stage==='post'&&url==='/api/post'){await pause;throw Error('Offline')}
+      return fetch(url,opts)
+    };
+    const choose=async k=>{
+      const list=work.querySelector('.dialog-list');list.value=k;list.onchange();await flush()
+    };
+    const area=()=>work.all().find(el=>el.tag==='textarea');
+    area().value='Main text';area().oninput();
+    const picker=work.all().find(x=>x.type==='file');
+    picker.files=[{name:'private.txt',type:'text/plain',size:3}];
+    let running=picker.onchange();
+    if(stage==='post'){await running;running=work.button('发送  ↑').click()}
+    await choose(key);
+    area().value='Keep me';area().oninput();
+    complete();await running;
+    assert.equal(work.querySelector('.uploads').children.length,0);
+    assert.equal(area().value,'Keep me');
+    await choose('');
+    assert.equal(area().value,'Main text');
+    assert.equal(work.querySelector('.uploads').children.length,stage==='post'?1:0)
+  }
+});
+test('an older-page reply cannot populate another dialog with matching row keys and revision',async()=>{
+  const key='d'.repeat(32), dialogs=[{key:'',title:'Main'},{key,title:'Other'}];
+  let resolve;
+  const {nodes:n,calls}=await fixture({conversations:[{key:'',mine:true,name:'Owner',dialogs}],
+    historyPage:x=>{
+      if(x.before)return new Promise(done=>resolve=done);
+      return pageOf(messages(35,x.dialog?100:0),x)
+    }});
+  await n['#sign'].click();
+  const work=n['#work'],log=()=>work.querySelector('.log');
+  const choose=async k=>{
+    const list=work.querySelector('.dialog-list');list.value=k;list.onchange();await flush()
+  };
+  await choose(key);
+  const pending=log().button('加载更早消息').click();
+  const req=calls.at(-1)[1];assert.equal(req.dialog,key);assert.ok(req.before);
+  await choose('');
+  resolve(pageOf(messages(35,100),req));await pending;
+  assert.equal(bubbles(log()).length,16);
+  assert.equal(bubbles(log()).at(-1).textContent,'row 34')
+});
 test('same-named guests never share cached history, and their attachments stay read-only',async()=>{
   const conversations=[{key:'',mine:true,name:'班长'},{key:'a',name:'Taylor'},{key:'b',name:'Taylor'}];
   const {nodes:n,rows}=await fixture({conversations,historyPage:x=>{
@@ -986,6 +1499,59 @@ test('the Feishu connection warning is literal text and clears on the next roste
   await tick(15000);
   assert.ok(warning.hidden);
   assert.equal(warning.textContent,'')
+});
+
+function enableAnswerFormatting(c){
+  c.document.createTextNode=text=>Object.assign(new Node('text'),{textContent:text});
+  vm.runInContext(source('chat_format.js'),c);
+}
+
+test('referral previews use the portable portrait with the bold identity across history pages',async()=>{
+  const rows=messages(18);
+  const heading='小舟 · 牛 · 编辑',last='确认导出';
+  Object.assign(rows[17],{text:'**'+heading+'**\n\n**职责**\n审阅资料\n\n**'+last+'**',referralAvatar:'03'});
+  Object.assign(rows[0],{text:'**Alex · Horse · Editor**\r\n**Role**\r\nReview notes.\n\n**Confirm export**',referralAvatar:'64'});
+  // The desktop roster may use different IDs for the very same image files.
+  const avatars=[{no:'03',file:'avatars/64.png'},{no:'64',file:'avatars/03.png'}];
+  const {nodes:n,tick,c}=await fixture({avatars,historyPage:x=>pageOf(rows,x)});
+  enableAnswerFormatting(c);
+  await n['#sign'].click();
+  const log=n['#work'].querySelector('.log'),latest=bubbles(log).at(-1);
+  function check(bubble,file,labels){
+    const title=bubble.children[0];
+    assert.equal(title.className,'referral-heading');
+    const [pic,name]=title.children;
+    assert.equal(pic.tag,'img');
+    assert.equal(pic.src,'/avatars/'+file+'.png');
+    assert.equal(pic.alt,'');
+    assert.equal(name.children[0].tag,'strong');
+    assert.equal(name.children[0].textContent,labels[0]);
+    assert.deepEqual(bubble.all().filter(x=>x.tag==='strong').map(x=>x.textContent),labels);
+    assert.equal(bubble.all().filter(x=>x.tag==='img').length,1);
+  }
+  check(latest,'03',[heading,'职责',last]);
+  await log.button('加载更早消息').click();
+  check(bubbles(log)[0],'64',['Alex · Horse · Editor','Role','Confirm export']);
+  await tick(2800);
+  assert.equal(bubbles(log).at(-1),latest);
+  assert.equal(log.all().filter(x=>x.tag==='img').length,2)
+});
+
+test('pasted or malformed portrait values cannot load a URL or fall back to a different avatar',async()=>{
+  const text='**Alex**\n\n![avatar](/avatars/01.png)\n<img src=x>';
+  const rows=[undefined,null,3,['01'],'1','00','65','01\n','../01','//example.org/1','02','03'].map(referralAvatar=>(
+    {text,files:[],mine:false,referralAvatar}
+  ));
+  rows.push({text,mine:true,files:[],referralAvatar:'01'});
+  const avatars=defaultAvatars.concat({no:'03',file:'//example.org/avatars/03.png'});
+  const {nodes:n,c}=await fixture({avatars,history:()=>rows,language:'en'});
+  enableAnswerFormatting(c);
+  await n['#sign'].click();
+  const log=n['#work'].querySelector('.log');
+  assert.equal(bubbles(log).length,rows.length);
+  assert.equal(log.querySelector('.referral-heading'),undefined);
+  assert.ok(!log.all().some(x=>x.tag==='img'));
+  assert.equal(bubbles(log).at(-1).textContent,text)
 });
 
 test('history pages keep scroll position, rendered messages and drafts while polling only the newest page',async()=>{

@@ -32,6 +32,10 @@ class NoCreation(RuntimeError):
     """The inventory changed before Ego received a creation request."""
 
 
+class LockNotOpened(PermissionError):
+    """The OS denied the guard lock before any browser call or creation intent."""
+
+
 def digest(value):
     return sha256(json.dumps(value, ensure_ascii=True).encode()).hexdigest()
 
@@ -79,7 +83,13 @@ def exclusive(private):
     # A crash releases the OS lock, but deliberately leaves the intent file.
     require(private.resolve(strict=True) == private)
     path = private / "ego-check.lock"
-    with path.open("a+b") as handle:
+    try:
+        lock = path.open("a+b")
+    except PermissionError as exc:
+        # Later permission failures may occur after Ego has created a space.
+        # Only this specific failure is safe to take through command review.
+        raise LockNotOpened() from exc
+    with lock as handle:
         file_ok(path)
         handle.seek(0)
         if os.name == "nt":
@@ -366,21 +376,25 @@ def owner(store):
     cwd = Path.cwd().resolve()
     mid = cwd.name
     require(cwd == root() / "项目" / "班长" / mid)
+    cid = "owner:" + mid
+    original = store.get("team")["chats"][cid]
+    identity = original.get("thread"), original.get("project")
 
     def authorize():
         team = store.get("team")
-        cid = "owner:" + mid
         c = team["chats"][cid]
         require(
             cid not in team["revoked"]
             and c["uid"] == "owner"
             and c["member"] == mid
             and c["cid"] == cid
-            and c.get("thread")
+            and c.get("thread") and (c["thread"], c.get("project")) == identity
             and Path(c["cwd"]) == cwd
         )
 
-    return ensure_space(store, mid, authorize=authorize)
+    authorize()
+    name, _ = binding(store, mid)
+    return ensure_space(store, mid, authorize=authorize, expected_name=name)
 
 
 def remember_new(team, mid):
@@ -499,6 +513,9 @@ if __name__ == "__main__":
             require(len(sys.argv) == 1)
             with snapshot_store() as reader:
                 print("BANZI_SPACE=" + str(owner(reader)))
+    except LockNotOpened:
+        print("BANZI_SPACE_LOCK_DENIED_NOT_STARTED")
+        sys.exit(1)
     except PermissionError:
         print("BANZI_SPACE_PERMISSION_DENIED")
         sys.exit(1)

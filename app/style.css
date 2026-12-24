@@ -11,15 +11,21 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .pair-dialog p{text-align:center;overflow-wrap:anywhere;margin:10px 0 0;color:var(--mute)}
 .pair-dialog .qr{display:block;width:100%;height:auto;aspect-ratio:1;object-fit:contain;border-radius:0;background:white;image-rendering:pixelated}
 @media(max-width:500px),(max-height:560px){.pair-dialog{padding:10px}.pair-dialog p{font-size:14px;margin-top:6px}}
-.chat-head,.conversation-picker,.user-tabs,.reading{display:flex;align-items:center}
+.chat-head,.chat-switches,.dialog-bar,.conversation-picker,.user-tabs,.reading{display:flex;align-items:center}
 .chat-head,.reading{justify-content:space-between;flex:none}
-.chat-head>b{min-width:0;overflow-wrap:anywhere}
-.conversation-picker{gap:12px;max-width:73%;min-width:0}
+.chat-head>b,.chat-head>b small{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.chat-switches{min-width:0;max-width:78%;gap:10px;justify-content:flex-end}
+.dialog-bar{min-width:0;gap:6px}
+.dialog-list{width:auto;max-width:17em;min-width:0;color:var(--sea);font-size:14px;font-weight:600;text-overflow:ellipsis;background:#f5f8f5;border-color:transparent;padding:7px 10px}
+.dialog-list:hover,.conversation-picker select:hover{border-color:#cde4d9}
+.new-dialog{flex:none;display:grid;place-items:center;width:36px;height:36px;padding:0;font-size:20px;line-height:1}
+.new-dialog:hover{background:var(--mint)}
+.conversation-picker{gap:10px;min-width:0}
 .conversation-picker small{white-space:nowrap}
 .user-tabs{background:#f1f5f1;border-radius:12px;padding:4px;gap:2px;min-width:0}
 .user-tabs button{font-size:14px;line-height:1.6;min-width:0;max-width:15em;overflow:hidden;text-overflow:ellipsis;padding:6px 15px;color:#52665e;border-radius:9px}
 .user-tabs button[aria-pressed=true]{background:white;color:var(--sea);font-weight:600;box-shadow:0 1px 5px #2548321a}
-.conversation-picker select{display:none;max-width:100%;width:15em;background:#f6faf7;color:var(--sea);font-weight:600;padding:7px 12px}
+.conversation-picker select{display:none;max-width:14em;width:auto;background:#f6faf7;color:var(--sea);font-size:14px;font-weight:600;text-overflow:ellipsis;padding:7px 10px}
 .conversation-picker.many .user-tabs{display:none}
 .conversation-picker.many select{display:block}
 .reading{padding:13px 4%;gap:12px;background:#fafcf9;border-top:1px solid var(--line);font-size:14px;color:var(--mute)}
@@ -29,6 +35,9 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .msg small{margin-top:5px;font-size:12px}
 .file-label{margin-top:6px}
 .msg.answer{white-space:normal;max-width:min(88%,860px)}
+.answer .referral-heading{display:flex;align-items:center;gap:12px;line-height:1.45;font-size:1.08em;margin-bottom:.85em}
+.answer .referral-heading img{flex:none;width:52px;height:52px}
+.answer .referral-heading span{min-width:0;overflow-wrap:anywhere}
 .answer strong{display:inline;font:inherit;color:inherit;font-weight:700;letter-spacing:normal}
 .answer :is(h1,h2,h3,h4,h5,h6){font-size:1.08em;line-height:1.55;margin:1em 0 .45em}
 .answer :is(p,ul,ol,pre,hr,.answer-table){margin:0 0 .85em}
@@ -44,15 +53,28 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .answer-table td{border-top:1px solid #e2eae4}
 .answer-table .align-right{text-align:right}.answer-table .align-center{text-align:center}
 .answer>:first-child{margin-top:0}.answer>:last-child{margin-bottom:0}
-@media(max-width:800px){
- .conversation-picker,.conversation-picker.many{gap:6px;max-width:60%}
+@media(max-width:1020px){
+ .chat-switches,.conversation-picker{gap:6px}
  .conversation-picker .user-tabs{display:none}
- .conversation-picker select{display:block;width:auto;max-width:100%;font-size:14px;padding:6px}
+ .conversation-picker select{display:block}
+ .conversation-picker small:not(:only-child){display:none}
+ .dialog-list,.conversation-picker select{padding:7px 6px;max-width:13em}
+}
+@media(max-width:800px){
  .msg.answer{max-width:96%;padding:11px 14px}
+ .answer .referral-heading{gap:9px}
+ .answer .referral-heading img{width:42px;height:42px}
  .answer-table th,.answer-table td{padding:7px 10px}
  .reading{font-size:13px;padding:10px 4%}
 }
-@media(max-width:500px){.conversation-picker small{display:none}.conversation-picker:has(>small:only-child) small{display:block}}
+@media(max-width:500px){
+ .chat-head{padding:10px 12px;gap:6px}
+ .chat-head>b{font-size:16px}
+ .chat-switches{max-width:calc(100% - 68px)}
+ .conversation-picker.solo{display:none}
+ .dialog-list,.conversation-picker select{font-size:13px;padding:7px 3px;max-width:10em}
+ .dialog-bar{gap:4px}
+}
 .summary-panel{display:flex;flex-direction:column;overflow:hidden;padding-bottom:0}
 .summary-panel .filter{flex:none;margin:0;padding:22px 0;border-bottom:1px solid var(--line)}
 .summary-panel .entries{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-bottom:24px}
@@ -156,6 +178,14 @@ aside{flex-shrink:0}
 .hire-title span{font-size:12px;color:#89500e;background:#ffedcc;border-radius:6px;padding:0 6px}
 .hire-tip{min-width:0}
 .hire-tip small{color:#506c62;line-height:1.5;margin-top:2px}
+.referral-input,.referral-summary{display:flex;align-items:center;gap:12px;margin-top:10px;overflow-wrap:anywhere}
+.referral-input{border:1px solid #cde4d9;border-radius:12px;padding:8px 12px}
+.referral-input.drag-active{border:1px dashed var(--sea);background:#eef8f1}
+.referral-input button{flex:none;font-size:14px;font-weight:600;padding:6px 12px}
+.referral-note,.referral-warning{margin-top:8px;overflow-wrap:anywhere}
+.referral-details small+small{margin-top:5px}
+.referral-warning{color:#89500e}
+.config textarea.practices{min-height:140px;line-height:1.55}
 .hire-divider{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--mute);margin-top:16px}
 .hire-divider:before,.hire-divider:after{content:"";height:1px;flex:1;background:var(--line)}
 .hire-skills{position:relative;border:none;min-width:0;margin:0;padding:0}
@@ -167,6 +197,8 @@ aside{flex-shrink:0}
 .skill-options label:hover{background:#edf4ef}
 .skill-options label:has(:checked){background:#edf8f2;color:var(--sea);border-color:#acd5c2}
 .skill-options input{width:16px;height:16px;flex:none;padding:0;margin:0;accent-color:var(--sea)}
+.skill-source{min-width:0}
+.skill-source small{font-size:12px;line-height:1.4;margin-top:2px}
 .hire-actions{position:sticky;bottom:-24px;background:white;padding:12px 0 16px;border-top:1px solid var(--line);margin:0 0 -16px}
 .template-insert{margin-bottom:8px;font-size:13px}
 .profile-avatar{display:grid;justify-items:center;gap:3px;padding:5px}

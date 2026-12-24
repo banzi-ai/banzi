@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.42 | 在隔离环境检查任务摘要中的进度、日期、隐私遮挡和原记录时间。用模拟数据核对内推预览与技能安装、重名时统一加长成员短 ID、独立对话与班内协作补充。飞书收发使用模拟通道。 |
 | 班子 Banzi 0.2.0-alpha.34 | 在 Windows 临时安装目录中核对本机 Codex 的 ChatGPT 登录检测和重启接续，未发起付费请求。用模拟配置检查个人工具隔离、独立登录、API 兼容和原目录保护。 |
 | 班子 Banzi 0.2.0-alpha.33 | 用模拟团队验证飞书、网页、Codex 的班内协作、班友独立会话、并发、回执核对、防止重复派单和新成员接入。 |
 | 班子 Banzi 0.2.0-alpha.32 | 用模拟对话验证首屏与历史翻页、快速切换、历史失败记录、附件内容核验、撤回和网络异常重试。 |
@@ -56,6 +57,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.42** covers ordinary task progress and dates, sensitive entries, original timestamps, referral previews, bundled skills, shared ID prefixes on name conflicts, separate conversations and follow-ups on team requests. Feishu tests use a simulated channel.
 
 **Banzi 0.2.0-alpha.34** checked local Codex ChatGPT sign-in and restart in a temporary Windows installation without sending model requests. Synthetic tests covered tool isolation, separate sign-in, API compatibility and existing conversation directories.
 
