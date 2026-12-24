@@ -9,6 +9,7 @@ import time
 import uuid
 from collections import Counter
 
+import banzi_inference
 from native import key, Rejected, Unknown
 from settings import tr
 from team import ensure
@@ -56,7 +57,7 @@ def matches(team, base, c):
 
 
 def _title(text):
-    if re.search(
+    if banzi_inference.redact(text) != text or re.search(
         r"(?i)https?://|[\\/@]|密钥|密码|令牌|token|password|secret|[0-9]{8}|[\w-]{24}",
         text,
         re.ASCII,
@@ -177,6 +178,64 @@ WRITE = re.compile(
 )
 KEY = re.compile(r"^om_[\w-]{1,128}$")
 
+# Only strip links for routing. The original, including the link, goes to Codex.
+URL = re.compile(
+    r"https?://[^\s，。！？、；<>]+?(?=另外这(?:是|个是|份是)|[\s，。！？、；<>]|$)",
+    re.I,
+)
+SEPARATE = re.compile(
+    r"^(?:另(?:外)?(?:一件事|一个项目|一个问题|一个话题)|换个话题|"
+    r"(?:another|separate|different|new) (?:project|topic|request|question))"
+    r"[\s,，.。:：!！-]+(.{3,})$",
+    re.I | re.S,
+)
+BRIEF = re.compile(
+    r"^(?:另外|还有|另有)[，,\s]*(?:这(?:个|份|里)?是|这里有)\s*"
+    r"(?P<subject>[^，。！？、,：:\s]{2,40}?)的(?P<material>[\u4e00-\u9fff]{2,8})"
+    r"[\s，。,:：]+(?P<request>.+)$",
+    re.S,
+)
+DEPENDENT = re.compile(
+    r"刚才|上面|前面|之前|上一|前一个|原来|原稿|补充|纠正|更正|改成|改一下|"
+    r"这个项目|那个项目|同一个|同一份|上次|别做|暂停|先别|不要|"
+    r"完了[吗没]|好了[吗没]|怎么样了|进度如何|到哪了|"
+    r"\b(?:previous|earlier|instead|correction|stop)\b",
+    re.I,
+)
+
+
+def _documents(text):
+    # Ignore share tracking, but keep query parameters that identify the resource.
+    result = []
+    for url in URL.findall(text)[:4]:
+        path, _, query = url.rstrip(".,;!?").split("#", 1)[0].partition("?")
+        params = [
+            p for p in query.split("&") if p and not p.startswith(("from=", "utm_"))
+        ]
+        result.append(key(path, *params))
+    return result
+
+
+def _new_topic(text):
+    """Strong local evidence, independent of classifier availability or turn timing."""
+    body = URL.sub(" ", text).strip(" \t\r\n，。,:：")
+    if DEPENDENT.search(body) or WRITE.search(body):
+        return ""
+    change = SEPARATE.match(body)
+    if change and not (
+        FOLLOW.search(change[1]) or re.match(r"^(?:这个|那个|它)", change[1])
+    ):
+        return _title(change[1])
+    brief = BRIEF.match(body)
+    if brief and re.search(
+        r"做|制作|写|生成|完成|整理|分析|核对|检查|设计|起草|准备|规划|处理|总结|翻译",
+        brief["request"],
+    ):
+        subject = brief["subject"].strip("《》「」“”")
+        if subject and not re.match(r"^(?:这|那|原|当前|同样|本次|你|我)", subject):
+            return _title(subject)
+    return ""
+
 
 def write_target(text):
     """Only serialize overlapping edits/posts, never stats requests about them."""
@@ -268,13 +327,11 @@ class Router:
         self.d.change(b, state, receipts=receipts, routed=True, **changes)
         self.remember(b, receipts)
 
-    def _choose(self, base, b, current, rows):
+    def _choose(self, details, b, current, rows):
         text = b["text"].strip()
         if not b.get("autoRoute") or b.get("plan"):
             return current
         busy = [r for r in rows if r["busy"]]
-        if not busy:
-            return current
         if not text or b.get("files"):
             return "ask" if len(busy) > 1 else current
         if len(busy) > 1 and re.match(
@@ -283,17 +340,29 @@ class Router:
             return "ask"
         if (
             len(text) < 3
-            or len(text) > 1200
+            or len(text) > 4096
             or b.get("editedDM")
             or FOLLOW.search(text)
         ):
             return current
         if WRITE.search(text):
             return "ask" if len(busy) > 1 else current
-        import banzi_inference
+        if topic := _new_topic(text):
+            entry = details[current]
+            recent = entry.get("recent", [])
+            if not recent and not any(r["key"] == current for r in busy):
+                return current
+            docs = set(_documents(text))
+            # Older entries only have the recent previews, without fingerprints.
+            known = entry.get("documents", []) or _documents("\n".join(recent))
+            history = "\n".join([entry["title"], *recent])
+            if docs.intersection(known) or topic.casefold() in history.casefold():
+                return current
+            return "new"
+        if not busy or len(text) > 1200:
+            return current
 
         options = sorted(rows, key=lambda r: (r["key"] != current, not r["busy"]))[:12]
-        details = _data(self.team, base)
         payload = dict(
             text=text,
             current=0,
@@ -366,11 +435,13 @@ class Router:
             if not control:
                 text = (selected or b)["text"]
                 if text.strip():
-                    entry["recent"] = (entry.get("recent", []) + [text.strip()[:140]])[
-                        -2:
-                    ]
+                    preview = banzi_inference.redact(text.strip())[:140]
+                    entry["recent"] = (entry.get("recent", []) + [preview])[-2:]
+                    docs = _documents(text)
+                    if docs:
+                        entry["documents"] = (entry.get("documents", []) + docs)[-4:]
                     if not entry["title"]:
-                        entry["title"] = _title(text)
+                        entry["title"] = _new_topic(text) or _title(text)
             entry["updated"] = time.time()
             updates[_slot(base)] = rows
             if b["via"] == "飞书":
@@ -479,7 +550,7 @@ class Router:
         elif b.get("plan"):
             ident = "" if dm else current
         else:
-            ident = self._choose(base, b, current, rows)
+            ident = self._choose(data, b, current, rows)
         if ident == "ask":
             if not dm:
                 ident = current
@@ -518,7 +589,7 @@ class Router:
                 chat = create(
                     self.team,
                     base,
-                    _title(content if explicit else text),
+                    _title(content) if explicit else _new_topic(text) or _title(text),
                     request=b["id"],
                 )
             except (Rejected, Unknown, OSError, ValueError, KeyError):

@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.45 | 模拟飞书连续收到两件独立工作，核对分开处理和分别回复。覆盖上一件已完成、同一文档重复分享、原消息引用、网页手选对话及重启后重复投递。 |
 | 班子 Banzi 0.2.0-alpha.44 | 模拟飞书私聊，核对 GitHub 链接、指定成员、确认后安装和分配。覆盖版本锁定、同名替换、过期、跨会话确认、限流和不安全路径拒绝。 |
 | 班子 Banzi 0.2.0-alpha.43 | 模拟飞书私聊，验证内推改名确认、随包技能安装与绑定、外部技能导入、同名保护和重复消息处理。另测过期、文件变更、引用旧预览和非班长请求。 |
 | 班子 Banzi 0.2.0-alpha.42 | 在隔离环境检查任务摘要中的进度、日期、隐私遮挡和原记录时间。用模拟数据核对内推预览与技能安装、重名时统一加长成员短 ID、独立对话与班内协作补充。飞书收发使用模拟通道。 |
@@ -59,6 +60,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.45** checks separate Feishu chats and independent replies for new projects, including simultaneous arrivals, completed work, repeated links, quoted replies, manual web selection and duplicate delivery after restart.
 
 **Banzi 0.2.0-alpha.44** covers public GitHub links, pinned revisions, recipient selection and confirmed installation in simulated Feishu chats. Checks include replacement agents, expired or cross-chat confirmations, rate limits and unsafe paths.
 

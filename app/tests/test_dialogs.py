@@ -12,6 +12,11 @@ from native import Rejected
 from tests import test_dispatcher2 as base
 
 
+WINTER = "按上面的建议修改冬季活动材料"
+LINK = "https://docs.example.invalid/wiki/spring?from=share"
+SPRING = "另外这是春季活动的方案 用同样的规格继续做全套"
+
+
 class Dialogs(TestCase):
     setUp = base.DispatcherTest.setUp
     start_dispatcher = base.DispatcherTest.start_dispatcher
@@ -83,6 +88,160 @@ class Dialogs(TestCase):
         self.assertEqual(self.log[-1][0], "turn/steer")
         self.finish(c, "表格")
         self.assertEqual([r["text"] for r in self.sent()], ["收到", "收到", "表格"])
+
+    def check_separate_project(self, c, request, who="A"):
+        with patch("banzi_inference.infer", return_value=None) as infer:
+            self.send(2, request, who=who)
+        children = self.children(c)
+        self.assertEqual(len(children), 1)
+        infer.assert_not_called()
+        child = children[0]
+        self.assertNotEqual(c["thread"], child["thread"])
+        self.assertNotIn("春季活动", str(self.current(c)))
+        self.assertNotIn(LINK, str(self.current(c)))
+        text = self.current(child)["items"][0]["content"][0]["text"]
+        self.assertIn(request, text)
+        self.assertNotIn(WINTER, text)
+        titles = {r["key"]: r["title"] for r in self.d.dialogs.listing(c)}
+        member = self.team.get()["members"]["deputy"]
+        for title in (
+            titles[child["dialog"]],
+            dialogs.codex_name(self.team, member, child),
+        ):
+            self.assertIn("春季活动", title)
+            self.assertNotIn("https", title)
+            self.assertNotIn("from=share", title)
+        self.finish(child, "春季方案已完成")
+        self.assertEqual(self.sent()[-1]["message"], "om_2")
+
+    def test_linked_project_in_same_batch(self):
+        c = self.receive(1, WINTER)
+        self.check_separate_project(c, LINK + " " + SPRING)
+        self.assertEqual(self.current(c)["status"], "inProgress")
+
+    def test_owner_linked_project_while_busy(self):
+        c = self.send(1, WINTER, who="owner")
+        self.check_separate_project(c, LINK + "\n" + SPRING, who="owner")
+        self.assertEqual(self.current(c)["status"], "inProgress")
+        self.finish(c, "冬季材料已修改")
+        self.assertEqual(self.sent()[-1]["message"], "om_1")
+
+    def test_linked_project_after_completion(self):
+        c = self.send(1, WINTER)
+        self.finish(c, "冬季材料已修改")
+        self.start_dispatcher()
+        self.check_separate_project(c, LINK + " " + SPRING)
+        self.assertEqual(len(self.team.mockapi.read(c)["turns"]), 1)
+
+    def test_named_project_without_link(self):
+        c = self.send(1, WINTER)
+        self.check_separate_project(
+            c, "另外这是《春季活动》的资料，按同样规格继续做全套"
+        )
+        self.assertEqual(self.current(c)["status"], "inProgress")
+
+    def test_linked_project_redelivery_after_restart(self):
+        c = self.send(1, WINTER)
+        request = LINK + " " + SPRING
+        self.check_separate_project(c, request)
+        (child,) = self.children(c)
+        before = len(self.log)
+        self.start_dispatcher()
+        self.send(2, request)
+        self.assertEqual(len(self.log), before)
+        self.assertEqual(self.children(c), [child])
+        self.assertEqual(len(self.team.mockapi.read(child)["turns"]), 1)
+        self.finish(c, "冬季材料已修改")
+        self.assertEqual([s["message"] for s in self.sent()[2:]], ["om_2", "om_1"])
+
+    def test_separate_project_without_link_or_inference(self):
+        c = self.send(1, WINTER)
+        with patch("banzi_inference.infer", return_value=None) as infer:
+            self.send(2, "另一个项目，帮我拟一份夏季活动方案")
+        children = self.children(c)
+        self.assertEqual(len(children), 1)
+        infer.assert_not_called()
+        self.assertIn("夏季活动", str(self.current(children[0])))
+        self.assertNotIn("夏季活动", str(self.current(c)))
+
+    def test_same_document_shared_again_keeps_context(self):
+        c = self.send(1, LINK + " 整理这份材料")
+        with patch("banzi_inference.infer", return_value=None):
+            self.send(2, LINK.replace("from=share", "from=copy") + " " + SPRING)
+            self.send(3, LINK + " " + SPRING)
+        self.assertFalse(self.children(c))
+        self.assertEqual(len(self.current(c)["items"]), 3)
+
+    def test_linked_supplement_keeps_context(self):
+        c = self.send(1, WINTER)
+        with patch("banzi_inference.infer", return_value=None):
+            self.send(2, LINK + " 另外这是补充资料，按上面的建议继续修改")
+        self.assertFalse(self.children(c))
+        self.assertIn(LINK, str(self.current(c)))
+
+    def test_same_subject_different_material_keeps_context(self):
+        c = self.send(1, "先做《春季活动》的海报")
+        with patch("banzi_inference.infer", side_effect=AssertionError):
+            self.send(2, LINK + " " + SPRING)
+        self.assertFalse(self.children(c))
+        self.assertEqual(self.log[-1][0], "turn/steer")
+
+    def test_linked_brief_does_not_leak_link_or_credentials(self):
+        for private in ("api_key=example", "Bearer example"):
+            msg = "另一个项目，" + LINK + " " + private + " 先检查接口"
+            self.assertFalse(dialogs._new_topic(msg))
+        c = self.send(1, WINTER)
+        long_link = LINK + "&utm_source=" + "x" * 180
+        self.check_separate_project(c, long_link + " " + SPRING)
+        (child,) = self.children(c)
+        entry = dialogs._data(self.team, c)[child["dialog"]]
+        self.assertNotIn("https", str(entry))
+        self.assertIn("春季活动", entry["recent"][0])
+
+    def test_no_forced_split_for_status_question_or_dependent_message(self):
+        for body in (
+            "另外这是春季活动的资料，做完了吗",
+            "另一个问题，这个怎么改",
+            "另一个项目，按照前一个的格式写方案",
+            "另外这是春季活动的资料，改成按上面说的做",
+            "另外这是春季活动的资料，整理好后发给我",
+        ):
+            with self.subTest(body=body):
+                self.assertFalse(dialogs._new_topic(LINK + " " + body))
+
+    def test_linked_brief_with_no_space_and_distinct_resource_ids(self):
+        c = self.send(1, LINK.split("?")[0] + "?id=1 整理冬季活动资料")
+        self.check_separate_project(c, LINK + "&id=2" + SPRING)
+
+    def test_linked_project_preserves_quoted_thread(self):
+        c = self.send(1, WINTER)
+        (child,) = self.children(self.send(2, "新开个对话，核对排期"))
+        with patch("banzi_inference.infer", side_effect=AssertionError):
+            self.send(3, LINK + " " + SPRING, parent_id="om_1")
+        self.assertEqual(self.children(c), [child])
+        self.assertIn(LINK, str(self.current(c)))
+        self.assertNotIn(LINK, str(self.current(child)))
+
+    def test_linked_project_preserves_manual_web_target(self):
+        c = self.app.owner("deputy")
+        child = dialogs.create(self.team, c, "活动策划")
+        with patch("banzi_inference.infer", side_effect=AssertionError):
+            for i, text in enumerate((WINTER, LINK + " " + SPRING)):
+                self.app.handle(
+                    "owner",
+                    "post",
+                    dict(
+                        mid="deputy",
+                        dialog=child["dialog"],
+                        text=text,
+                        files=[],
+                        id=str(i),
+                    ),
+                )
+                self.pump(c)
+        self.assertEqual(self.children(c), [child])
+        self.assertEqual(len(self.current(child)["items"]), 2)
+        self.assertIn(LINK, str(self.current(child)))
 
     def test_doubt_waits_for_selection_without_resend(self):
         c = self.send(1, "昨日会议")

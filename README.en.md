@@ -97,7 +97,9 @@ If Codex reports that a shared desktop conversation is open in another app, chec
 
 Pick an agent and use the title at the top to switch chats. Select **＋** beside the title to start a new chat. Each chat has its own history and can run independently. Your preferences and the agent’s skills still apply. Selecting a chat manually keeps your web messages in that chat.
 
-In Feishu, send a separate question while the agent is busy. Banzi can open a new chat and return each answer as soon as it is ready. Reply to a specific message to follow up or add a file. You can also say “New chat, draft a weekly report”, “List chats” or “Switch to” followed by the exact title.
+In Feishu, you can ask an agent to revise a winter poster, then share a new brief and say “Another project, draft a spring campaign plan.” Banzi can start a separate chat for the new project even if the first one has finished. The two chats can run in parallel and each answer comes back as soon as it is ready.
+
+Reply to a specific message to follow up or add a file. You can also say “New chat, draft a weekly report”, “List chats” or “Switch to” followed by the exact title.
 
 Automatic routing and referral summaries may use your configured Codex model and quota to process short text excerpts. If routing fails, Banzi continues the current chat or asks which one you meant. Chats share the same browser space. Avoid changing the same draft or publishing the same thing in two chats at once.
 
@@ -114,7 +116,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.44/Banzi-Community-0.2.0-alpha.44.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.45/Banzi-Community-0.2.0-alpha.45.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
