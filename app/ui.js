@@ -681,7 +681,21 @@ function chat(m,v){
    topic=list.value;openFeed()
   };
   dialogs.append(list);
-  if(!selected&&data.role==='owner')dialogs.append(addDialog)
+  if(selected||data.role!=='owner'||row.mine!==true)return;
+  dialogs.append(addDialog);
+  const active=options.find(x=>x.key===topic),tid=active?.codexThread;
+  if(data.demo||typeof tid!=='string'||typeof active.busy!=='boolean'||
+     !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(tid))return;
+  const hint=active.busy?msg('正在回复，请在当前网页或飞书补充。'):msg('在 Codex 打开');
+  const open=button('↗',()=>{
+   // Ignore an old menu after a user, dialog, or server binding changed.
+   if(v!==version||selected||data.role!=='owner'||active.busy||active.key!==topic||
+      !dialogs.contains(open)||(row.ownerChatKey||'')!==ownerKey)return;
+   location.assign('codex://threads/'+tid)
+  },'minor open-codex');
+  open.disabled=active.busy;
+  display(open,hint,'title');display(open,hint,'aria-label');
+  dialogs.append(open)
  }
  function menu(){
   const selectedRow=entries.find(x=>x.key===selected);
@@ -1026,6 +1040,7 @@ function chat(m,v){
    if(auto&&epoch===generation&&v===version){
     webPending=draft.req;webUntil=Date.now()+60000
    }
+   if(!auto&&v===version&&epoch===generation&&dialogs.querySelector('.open-codex'))users(true);
    draw();await update(true)
   }finally{
    draft.sending=false;
@@ -1076,7 +1091,7 @@ function chat(m,v){
  function loop(){
   if(v!==version)return;
   update();
-  if(webPending&&Date.now()<webUntil)users();
+  if((webPending&&Date.now()<webUntil)||dialogs.querySelector('.open-codex')?.disabled)users();
   setTimeout(loop,2800)
  }
  setTimeout(loop,2800);

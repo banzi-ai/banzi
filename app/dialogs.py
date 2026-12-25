@@ -153,6 +153,8 @@ def create(team, base, title="", *, request=None):
             thread=tid, title=title, updated=time.time(), nativeTitle=title
         )
         team.s.put(_slot(base), data)
+        if base.get("uid") == "owner" and getattr(team, "local_sidebar", None):
+            team.local_sidebar.wake.set()
     return target
 
 
@@ -267,7 +269,7 @@ class Router:
         self.team = dispatcher.team
         self.s = dispatcher.s
 
-    def listing(self, base):
+    def listing(self, base, *, local=None):
         with self.s.lock:
             live = {
                 v[1]
@@ -276,7 +278,7 @@ class Router:
             }
             data = _data(self.team, base)
         titles = _titles(data)
-        return sorted(
+        items = sorted(
             [
                 dict(
                     key=k,
@@ -288,6 +290,13 @@ class Router:
             ],
             key=lambda r: -r["updated"],
         )
+        if local and base.get("uid") == "owner":
+            for item in items:
+                ident = item["key"]
+                if tid := local.link(_chat(base, ident, data[ident])):
+                    item["codexThread"] = tid
+                    item["busy"] |= tid in self.team.api.writers
+        return items
 
     def web_state(self, base):
         return self.s.get("web:" + _slot(base), {})

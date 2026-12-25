@@ -1163,6 +1163,7 @@ class Team:
         self.lock = self.s.lock
         self.api = api or Native(self.root)
         self.mockapi = api
+        self.local_sidebar = None
         self.visitors = {}
         self.ego = ego
         self.avatars = load(BASE / "avatars.json")
@@ -1502,6 +1503,8 @@ class Team:
         ensure(check.get("name") == m["name"], "对话名称需核对")
         m["ready"] = True
         self.save(t)
+        if self.local_sidebar:
+            self.local_sidebar.wake.set()
         if not settings.desktop() and self.ego is space and not self.mockapi:
             from space_guard import remember_new
             remember_new(self, m["id"])
@@ -1639,6 +1642,8 @@ class Team:
                     self.s.put("desktop-proof:" + cid, proof)
                     api.profile["desktopProof"] = proof
             self.sidebar([cid])
+        elif owner and self.local_sidebar and m.get("ready"):
+            self.local_sidebar.wake.set()
         return c
 
     def sidebar(self, channels):

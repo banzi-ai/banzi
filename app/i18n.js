@@ -214,6 +214,8 @@ const enText = Object.freeze({
   "原对话": "Original chat",
   "切换对话": "Switch chats",
   "正在回复…": "Replying…",
+  "在 Codex 打开": "Open in Codex",
+  "正在回复，请在当前网页或飞书补充。": "Reply in progress. Add details here or in Feishu.",
   "已在另一段对话中处理，可点标题查看。": "This is being handled in another chat. Select its title to view it.",
   "招聘中…": "Hiring…",
   "选择类型": "Agent type",

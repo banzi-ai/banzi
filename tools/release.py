@@ -29,7 +29,7 @@ launch.py login.py manager.mjs messages.py native.py operations.py package-lock.
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
 skill_api.py skill_api_tool.py provider_config.py updater.py update_source.py space_guard.py space_guard.mjs space_service.py
 """.split()
-APP_FILES.extend(["dialogs.py", "referral.py", "banzi_inference.py", "help_updates.py"])
+APP_FILES.extend(["dialogs.py", "referral.py", "banzi_inference.py", "help_updates.py", "local_sidebar.py"])
 APP_FILES.extend(f"avatars/{i:02d}.png" for i in range(1, 65))
 MANIFEST.extend(f"app/{name}" for name in APP_FILES)
 
@@ -39,7 +39,7 @@ REPO_ONLY = """
 tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
-__init__.py test_dialogs.py test_banzi_inference.py test_referral.py
+__init__.py test_dialogs.py test_banzi_inference.py test_referral.py test_local_sidebar.py
 test_referral_install.py test_portable.py
 test_space_guard.py test_space_service.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs

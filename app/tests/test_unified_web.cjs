@@ -7,8 +7,8 @@ const src=['i18n.js','ui.js'].map(f=>fs.readFileSync(path.join(__dirname,'..',f)
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const image={name:'',type:'image/png',size:100};
 const pdf={name:'文档.pdf',type:'application/pdf',size:30};
-async function fixture(upload,post,{desktop=true,management=false}={}){
- const requests=[],events=[],posts=[],checks=[];
+async function fixture(upload,post,{desktop=true,management=false,conversations,language='zh'}={}){
+ const requests=[],events=[],posts=[],checks=[],opened=[],polls=[];
  let next=0;
  class Node{
   constructor(tag){
@@ -43,7 +43,7 @@ async function fixture(upload,post,{desktop=true,management=false}={}){
   const role=token==='legacy-admin'?'management':token==='legacy-owner'||token==='new-owner'?'owner':null;
   if(url==='/api/check'){
    checks.push(token);
-   return response({role,desktop,language:'zh'})
+   return response({role,desktop,language})
   }
   if(url==='/api/members'){
    const rows=['a','b'].map(id=>({id,name:id,avatar:'01',kind:'牛',role:'测试',duty:'测试',business:[],
@@ -61,9 +61,10 @@ async function fixture(upload,post,{desktop=true,management=false}={}){
    const fail=await post?.();
    if(fail)return response({error:fail},false)
   }
+  if(url==='/api/conversations'&&conversations)return response({items:conversations});
   return response({items:url==='/api/conversations'?[{key:'',name:'本人',mine:true},{key:'x',name:'只读',mine:false}]:[]})
  };
- const ctx={document,fetch,setTimeout(){},clearTimeout(){},navigator:{language:'zh'},
+ const ctx={document,fetch,setTimeout(fn,delay){if(delay===2800)polls.push(fn)},clearTimeout(){},navigator:{language},location:{assign:url=>opened.push(url)},
   sessionStorage:management?{manager:'legacy-admin'}:{},
   localStorage:{getItem:k=>({banzi:'legacy-owner','banzi.community.token':'new-owner'})[k]},
   createImageBitmap:async()=>({width:35,height:70,close(){}}),crypto:{randomUUID:()=>String(++next)},
@@ -82,8 +83,61 @@ async function fixture(upload,post,{desktop=true,management=false}={}){
   await Promise.all(events.map(fn=>fn(e)));
   return blocked
  };
- return {requests,posts,events,paste,input,chips,send,find,work,dialog,notice,document,Node,openChat:ctx.openChat,nodes,checks}
+ return {requests,posts,events,paste,input,chips,send,find,work,dialog,notice,document,Node,openChat:ctx.openChat,nodes,checks,opened,polls}
 }
+const threadId=c=>[8,4,4,4,12].map(n=>c.repeat(n)).join('-');
+test('Codex shortcut follows only the current owner dialog and cannot fire from a stale menu',async()=>{
+ const main=threadId('a'),child=threadId('b');
+ const conversations=[
+  {key:'',name:'Owner',mine:true,ownerChatKey:'owner',dialogs:[
+   {key:'',title:'Main',busy:false,codexThread:main},
+   {key:'extra',title:'Another',busy:false,codexThread:child}
+  ]},
+  {key:'x',name:'Guest',mine:false,dialogs:[{key:'',busy:false,codexThread:threadId('c')}]}
+ ];
+ const f=await fixture(null,null,{desktop:false,conversations});
+ const shortcut=()=>f.work.querySelector('.open-codex');
+ const original=shortcut();
+ assert.equal(original.attrs['aria-label'],'在 Codex 打开');
+ assert.deepEqual(f.opened,[]);
+ await original.onclick();
+ const menu=f.work.querySelector('.dialog-list');
+ menu.value='extra';menu.onchange();await tick();
+ await original.onclick();
+ assert.deepEqual(f.opened,['codex://threads/'+main]);
+ const current=shortcut();
+ await current.onclick();
+ const person=f.find('select');
+ person.value='x';person.onchange();await tick();
+ assert.equal(shortcut(),undefined);
+ await current.onclick();
+ assert.deepEqual(f.opened,['codex://threads/'+main,'codex://threads/'+child]);
+ assert.equal(f.posts.length,0)
+});
+test('Codex shortcut rejects missing or malformed targets and disables active chats',async()=>{
+ const item={key:'',title:'Chat',busy:false};
+ const conversations=[{key:'',name:'Owner',mine:true,dialogs:[item]}];
+ for(const id of [undefined,threadId('g'),threadId('a')+'/else',threadId('b')+'?x',[],42]){
+  item.codexThread=id;
+  const f=await fixture(null,null,{desktop:false,conversations});
+  assert.equal(f.work.querySelector('.open-codex'),undefined)
+ }
+ item.codexThread=threadId('a');item.busy=true;
+ const f=await fixture(null,null,{desktop:false,conversations,language:'en'});
+ const busy=f.work.querySelector('.open-codex');
+ assert.equal(busy.disabled,true);
+ assert.match(busy.title,/Add details here or in Feishu/);
+ await busy.onclick();
+ conversations[0].dialogs=[{...item,busy:false}];
+ f.polls.shift()();await tick();
+ assert.deepEqual(f.opened,[]);
+ const ready=f.work.querySelector('.open-codex');
+ assert.equal(ready.disabled,false);
+ assert.equal(ready.title,'Open in Codex');
+ await ready.onclick();
+ assert.deepEqual(f.opened,['codex://threads/'+item.codexThread]);
+ assert.equal(f.posts.length,0)
+});
 test('an upgraded owner keeps the original login and can still send from the web without pairing',async()=>{
  const f=await fixture();
  assert.deepEqual(f.checks,['','legacy-owner']);

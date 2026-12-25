@@ -386,6 +386,7 @@ class _Connection:
         self._history = threading.local()
         self.executable = None
         self.wait = {}
+        self._watch_waiter = None
         self.proc = None
         self.closing = None
         self.resumed = None
@@ -424,12 +425,27 @@ class _Connection:
 
     def _notice(self, p, o):
         method = o.get("method")
+        if method == "thread/status/changed":
+            # Idle is a reason to check, never proof that our turn ended.
+            params = o.get("params")
+            if isinstance(params, dict) and isinstance(params.get("status"), dict):
+                with self.lock:
+                    if (self.proc is p and self.resumed
+                            and self.resumed == params.get("threadId")
+                            and params["status"].get("type") in ("idle", "systemError", "notLoaded")):
+                        self.wake.set()
+            return
         if method not in ("turn/started", "turn/completed"):
             return
         params = o.get("params")
         if not isinstance(params, dict) or not isinstance(params.get("turn"), dict):
             return
-        turn = params["turn"].get("id")
+        item = params["turn"]
+        if (method == "turn/completed" and "status" in item
+                and (item["status"] not in ("completed", "failed", "interrupted")
+                     or in_progress(item))):
+            return
+        turn = item.get("id")
         with self.lock:
             if not (
                 self.proc is p
@@ -443,6 +459,10 @@ class _Connection:
                 self.started, self.completed = turn, None
             elif self.started in (None, turn):
                 self.completed = turn
+                # A watcher blocked on its own read holds the per-thread gate.
+                # Wake only that probe, never a send, steer or delivery receipt.
+                if self._watch_waiter is not None and self.confirmed(self.resumed):
+                    self._watch_waiter.put(None)
                 self.wake.set()
 
     def confirmed(self, tid):
@@ -712,13 +732,15 @@ class _Connection:
         self.wake.set()
 
     @contextmanager
-    def history_process(self, process=None):
+    def history_process(self, process=None, *, watching=False):
         # Pin only this caller. The general reader can also serve unrelated
         # requests while delivery polls use a short page.
         self._history.process = process
+        self._history.watching = watching
         try:
             yield
         finally:
+            del self._history.watching
             del self._history.process
 
     def call(self, method, **params):
@@ -739,7 +761,13 @@ class _Connection:
                 if method == "thread/read" and hasattr(self._history, "process"):
                     self._history.process = proc
                 uid = uuid.uuid4().hex
-                self.wait[uid] = q = Queue()
+                q = Queue()
+                if (getattr(self._history, "watching", False)
+                        and method in ("thread/read", "thread/turns/list")):
+                    if self.confirmed(params.get("threadId")):
+                        raise Unknown("Writer finished")
+                    self._watch_waiter = q
+                self.wait[uid] = q
         try:
             self._write(proc, dict(id=uid, method=method, params=params))
             try:
@@ -779,6 +807,8 @@ class _Connection:
             return o["result"]
         finally:
             with self.lock:
+                if self._watch_waiter is q:
+                    self._watch_waiter = None
                 self.wait.pop(uid, None)
 
     def rows(self, method, **args):
@@ -1230,8 +1260,11 @@ class Native:
 
     def _release(self, tid, api):
         if self.writers.get(tid) is api:
-            del self.writers[tid]
-            api.close()
+            # Keep the desktop shortcut disabled until our child drops its lock.
+            try:
+                api.close()
+            finally:
+                del self.writers[tid]
 
     def _finished(self, api, t):
         if t["status"]["type"] not in ("idle", "systemError", "notLoaded"):
@@ -1475,6 +1508,67 @@ class Native:
             return False
         return state == "notLoaded" or (state == "active") == in_progress(turns[0])
 
+    def _writer_finished(self, c, api):
+        """Check the pinned writer, even when reading all items would time out."""
+        meta = api.read(c, False)
+        state = meta["status"]["type"]
+        if state == "active":
+            return False
+        if (state == "idle" and type(meta.get("updatedAt")) is int and api.turn
+                and api.resumed == c["thread"] and not api.pending_client
+                and api.started in (None, api.turn)):
+            headers = self._writer_headers(api, c["thread"])
+            if (headers and headers[0]["id"] == api.turn
+                    and type(headers[0].get("completedAt")) is int and headers[0]["completedAt"] > 0):
+                # A partial history or a page for an earlier turn cannot
+                # release a writer. Recheck scope and idle status after paging.
+                latest = api.read(c, False)
+                return (latest["status"]["type"] == "idle"
+                        and latest.get("updatedAt") == meta["updatedAt"]
+                        and api.started in (None, api.turn)
+                        and self._finished(api, dict(latest, turns=headers[::-1])))
+        # Older servers, long pagination and lost start receipts still need a
+        # full read (including the original client ID for uncertain sends).
+        return self._finished(api, api.read(c))
+
+    @staticmethod
+    def _writer_headers(api, tid):
+        """Return all turn headers, newest first, at one persisted revision."""
+        cursor = revision = None
+        rows, seen, cursors = [], set(), set()
+        for _ in range(5):
+            try:
+                page = api.call("thread/turns/list", threadId=tid, cursor=cursor,
+                                limit=100, sortDirection="desc", itemsView="notLoaded")
+            except Busy:
+                raise
+            except Rejected:
+                return None
+            data = page.get("data") if isinstance(page, dict) else None
+            if (not isinstance(data, list) or not 1 <= len(data) <= 100
+                    or "nextCursor" not in page or not isinstance(page.get("itemsRevision"), str)
+                    or not page["itemsRevision"]):
+                return None
+            if revision and page["itemsRevision"] != revision:
+                raise Busy()
+            revision = page["itemsRevision"]
+            for row in data:
+                if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
+                        or not row["id"] or row["id"] in seen
+                        or row.get("itemsView") != "notLoaded" or row.get("items") != []):
+                    return None
+                if row.get("status") not in ("completed", "failed", "interrupted"):
+                    raise Busy()
+                seen.add(row["id"])
+                rows.append(row)
+            cursor = page["nextCursor"]
+            if cursor is None:
+                return rows
+            if not isinstance(cursor, str) or not cursor or cursor in cursors:
+                return None
+            cursors.add(cursor)
+        return None
+
     def _watch(self, c, api):
         # Delivery, revocation and the message queue may stop polling independently.
         tid = c["thread"]
@@ -1491,8 +1585,9 @@ class Native:
                     self._release(tid, api)
                     return
                 try:
-                    status = api.read(c, False)["status"]["type"]
-                    if status != "active" and self._finished(api, api.read(c)):
+                    with api.history_process(proc, watching=True):
+                        done = self._writer_finished(c, api)
+                    if done and api.proc is proc:
                         self._release(tid, api)
                         return
                 except (

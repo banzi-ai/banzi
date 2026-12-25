@@ -451,7 +451,9 @@ class App:
             if len(rows) > 1:
                 self.f.request_names(mid, t["apps"].get(mid))
             for base, row in rows.values():
-                row["dialogs"] = self.d.dialogs.listing(base)
+                local = (getattr(team, "local_sidebar", None)
+                         if row.get("mine") and not self.demo and not self.desktop else None)
+                row["dialogs"] = self.d.dialogs.listing(base, local=local)
             active = self.d.dialogs.web_state(rows[""][0])
             return dict(items=[row for _, row in rows.values()], **active)
         selection = x.get("conversation", "")

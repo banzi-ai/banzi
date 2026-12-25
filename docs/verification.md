@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.46 | 核验本机 Codex 的分区和项目、原对话接续、网页入口与班友隔离。Windows 上使用真实 Codex 进程和模拟回复，未验证 Mac 桌面显示。 |
 | 班子 Banzi 0.2.0-alpha.45 | 模拟飞书连续收到两件独立工作，核对分开处理和分别回复。覆盖上一件已完成、同一文档重复分享、原消息引用、网页手选对话及重启后重复投递。 |
 | 班子 Banzi 0.2.0-alpha.44 | 模拟飞书私聊，核对 GitHub 链接、指定成员、确认后安装和分配。覆盖版本锁定、同名替换、过期、跨会话确认、限流和不安全路径拒绝。 |
 | 班子 Banzi 0.2.0-alpha.43 | 模拟飞书私聊，验证内推改名确认、随包技能安装与绑定、外部技能导入、同名保护和重复消息处理。另测过期、文件变更、引用旧预览和非班长请求。 |
@@ -60,6 +61,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.46** checks local Codex projects, sections, web shortcuts and original chat handoff using real Windows Codex processes with simulated replies. Mac desktop display remains unverified.
 
 **Banzi 0.2.0-alpha.45** checks separate Feishu chats and independent replies for new projects, including simultaneous arrivals, completed work, repeated links, quoted replies, manual web selection and duplicate delivery after restart.
 

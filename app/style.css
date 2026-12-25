@@ -18,8 +18,9 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .dialog-bar{min-width:0;gap:6px}
 .dialog-list{width:auto;max-width:17em;min-width:0;color:var(--sea);font-size:14px;font-weight:600;text-overflow:ellipsis;background:#f5f8f5;border-color:transparent;padding:7px 10px}
 .dialog-list:hover,.conversation-picker select:hover{border-color:#cde4d9}
-.new-dialog{flex:none;display:grid;place-items:center;width:36px;height:36px;padding:0;font-size:20px;line-height:1}
-.new-dialog:hover{background:var(--mint)}
+.new-dialog,.open-codex{flex:none;display:grid;place-items:center;width:36px;height:36px;padding:0;font-size:20px;line-height:1}
+.new-dialog:hover,.open-codex:enabled:hover{background:var(--mint)}
+.open-codex{font-size:18px}
 .conversation-picker{gap:10px;min-width:0}
 .conversation-picker small{white-space:nowrap}
 .user-tabs{background:#f1f5f1;border-radius:12px;padding:4px;gap:2px;min-width:0}

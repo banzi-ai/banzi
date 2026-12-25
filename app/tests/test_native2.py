@@ -1213,6 +1213,130 @@ class WriterLifecycleTests(unittest.TestCase):
                 api.close.assert_called_once_with()
                 self.assertNotIn(self.chat["thread"], self.client.writers)
 
+    def test_idle_notification_wakes_but_never_proves_completion(self):
+        api = self.writer()
+        tid = self.chat["thread"]
+        for process, thread, status in (
+            (Mock(), tid, "idle"), (api.proc, "other", "idle"),
+            (api.proc, tid, "active"), (api.proc, tid, "unknown"),
+        ):
+            api._notice(process, dict(method="thread/status/changed",
+                                      params=dict(threadId=thread, status=dict(type=status))))
+        api.wake.set.assert_not_called()
+        api._notice(api.proc, dict(method="thread/status/changed",
+                                   params=dict(threadId=tid, status=dict(type="idle"))))
+        api.wake.set.assert_called_once()
+        self.assertFalse(api.confirmed(tid))
+        self.watch(api, None, lambda: self.client.writers.pop(tid))
+        api.close.assert_not_called()
+
+    def test_matching_completion_wakes_only_the_watcher_read(self):
+        api = self.writer()
+        del api.read
+        api.start = Mock()
+        tid = self.chat["thread"]
+        api.wait["send"] = submit = native.Queue()
+
+        def write(p, request):
+            self.assertEqual(request["method"], "thread/read")
+            waiter = api.wait[request["id"]]
+            for turn in ("older", "first"):
+                self.assertTrue(waiter.empty())
+                api._notice(p, dict(method="turn/completed",
+                                    params=dict(threadId=tid, turn=dict(id=turn))))
+            # No RPC response arrives. Do not block for the transport timeout.
+            self.assertFalse(waiter.empty())
+            self.assertTrue(submit.empty())
+
+        api._write = Mock(side_effect=write)
+        with patch.object(native.settings, "desktop", return_value=True):
+            self.watch(api, None, None)
+        api.start.assert_not_called()
+        api.close.assert_called_once_with()
+        self.assertEqual(list(api.wait), ["send"])
+
+    def test_lost_completion_on_long_history_uses_verified_headers(self):
+        api = self.writer()
+        idle = dict(status=dict(type="idle"), updatedAt=61)
+        api.read.side_effect = lambda c, full=True: (
+            self.fail("Full history unavailable") if full else idle
+        )
+        header = dict(id="first", status="completed", completedAt=61,
+                      itemsView="notLoaded", items=[])
+        api.call = Mock(side_effect=[
+            dict(itemsRevision="rev", data=[header], nextCursor="next"),
+            dict(itemsRevision="rev", data=[dict(header, id="older")], nextCursor=None),
+        ])
+        self.watch(api, None)
+        api.close.assert_called_once_with()
+        self.assertEqual(len(api.read.call_args_list), 2)
+        self.assertEqual(len(api.call.call_args_list), 2)
+        for call, cursor in zip(api.call.call_args_list, [None, "next"]):
+            self.assertEqual(call.args, ("thread/turns/list",))
+            self.assertEqual(call.kwargs, dict(threadId="thread-1", itemsView="notLoaded",
+                             sortDirection="desc", cursor=cursor, limit=100))
+
+    def test_incomplete_or_conflicting_headers_cannot_release_writer(self):
+        header = dict(id="first", status="completed", completedAt=61,
+                      itemsView="notLoaded", items=[])
+        page = dict(itemsRevision="r", data=[header], nextCursor=None)
+        idle = dict(status=dict(type="idle"), updatedAt=61)
+        for responses, after in (
+            ([dict(page, data=[dict(header, id="older")])], idle),
+            ([dict(page, data=[dict(header, status="inProgress")])], idle),
+            ([dict(page, data=[dict(header, completedAt=None)])], idle),
+            ([dict(page, nextCursor="a"), dict(page, itemsRevision="new")], idle),
+            ([dict(page, nextCursor="a"), native.Unknown()], idle),
+            ([page], dict(idle, updatedAt=62)),
+            ([page], dict(idle, status=dict(type="active"))),
+        ):
+            with self.subTest(responses=responses, after=after):
+                api = self.writer()
+                replies = iter([idle, after])
+
+                def read(c, full=True):
+                    if full:
+                        raise native.Unknown()
+                    return next(replies)
+
+                api.read.side_effect = read
+                api.call = Mock(side_effect=responses)
+                self.watch(api, None, lambda: self.client.writers.pop("thread-1"))
+                api.close.assert_not_called()
+
+    def test_old_server_and_unconfirmed_start_still_need_full_history(self):
+        for pending in (True, False):
+            with self.subTest(pending=pending):
+                api = self.writer()
+                if pending:
+                    api.turn = None
+                    api.pending_client = "client"
+                api.call = Mock(side_effect=native.Rejected("unsupported"))
+                idle = dict(status=dict(type="idle"), updatedAt=62)
+                turn = dict(id="first", status="completed", completedAt=61,
+                            items=[dict(type="userMessage", clientId="client")])
+                api.read.side_effect = [idle, dict(idle, turns=[turn])]
+                self.watch(api, None)
+                self.assertEqual(api.call.call_count, int(not pending))
+                api.read.assert_called_with(self.chat)
+                api.close.assert_called_once_with()
+
+    def test_probe_cannot_reconnect_after_scope_check(self):
+        api = self.writer()
+        api.start = Mock()
+
+        def changed(*args):
+            api.proc = Mock()
+            api.proc.poll.return_value = None
+            return dict(status=dict(type="idle"), updatedAt=61)
+
+        api.read.side_effect = changed
+        api._write = Mock()
+        self.watch(api, None, lambda: self.client.writers.pop("thread-1"))
+        api.start.assert_not_called()
+        api._write.assert_not_called()
+        api.close.assert_not_called()
+
     def test_only_the_current_process_thread_and_turn_can_signal_completion(self):
         api = self.writer()
         tid = self.chat["thread"]
@@ -1224,6 +1348,9 @@ class WriterLifecycleTests(unittest.TestCase):
             api.proc, dict(done, params=dict(threadId="other", turn=dict(id="first")))
         )
         api._notice(api.proc, dict(done, params=dict(threadId=tid, turn=None)))
+        api._notice(api.proc, dict(done, params=dict(
+            threadId=tid, turn=dict(id="first", status="inProgress")
+        )))
         self.assertFalse(api.confirmed(tid))
         api._notice(api.proc, done)
         self.assertTrue(api.confirmed(tid))

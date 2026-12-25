@@ -91,7 +91,9 @@ Ask Old Ox to “Write a report-check skill to verify weekly totals.” Written 
 
 Select an agent in Chats to review a teammate’s conversation in read-only mode. You can paste or drop files in your own chat. The work log shows recent entries first and supports date, agent, requester and type filters. At startup and each day the standalone service checks prior work and delivery states, including a weekly check on Mondays. Local review suggestions preserve existing reviews, with no scheduled model calls or outgoing messages. Original desktop installations retain their existing review schedules.
 
-If Codex reports that a shared desktop conversation is open in another app, check whether Banzi is still working on that turn. Send follow-ups through your own web chat or the original Feishu chat if connected. Banzi releases the conversation when it confirms the turn has ended. Select **Retry** in Codex to continue in the original thread.
+When you use your local Codex login, Banzi checks your owner chats on startup and after a chat is created. On supported Codex versions, it assigns the Banzi section and the Owner project, preserving existing custom groups. If a chat is missing from the sidebar, select your own conversation in the Banzi web app and click **↗ Open in Codex**. This shortcut appears only for your verified local chats.
+
+If Codex says the chat is open in another app, check whether Banzi is still working on that turn. Send follow-ups in the original web or Feishu chat. Once Banzi confirms the turn has ended and releases the chat, select **Retry** in Codex to continue in the same thread without creating a branch.
 
 ### Chat about several things at once
 
@@ -116,7 +118,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.45/Banzi-Community-0.2.0-alpha.45.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.46/Banzi-Community-0.2.0-alpha.46.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
