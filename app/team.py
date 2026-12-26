@@ -378,6 +378,130 @@ def sender_context(store, t, c):
     return result
 
 
+def _helper_source(t, c, *, read_only=False):
+    """Find a unique verified origin. A DM delegation only allows the read connector."""
+    uid, mid = c["uid"], c["member"]
+    if c.get("group"):
+        room = group_record(t, uid)
+        if not room or room["member"] == mid:
+            return None
+        origin = room["member"]
+        sender = uid
+    else:
+        person = t.get("people", {}).get(uid, {})
+        if (not read_only or uid == "owner" or person.get("group")
+                or mid in person or c.get("group") is not None):
+            return None
+        # Never synthesize a contact for a different bot, or choose among
+        # multiple app identities. An active request must still prove this link.
+        matches = [(k,v) for k,v in person.items() if k in t.get("apps", {})
+                   and isinstance(v,str) and re.fullmatch(r"ou_[\w-]{1,128}",v)]
+        if len(matches) != 1:
+            return None
+        origin, sender = matches[0]
+    src = t["chats"].get(uid + ":" + origin)
+    if (not src or src.get("cid") != uid + ":" + origin or src.get("uid") != uid
+            or src.get("member") != origin or recipient_id(t, src) != sender
+            or uid in t.get("owners", ()) or c["cid"] != uid + ":" + mid
+            or src.get("group") != c.get("group") or t["chats"].get(c["cid"]) != c):
+        return None
+    for chat in (src, c):
+        member = t["members"].get(chat["member"], {})
+        if (not chat.get("thread") or not chat.get("verifiedProfile")
+                or chat["cid"] in t["revoked"] or not member.get("ready")
+                or member.get("retired") or member.get("id") != chat["member"]
+                or not t["apps"].get(chat["member"], {}).get("version")):
+            return None
+    return src
+
+
+def connector_member(t, c, *, read_only=False):
+    return (_helper_source(t, c, read_only=read_only) or c)["member"]
+
+
+def connector_recipient(t, c, *, read_only=False):
+    # This identifier is only for tool bindings. It is never a Feishu recipient.
+    src = _helper_source(t, c, read_only=read_only)
+    if src is None:
+        return recipient_id(t, c)
+    return key("room-help" if c.get("group") else "direct-read-help",
+               src["cid"], src["thread"], src["verifiedProfile"], c["cid"],
+               t["apps"][src["member"]]["version"], recipient_id(t, src))
+
+
+def help_scope(chat):
+    return key("help-v1", chat["cid"], chat["thread"], chat.get("project"), chat.get("verifiedProfile"))
+
+
+def request_slot(c):
+    return ("group-turn:" if c.get("group") else "direct-read-turn:") + c["cid"]
+
+
+def parent_context(store, t, src, parent):
+    ensure(parent and store.get(request_slot(src)) == parent)
+    if src.get("group"):
+        return sender_context(store, t, src)
+    job = store.get(parent) or {}
+    o = job.get("origin") or {}
+    ensure(src["uid"] != "owner" and job.get("via") == "飞书" and job.get("cid") == src["cid"]
+           and job.get("status") in ("提交中", "已提交", "插话", "核实中")
+           and job.get("baseThread") == src["thread"] and "group" not in o and "groupProof" not in o
+           and o.get("version") == t["apps"][src["member"]]["version"]
+           and o.get("person") == src["uid"] and o.get("from") == recipient_id(t, src)
+           and o.get("chat") and o.get("message") and o["message"] == job.get("request")
+           and parent == job.get("id") == "msg:" + key(src["cid"], "飞书", o["message"]))
+    if job.get("dialog"):
+        import dialogs
+        entry = (store.get(dialogs._slot(src)) or {}).get(job["dialog"])
+        ensure(entry and entry.get("thread") == job["thread"] != src["thread"])
+    else:
+        ensure(job["thread"] == src["thread"])
+    context = {"from": o["from"]}
+    if o.get("at"):
+        context.update({k:o[k] for k in ("chat","message","at")})
+    return context
+
+
+def connector_context(store, t, c, *, read_only=False):
+    """Only a live verified request and its running child can use delegated tools."""
+    src = _helper_source(t, c, read_only=read_only)
+    if src is None:
+        return sender_context(store, t, c)
+    import dialogs
+
+    parent = store.get(request_slot(src))
+    context = parent_context(store, t, src, parent)
+    index = store.get("group-assist:" + c["cid"])
+    ensure(parent and index and isinstance(index, dict))
+    verified = False
+    for rid, expected_parent in index.items():
+        b = store.get(rid)
+        if not b or b.get("status") not in ("提交中", "已提交", "插话", "核实中"):
+            continue
+        # Concurrent child dialogs share one isolated workspace. Do not let
+        # a still-running child adopt another group speaker's authorization.
+        ensure(expected_parent == parent)
+        ref = b.get("help") or {}
+        if (b.get("via") != "协作" or b.get("id") != rid or b.get("cid") != c["cid"]
+                or not ref.get("separate") or ref.get("sourceTurn") != parent
+                or ref.get("targetVersion") != t["apps"][c["member"]]["version"]
+                or ref.get("source") != src["cid"] or ref.get("scope") != help_scope(src)
+                or ref.get("destination") != help_scope(c) or not b.get("dialog")
+                or b.get("baseThread") != c["thread"] or not b.get("thread")
+                or b["thread"] == c["thread"] or not isinstance(ref.get("tag"), str)
+                or rid != "msg:" + key("协作", ref["scope"], ref["tag"].lower())):
+            continue
+        entry = (store.get(dialogs._help_slot(c)) or {}).get(b["dialog"])
+        expected = dict(dialog=b["dialog"], thread=b["thread"])
+        if (entry and entry.get("binding") == dialogs._binding(c)
+                and entry.get("request") == rid and entry.get("thread") == b["thread"]
+                and store.get(dialogs._reservation(rid)) == expected
+                and store.get(request_slot(src)) == parent):
+            verified = True
+    ensure(verified, "No active collaboration")
+    return context
+
+
 def allowed(root, f):
     base = root.resolve()
     p = Path(f)

@@ -14,7 +14,9 @@ from unittest.mock import Mock, patch
 import extensions
 import installed_skills
 import isolation
+import messages
 import native
+import scoped_browser
 import settings
 import team
 import update_source
@@ -77,7 +79,7 @@ class ConnectorParity(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.check_install(root, payload)
 
-    def test_fresh_install_pinned_skill_first_dm_and_read_only_page(self):
+    def _pinned_skill(self, *, metrics=False):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         home, root = tmp / "home", tmp / "state"
         self.enterContext(patch.object(Path, "home", return_value=home))
@@ -102,8 +104,23 @@ class ConnectorParity(unittest.TestCase):
         )
         payload = {
             "sites.json": json.dumps(policy).encode(),
+            "read-sites.json": json.dumps(dict(
+                version=1, skill=slug, reports=[
+                    dict(url="https://view.example.org/summary", numberKeys=["refid"]),
+                    dict(url=site + "/report", numberKeys=[]),
+                ],
+            )).encode(),
             "ops.py": b"def operations(s): return {}",
         }
+        if metrics:
+            payload["metric_tool.py"] = b"NAMES = ['sample_report']"
+            payload["shared_read.py"] = (
+                b"from types import SimpleNamespace\n"
+                b"client = SimpleNamespace(valid=lambda op, args: op=='sample_report' and not args)\n"
+                b"def needs_runtime(member): return 'fixture' in member['business']\n"
+                b"def fingerprints(): return {'sample': 'v1'}\n"
+                b"def query(grant, op, args): return {'rows': 3}\n"
+            )
         for name, data in payload.items():
             (api / name).write_bytes(data)
         files = {k: hashlib.sha256(v).hexdigest() for k, v in payload.items()}
@@ -126,6 +143,11 @@ class ConnectorParity(unittest.TestCase):
         self.assertTrue(extensions.enabled(t))
         self.assertEqual(t.available_skills()[str(skill)], slug)
         self.assertEqual(t.assigned_skill(skill), str(skill))
+        return t, skill, site, pin
+
+    def test_fresh_install_pinned_skill_first_dm_and_read_only_page(self):
+        t, skill, site, pin = self._pinned_skill()
+        root, slug, api = t.root, skill.parent.name, skill.parent / ".local-api"
         (t.s.root / "banzi-pages.json").write_text(
             json.dumps(
                 {slug: {"weekly": {"url": site + "/team", "selector": "#orders"}}}
@@ -200,3 +222,287 @@ class ConnectorParity(unittest.TestCase):
         pin.write_bytes(b"changed")
         self.assertFalse(installed_skills.enabled())
         self.assertFalse(extensions.enabled(t))
+
+    def test_dm_help_without_target_identity_only_reads_for_the_live_source(self):
+        from bridge import Bridge
+
+        t, skill, _, _ = self._pinned_skill(metrics=True)
+        t.guide = Mock()
+        self.enterContext(patch("isolation.test"))
+        self.enterContext(patch("extensions.sync_local_guest"))
+        self.enterContext(patch.object(native.Native, "project", return_value="team"))
+        create = self.enterContext(
+            patch.object(native.Native, "create", side_effect=["source", "base", "child"])
+        )
+
+        def read_child(c, full):
+            return dict(id=c["thread"], name=create.call_args.args[0]["name"], turns=[])
+
+        self.enterContext(patch.object(native.Native, "read", side_effect=read_child))
+        self.enterContext(patch.object(native.Native, "send", return_value=("first", "已提交")))
+        send = self.enterContext(
+            patch.object(native.Native, "send_collaboration", return_value=("second", "已提交"))
+        )
+        uid, start, helper = "9" * 64, "1" * 32, "2" * 32
+        state = t.get()
+        state["people"][uid] = {start: "ou_sender"}
+        for mid, name, version in ((start, "First", "one"), (helper, "Second", "two")):
+            state["members"][mid] = dict(
+                id=mid, name=name, ready=True, model="sample", effort="medium",
+                space=int(mid[0]), spaceName="Banzi · " + name + " · " + mid[:12],
+                business={skill.parent.name: str(skill)} if mid == helper else {},
+            )
+            state["apps"][mid] = dict(version=version, principal="test", app={"name": name})
+        t.save(state)
+        source = t.chat(state, state["members"][start], uid)
+        extensions.sync_access(t, source)
+        d = messages.Dispatcher(t)
+        d.check = Mock(return_value=True)
+        fields = {"from": "ou_sender", "chat": "oc_dm", "message": "om_post", "at": 101}
+        origin = dict(version="one", person=uid, **fields)
+        d.accept(source, "om_post", "Private request", via="飞书", origin=origin)
+        # The verified DM receiver stores this evidence only under the original app.
+        t.s.put("direct:" + source["cid"], dict(origin, thread=source["thread"]))
+        d.pump(source["cid"])
+        [parent] = d.batch(source["cid"])
+        self.assertEqual(parent["status"], "已提交")
+        self.assertEqual(team.sender_context(t.s, t.get(), source), fields)
+        tag = "test_dm_help_001"
+        request = dict(scope=d.help.scope(source), to="Second", task="Read the report")
+        rid = "msg:" + native.key(d.help.VIA, request["scope"], tag)
+        d.help.prepare(d.help.accept(source, request, rid, tag))
+        dest = t.get()["chats"][uid + ":" + helper]
+        d.pump(dest["cid"])
+        job = t.s.get(rid)
+        self.assertEqual((job["status"], job["thread"]), ("已提交", "child"))
+        send.assert_called_once()
+        self.assertNotIn("Private request", str(send.call_args))
+        self.assertNotIn("ou_sender", str(send.call_args))
+        self.assertEqual(t.get()["people"][uid], {start: "ou_sender"})
+        self.assertIsNone(team.recipient_id(t.get(), dest))
+        self.assertIsNone(t.s.get("direct:" + dest["cid"]))
+        self.assertEqual(set(t.client(dest).profile["desktopTools"]), {"banziread"})
+        profile = dest["verifiedProfile"]
+        self.assertIsNone(t.s.get("webgrant:" + profile))
+        read = t.s.get("readgrant:" + profile)
+        self.assertEqual(read["cid"], dest["cid"])
+        bridge = Bridge(t, d, pipe=Mock)
+        pipe = Mock()
+        pipe.call.return_value = {"ok": True}
+        bridge.pipes = {start: pipe, helper: Mock()}
+        self.assertIsNone(bridge.destination(job))
+
+        def query():
+            return extensions.serve_read(t, bridge, profile, read["nonce"], "sample_report", {})
+
+        self.assertEqual(query(), {"rows": 3})
+        self.assertEqual(pipe.call.call_count, 2)
+        pipe.call.assert_called_with("access", timeout=8, **fields)
+        bridge.pipes[helper].call.assert_not_called()
+        with self.assertRaises(native.Rejected):
+            scoped_browser.serve(t, bridge, profile, read["nonce"], "browser", {"action": "sites"})
+        with self.assertRaises(native.Rejected):
+            extensions.serve_skill(
+                t, bridge, profile, read["nonce"], "skill_api",
+                dict(skill=skill.parent.name, operation="list", args={}),
+            )
+        for original in (parent, job):
+            t.s.put(original["id"], dict(original, status="完成"))
+            try:
+                with self.assertRaises(native.Rejected):
+                    query()
+            finally:
+                t.s.put(original["id"], original)
+        state = t.get()
+        state["revoked"].append(source["cid"])
+        t.save(state)
+        with self.assertRaises(native.Rejected):
+            query()
+
+    def test_group_help_uses_target_tools_and_only_the_live_source_mention(self):
+        t, skill, site, _ = self._pinned_skill(metrics=True)
+        # Exercise the real store, workspace profiles, dispatcher and tool registry.
+        # Replace Codex transport, filesystem sandbox probes and Feishu RPCs.
+        t.guide = Mock()
+        self.enterContext(patch("isolation.test"))
+        self.enterContext(patch("extensions.sync_local_guest"))
+        self.enterContext(patch.object(native.Native, "project", return_value="team"))
+        create = self.enterContext(
+            patch.object(native.Native, "create", side_effect=["source", "base", "child"])
+        )
+
+        def read_child(c, full):
+            return dict(id=c["thread"], name=create.call_args.args[0]["name"], turns=[])
+
+        self.enterContext(patch.object(native.Native, "read", side_effect=read_child))
+        self.enterContext(patch.object(native.Native, "send", return_value=("first", "已提交")))
+        send = self.enterContext(
+            patch.object(native.Native, "send_collaboration", return_value=("second", "已提交"))
+        )
+        start, helper = "1" * 32, "2" * 32
+        uid = team.group_uid(start, "one", "oc_room")
+        state = t.get()
+        state["people"][uid] = dict(group=True, binding="one", member=start, room="oc_room")
+        for mid, name, version in ((start, "First", "one"), (helper, "Second", "two")):
+            state["members"][mid] = dict(
+                id=mid, name=name, ready=True, model="sample", effort="medium",
+                space=int(mid[0]), spaceName="Banzi · " + name + " · " + mid[:12],
+                business={skill.parent.name: str(skill)} if mid == helper else {},
+            )
+            state["apps"][mid] = dict(version=version, principal="test", app={"name": name})
+        t.save(state)
+        source = t.chat(state, state["members"][start], uid)
+        extensions.sync_access(t, source)
+        d = messages.Dispatcher(t)
+        d.check = Mock(return_value=True)
+        origin = dict(group=True, groupProof="e" * 64, at=101, chat="oc_room",
+                      version="one", person=uid, message="om_post", speaker="User",
+                      **{"from": "ou_sender"})
+        d.accept(source, "om_post", "Sample private context", via="飞书", origin=origin)
+        d.pump(source["cid"])
+        [parent] = d.batch(source["cid"])
+        self.assertEqual(parent["status"], "已提交")
+        self.assertEqual(team.sender_context(t.s, t.get(), source), team.group_fields(origin))
+        tag = "test_help_001"
+        request = dict(scope=d.help.scope(source), to="Second", task="Read the report")
+        rid = "msg:" + native.key(d.help.VIA, request["scope"], tag)
+        with self.assertRaises(native.Rejected):
+            d.help.accept(source, request, rid, tag, written=parent["requestStartNs"] - 1)
+        self.assertIsNone(t.s.get(rid))
+        pending = d.help.accept(source, request, rid, tag, written=parent["requestStartNs"] + 1)
+        d.help.prepare(pending)
+        dest = t.get()["chats"][uid + ":" + helper]
+        with self.assertRaises(native.Rejected):
+            team.connector_context(t.s, t.get(), dest)
+        d.pump(dest["cid"])
+        job = t.s.get(rid)
+        self.assertEqual((job["status"], job["thread"]), ("已提交", "child"))
+        send.assert_called_once()
+        self.assertNotIn("Sample private context", str(send.call_args))
+        self.assertNotIn("ou_sender", str(send.call_args))
+        self.assertEqual(team.connector_member(t.get(), dest), start)
+        self.assertEqual(team.connector_recipient(t.get(), source), uid)
+        self.assertTrue(team.connector_recipient(t.get(), dest))
+        self.assertNotEqual(team.connector_recipient(t.get(), dest), uid)
+        self.assertIsNone(team.recipient_id(t.get(), dest))
+        with self.assertRaises(native.Rejected):
+            team.sender_context(t.s, t.get(), dest)
+        self.assertFalse(extensions.guest_servers(t, source))
+        self.assertEqual(
+            set(t.client(dest).profile["desktopTools"]), {"ego_browser", "banziapi", "banziread"}
+        )
+        profile = dest["verifiedProfile"]
+        grant = t.s.get("webgrant:" + profile)
+        read = t.s.get("readgrant:" + profile)
+        self.assertEqual(read["cid"], dest["cid"])
+        self.assertEqual((grant["cid"], grant["space"]), (dest["cid"], 2))
+        pipe = Mock()
+        pipe.call.return_value = {"ok": True}
+        bridge = SimpleNamespace(pipes={start: pipe})
+
+        def sites():
+            return scoped_browser.serve(
+                t, bridge, profile, grant["nonce"], "browser", {"action": "sites"}
+            )
+
+        def query():
+            return extensions.serve_read(t, bridge, profile, read["nonce"], "sample_report", {})
+
+        def operations():
+            return extensions.serve_skill(
+                t, bridge, profile, grant["nonce"], "skill_api",
+                dict(skill=skill.parent.name, operation="list", args={}),
+            )
+
+        self.assertEqual(sites()["business"], [site + "/team"])
+        self.assertEqual(sites()["reports"], ["https://view.example.org/summary"])
+        self.assertIn("https://view.example.org/summary", sites()["sites"])
+        self.assertNotIn("https://view.example.org/summary", grant["sites"])
+        self.assertFalse(scoped_browser.report_sites({"business": {}}))
+        self.assertEqual(query(), {"rows": 3})
+        self.assertEqual(operations(), dict(skill=skill.parent.name, operations={}))
+        pipe.call.assert_called_with("access", timeout=8, **team.group_fields(origin))
+        with (
+            patch("space_guard.snapshot_store") as reader,
+            patch("bridge.Pipe", return_value=pipe),
+            patch.object(scoped_browser, "_space_lease") as lease,
+        ):
+            reader.return_value.__enter__.return_value = t.s
+            pipe.call.return_value = dict(principal="test", ok=True)
+            info = extensions.direct_ego(profile, grant["nonce"], "browser", {"action": "sites"})
+            self.assertEqual(info["business"], [site + "/team"])
+            lease.assert_called_once_with(state["members"][helper]["spaceName"])
+            pipe.call.assert_any_call("verify", timeout=12, app=dict(name="First"), principal="test")
+
+        # A new mention in the same room cannot implicitly reauthorize a prior job.
+        other = dict(origin, message="om_next", **{"from": "ou_next"})
+        # Both access checks can succeed individually while the authenticated
+        # mention changes during a long operation. Never deliver across them.
+        def change_sender(*args, **kwargs):
+            t.s.put(parent["id"], dict(parent, origin=other))
+            self.assertEqual(team.connector_context(t.s, t.get(), dest), team.group_fields(other))
+            return {"rows": 4}
+
+        def read_page():
+            return scoped_browser.serve(
+                t, bridge, profile, grant["nonce"], "browser", {"action": "read"}
+            )
+
+        def invoke():
+            return extensions.serve_skill(
+                t, bridge, profile, grant["nonce"], "skill_api",
+                dict(skill=skill.parent.name, operation="probe", args={}),
+            )
+
+        reader = extensions._adapter("shared_read")._reader()
+        with (
+            patch("shared_read._reader", return_value=reader),
+            patch("skill_clients.operations", return_value={"probe": "status"}),
+        ):
+            for call, module, name in (
+                (query, reader, "query"),
+                (read_page, scoped_browser, "operate"),
+                (invoke, extensions._adapter("skill_clients"), "invoke"),
+            ):
+                with self.subTest(operation=name), patch.object(module, name, side_effect=change_sender) as op:
+                    try:
+                        with self.assertRaises(native.Rejected):
+                            call()
+                        op.assert_called_once()
+                    finally:
+                        t.s.put(parent["id"], parent)
+        other_id = "msg:" + native.key(source["cid"], "飞书", other["message"])
+        t.s.put(other_id, dict(parent, id=other_id, request=other["message"], origin=other))
+        t.s.put("group-turn:" + source["cid"], other_id)
+        self.assertEqual(team.sender_context(t.s, t.get(), source), team.group_fields(other))
+        with self.assertRaises(native.Rejected):
+            query()
+        t.s.put("group-turn:" + source["cid"], parent["id"])
+        slot = "group-assist:" + dest["cid"]
+        original = t.s.get(slot)
+        t.s.put(slot, {**original, other_id: other_id})
+        with self.assertRaises(native.Rejected):
+            query()
+        t.s.put(slot, original)
+        for original, change in (
+            (parent, dict(status="完成")),
+            (parent, dict(origin=dict(origin, chat="oc_other"))),
+            (job, dict(status="完成")),
+            (job, dict(cid=source["cid"])),
+            (job, dict(thread=dest["thread"])),
+            (job, dict(help=dict(job["help"], destination="other"))),
+        ):
+            with self.subTest(job=original["via"], change=change):
+                t.s.put(original["id"], dict(original, **change))
+                try:
+                    for call in (sites, query, operations):
+                        with self.assertRaises(native.Rejected):
+                            call()
+                finally:
+                    t.s.put(original["id"], original)
+        self.assertEqual(sites()["business"], [site + "/team"])
+        state = t.get()
+        state["apps"][start]["version"] = "changed"
+        t.save(state)
+        with self.assertRaises(native.Rejected):
+            sites()

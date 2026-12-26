@@ -9,6 +9,20 @@ const url = origin + '/start';
 const name = 'Banzi · Sample · 123456789abc';
 const policy = {sites:[url], business:[url], rules:{[origin]:{}}};
 
+test('report paths accept only registered numeric filters, without edit access', async () => {
+  const {permitted, controls}=await guest;
+  const page=origin+'/summary', rules={[origin]:{reportPaths:{'/summary':['refid']}}};
+  const ok=(url)=>permitted(url,[page],[],rules);
+  assert.ok(ok(page));
+  assert.ok(ok(page+'?refid=1234567890123456789'));
+  for (const suffix of ['/edit','?refid=-2','?refid=1&refid=2','?q=1','#edit','?redirect=1']) {
+    assert.equal(ok(page+suffix),false);
+  }
+  assert.equal(permitted(page,[page],[page],rules),false);
+  assert.deepEqual(controls({url:page,controls:[{name:'Delete'},{name:'Save'},{name:'Publish'},
+    {name:'Details'}, {name:'Search',field:true}, {name:'Next',href:page+'?refid=2'}]},[page],[],rules),[]);
+});
+
 test('registered origins are exact, require rules and exclude account or payment controls', async () => {
   const { permitted, controls, landing } = await guest;
   const allowed = raw => permitted(raw,policy.sites,policy.business,policy.rules);
@@ -63,6 +77,37 @@ function sample() {
   };
   return {calls,details,page,tab,task};
 }
+
+test('report pages remain read-only alongside an editable site and allow explicit navigation', async () => {
+  const {work}=await guest;
+  const {task,tab,page,details,calls}=sample();
+  const report='https://reports.example.org', summary=report+'/summary';
+  const mixed={...policy,sites:[url,summary],rules:{...policy.rules,[report]:{reportPaths:{'/summary':['refid']}}}};
+  const state={};
+  const perform = args => work(task,{...mixed,tab:state.tab,args},state);
+  page.goto=async path=>{calls.push(['goto',path]); tab.url=details.url=path;};
+  const evaluate=page.evaluate;
+  page.evaluate=async (fn,args)=>{
+    if (typeof args==='string') calls.push(['scroll',args]);
+    if (String(fn).includes('history.back')) calls.push(['back']);
+    return evaluate(fn,args);
+  };
+  assert.ok((await perform({action:'open',url})).controls.length);
+  const oldRefs=state.tab.refs;
+  assert.deepEqual((await perform({action:'open',url:summary})).controls,[]);
+  for (const action of ['click','fill','upload','select','press','hover','back']) {
+    state.tab.refs=oldRefs;
+    const args=action==='back'?{action}:{action,ref:'@1',text:'Example'};
+    assert.equal((await perform(args)).unavailable,true);
+  }
+  assert.deepEqual((await perform({action:'read'})).controls,[]);
+  assert.deepEqual((await perform({action:'scroll',direction:'down'})).controls,[]);
+  assert.deepEqual((await perform({action:'open',url:summary+'?refid=2'})).controls,[]);
+  assert.ok((await perform({action:'open',url})).controls.length);
+  await perform({action:'click',ref:'@1'});
+  assert.deepEqual(calls,[['goto',url],['goto',summary],['scroll','down'],
+    ['goto',summary+'?refid=2'],['goto',url],['click','#next']]);
+});
 
 test('actions use only current controls on the guest’s verified work tab', async () => {
   const {work} = await guest;

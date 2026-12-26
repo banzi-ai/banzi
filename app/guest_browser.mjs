@@ -27,6 +27,12 @@ export function permitted(raw, sites, business=[], rules={}) {
     if (u.protocol !== 'https:' || u.username || u.password || !sites.some(s=>new URL(s).origin===u.origin)) return false;
     const edit=assigned(raw,business), rule=rules[u.origin];
     if (edit && !rule) return false;
+    if (rule?.reportPaths) {
+      const keys=rule.reportPaths[u.pathname];
+      if(edit || !Array.isArray(keys) || u.hash || u.port || u.searchParams.size>keys.length) return false;
+      for(const [k,v] of u.searchParams)
+        if(!keys.includes(k) || u.searchParams.getAll(k).length!==1 || !/^[0-9]{1,24}$/.test(v)) return false;
+    }
     if (!edit && u.hostname==='open.feishu.cn' && !u.pathname.startsWith('/document/')) return false;
     if (!edit && rule?.readPath && !new RegExp(rule.readPath).test(u.pathname)) return false;
     const route=decodeURIComponent(u.pathname+u.hash);
@@ -34,7 +40,7 @@ export function permitted(raw, sites, business=[], rules={}) {
     if ((!readException && (edit?privateAction:blocked).test(route.replaceAll('_','-'))) ||
         /\.(?:zip|exe|msi|dmg|ps1|bat|pdf|docx?|xlsx?|csv|mp4)$/i.test(route)) return false;
     for (const [k,v] of u.searchParams) {
-      if ((edit?(!/^[\w.-]{1,64}$/.test(k) || /redirect|callback|token|password|secret|cookie|api_key|^url$/i.test(k)):!/^(?:q|query|wd|w|keyword|search|page|p|pageSize|limit|offset|date|start|end|start_date|end_date|id|project_id|tab|type|lang|sort|from|source|spm_id_from|form|qs|cvid|first|sid|ref|utm_\w+)$/i.test(k))
+      if ((edit?(!/^[\w.-]{1,64}$/.test(k) || /redirect|callback|token|password|secret|cookie|api_key|^url$/i.test(k)):!rule?.reportPaths && !/^(?:q|query|wd|w|keyword|search|page|p|pageSize|limit|offset|date|start|end|start_date|end_date|id|project_id|tab|type|lang|sort|from|source|spm_id_from|form|qs|cvid|first|sid|ref|utm_\w+)$/i.test(k))
           || /(?:[a-z]+:|\/\/|[\x00-\x1f\\])/i.test(v)) return false;
     }
     return true;
@@ -92,6 +98,8 @@ function inspect({offset,origins}) {
 }
 
 export function controls(view, sites, business=[],rules={}) {
+  // Even a button labelled "Details" can submit a change without navigation.
+  if (rules[new URL(view.url).origin]?.reportPaths) return [];
   const edit=assigned(view.url,business);
   return view.controls.filter(c=>!(edit?privateAction:blocked).test(c.name) && (c.href ? permitted(c.href,sites,business,rules)
       : edit || c.field || queryAction.test(c.name)));
@@ -312,6 +320,10 @@ export async function work(task,req,out) {
     if (view.stamp!==tab.stamp || !allowed(view.url)) {
       out.tab=null;
       return problem('页面已由其他操作更新，请重新打开业务入口。');
+    }
+    if (rules[new URL(view.url).origin]?.reportPaths &&
+        (a.ref || !['read','scroll'].includes(a.action))) {
+      return problem('报表页仅供读取和滚动，请用 open 切换到已登记的网址。');
     }
     if (a.ref) {
       const item=view.items.find(c=>digest(c)===tab.refs?.[a.ref]);

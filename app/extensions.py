@@ -140,7 +140,7 @@ def sync_local_guest(team, c):
     import guest_config
     import isolation
     import provider_config
-    from team import GUIDES, recipient_id
+    from team import GUIDES, connector_recipient
 
     if (settings.desktop() or getattr(team, "mockapi", None) or getattr(team, "demo", False)
             or not c or c.get("uid") == "owner" or not getattr(team, "root", None)):
@@ -166,7 +166,8 @@ def sync_local_guest(team, c):
                     or chat["cid"] in state["revoked"] or chat["uid"] in state["owners"]
                     or not member.get("ready") or member.get("retired")
                     or member.get("id") != chat["member"]
-                    or chat["member"] not in state["apps"] or not recipient_id(state, chat)):
+                    or chat["member"] not in state["apps"]
+                    or not connector_recipient(state, chat, read_only=True)):
                 guest_config.remove_local(cwd, home, name)
                 return False
             saved = team.s.get("isolate:" + chat["cid"])

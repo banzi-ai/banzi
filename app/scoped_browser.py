@@ -19,7 +19,8 @@ import browser_tool
 import settings
 from browser_tool import ACTIONS
 from native import Rejected
-from team import BASE, allowed, key, recipient_id, ensure, sender_context
+from team import (BASE, allowed, key, ensure, connector_member, connector_recipient as recipient_id,
+                  connector_context as sender_context)
 
 HELP = settings.tr(
     (
@@ -209,8 +210,41 @@ def business_sites(m):
     return _catalog(m)[1]
 
 
+def report_sites(member):
+    """Pinned report pages are not editable sites and never change a grant."""
+    import installed_skills
+    import skill_clients
+
+    result = {}
+    editable = {_origin(url) for url in business_sites(member)}
+    for slug, path in member.get("business", {}).items():
+        if (not installed_skills.has(slug, "read-sites.json")
+                or not skill_clients.trusted(slug, path)):
+            continue
+        data = json.loads(installed_skills.read(slug, "read-sites.json"))
+        ensure(set(data) == {"version", "skill", "reports"} and data["version"] == 1
+               and data["skill"] == slug and isinstance(data["reports"], list))
+        for report in data["reports"]:
+            ensure(set(report) == {"url", "numberKeys"})
+            url, keys = report["url"], report["numberKeys"]
+            origin = _origin(url)
+            ensure(isinstance(keys, list) and len(keys) <= 8 and all(
+                isinstance(k, str) and re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,30}", k)
+                and not re.search("redirect|callback|token|password|secret|cookie|api|url", k, re.I)
+                for k in keys))
+            if origin not in editable:
+                paths = result.setdefault(origin, {}).setdefault("reportPaths", {})
+                route = urlsplit(url).path
+                ensure(route and paths.setdefault(route, keys) == keys)
+    return result
+
+
+def report_urls(reports):
+    return [origin + path for origin, rules in reports.items() for path in rules["reportPaths"]]
+
+
 def binding(t, c, *, legacy=False):
-    mid, uid = c["member"], c["uid"]
+    mid = c["member"]
     m = t["members"][mid]
     persisted, business, rules, entries = _catalog(m)
     ensure(business or entries)
@@ -484,22 +518,30 @@ def operate(store, profile, grant, args, recheck=None):
     return response["result"]
 
 
-def serve(team, bridge, profile, nonce, op, args):
+def serve(team, bridge, profile, nonce, op, args, *, initial_context=None):
     ensure(op == "browser" and settings.valid_profile(profile))
     ensure(isinstance(nonce, str) and re.fullmatch("[0-9a-f]{64}", nonce))
     slot = "webgrant:" + profile
 
     def check():
+        nonlocal initial_context
         g = team.s.get(slot)
         ensure(g and hmac.compare_digest(g["nonce"], nonce))
         t = team.get()
         c = t["chats"].get(g["cid"])
         ensure(eligible(t, c, g) and c["verifiedProfile"] == profile)
-        mid = c["member"]
+        mid = connector_member(t, c)
         pipe = bridge.pipes.get(mid)
+        context = sender_context(team.s, t, c)
+        # Keep the same mention through the space lease, recovery and result.
+        # Never include sender evidence in the browser payload.
+        if initial_context is None:
+            initial_context = context
+        ensure(context["from"] == initial_context["from"]
+               and (not c.get("group") or context == initial_context))
         ensure(
             pipe
-            and pipe.call("access", timeout=8, **sender_context(team.s, t, c))["ok"]
+            and pipe.call("access", timeout=8, **context)["ok"]
             is True
         )
         current = team.get()
@@ -507,14 +549,18 @@ def serve(team, bridge, profile, nonce, op, args):
             bridge.pipes.get(mid) is pipe
             and team.s.get(slot) == g
             and eligible(current, c, g)
+            and sender_context(team.s, current, c) == context
         )
-        _, business, rules, _ = _catalog(current["members"][mid])
+        member = current["members"][c["member"]]
+        _, business, rules, _ = _catalog(member)
         ensure(business)
+        reports = report_sites(member)
         return dict(
             g,
             business=business,
-            rules=rules,
-            sites=list(dict.fromkeys(business + g["sites"])),
+            rules={**rules, **reports},
+            sites=list(dict.fromkeys(business + g["sites"] + report_urls(reports))),
+            reports=report_urls(reports),
             cwd=c["cwd"],
         )
 
@@ -524,7 +570,8 @@ def serve(team, bridge, profile, nonce, op, args):
         return dict(
             sites=g["sites"],
             business=g["business"],
-            message="公共入口仅查询。按已绑定技能在业务入口操作，提交后核实结果，避免重复。",
+            reports=g["reports"],
+            message="reports 和公共入口仅查询。按已绑定技能在业务入口操作，提交后核实结果，避免重复。",
         )
     if args["action"] in ("upload", "press", "select", "hover"):
         ensure(g["business"])
@@ -639,7 +686,8 @@ def direct(profile, nonce, op, args):
             and isolated.get("cwd") == c["cwd"]
             and isolated.get("name") == profile
         )
-        mid = c["member"]
+        mid = connector_member(t, c)
+        initial_context = sender_context(store, t, c)
         binding = t["apps"][mid]
 
         def verified_team():
@@ -649,9 +697,9 @@ def direct(profile, nonce, op, args):
             return current
 
         team = SimpleNamespace(s=store, get=verified_team)
-        business = business_sites(t["members"][mid])
+        business = business_sites(t["members"][c["member"]])
         ensure(business)
-        validate(args, g["sites"] + business)
+        validate(args, g["sites"] + business + report_urls(report_sites(t["members"][c["member"]])))
         # verify is reply-only. Never start a second inbound connection.
         with closing(Pipe(lambda _: None)) as pipe:
             owner = binding["principal"]
@@ -664,4 +712,4 @@ def direct(profile, nonce, op, args):
             )
             bridge = SimpleNamespace(pipes={mid: pipe})
             with _space_lease(g["name"]):
-                return serve(team, bridge, profile, nonce, op, args)
+                return serve(team, bridge, profile, nonce, op, args, initial_context=initial_context)

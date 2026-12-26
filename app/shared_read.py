@@ -12,7 +12,7 @@ import metric_tool
 import settings
 import skill_clients
 from metric_tool import servers
-from team import ensure, key, recipient_id, sender_context
+from team import (ensure, key, connector_member, connector_recipient, connector_context)
 
 LOCK = threading.BoundedSemaphore(6)
 _DEFAULT = object()
@@ -50,7 +50,7 @@ def grant_for(t, c):
         cid=c["cid"],
         thread=c["thread"],
         version=t["apps"][mid]["version"],
-        recipient=key(recipient_id(t, c)),
+        recipient=key(connector_recipient(t, c, read_only=True)),
         nonce=secrets.token_hex(32),
         hashes=_reader().fingerprints(),
     )
@@ -77,7 +77,7 @@ def _eligible(t, c, g):
     cid = c["cid"]
     m = t["members"].get(mid) or {}
     a = t["apps"].get(mid) or {}
-    recipient = recipient_id(t, c)
+    recipient = connector_recipient(t, c, read_only=True)
     return bool(
         re.fullmatch("[a-f0-9]{64}", uid)
         and uid not in t.get("owners", ())
@@ -129,7 +129,7 @@ def sync_access(team, c):
     webslot = "webgrant:" + profile
     prior = team.s.get(webslot)
     browser = None
-    if web.available(m):
+    if web.available(m) and connector_recipient(t, c):
         browser = prior if web.eligible(t, c, prior) else web.grant_for(t, c)
         ensure(web.eligible(t, c, browser))
     if not settings.desktop() and current == g and prior == browser:
@@ -180,25 +180,29 @@ def serve(team, bridge, profile, nonce, op=_DEFAULT, args=None):
         t = team.get()
         c = t["chats"].get(g["cid"])
         ensure(eligible(t, c, g) and c["verifiedProfile"] == profile)
-        mid = c["member"]
+        mid = connector_member(t, c, read_only=True)
         pipe = bridge.pipes.get(mid)
+        context = connector_context(team.s, t, c, read_only=True)
         ensure(
             pipe
-            and pipe.call("access", timeout=8, **sender_context(team.s, t, c))["ok"]
+            and pipe.call("access", timeout=8, **context)["ok"]
             is True
         )
         ensure(
             bridge.pipes.get(mid) is pipe
             and team.s.get("readgrant:" + profile) == g
             and eligible(team.get(), c, g)
+            and connector_context(team.s, team.get(), c, read_only=True) == context
         )
-        return g
+        # A second successful access check may belong to a different mention.
+        # A DM can receive follow-ups from the same person during a long read.
+        return g, context if c.get("group") else context["from"]
 
     ensure(LOCK.acquire(blocking=False))
     try:
-        g = check()
+        g, sender = check()
         result = reader.query(g, op, args)
-        ensure(check() == g)
+        ensure(check() == (g, sender))
         body = json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
         ensure(len(body) < 2 * 1024 * 1024 and nonce.encode() not in body)
         return result

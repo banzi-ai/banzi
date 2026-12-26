@@ -8,7 +8,7 @@ from pathlib import Path
 
 import settings
 import skill_api_tool
-from team import ensure, sender_context
+from team import ensure, connector_member, connector_context as sender_context
 
 _CAPACITY = threading.BoundedSemaphore(8)
 
@@ -32,22 +32,25 @@ def dispatch(team, bridge, profile, nonce, op, request, *, browser, clients):
         source = member.get("business", {}).get(skill)
         # A portable workflow never activates a local API adapter by name.
         ensure(source and ".referrals" not in Path(source).parts and clients.trusted(skill, source))
-        pipe = bridge.pipes.get(chat["member"])
+        pipe = bridge.pipes.get(connector_member(data, chat))
         ensure(pipe is not None)
-        return grant, chat, source, pipe
+        context = sender_context(team.s, data, chat)
+        sender = context if chat.get("group") else context["from"]
+        return (grant, chat, source, pipe, sender), context
 
     def confirm(binding):
-        grant, chat, source, pipe = binding
-        ensure(identity() == binding)
-        dm = sender_context(team.s, team.get(), chat)
-        ensure(pipe.call("access", timeout=8, **dm).get("ok") is True)
-        ensure(identity() == binding)
+        current, context = identity()
+        ensure(current == binding)
+        pipe = binding[3]
+        ensure(pipe.call("access", timeout=8, **context).get("ok") is True)
+        ensure(identity() == (binding, context))
 
     ensure(_CAPACITY.acquire(blocking=False))
     try:
-        binding = identity()
+        binding, _ = identity()
         confirm(binding)
         catalog = clients.operations(skill)
+        ensure(identity()[0] == binding)
         if operation == "list":
             return dict(skill=skill, operations=catalog)
         ensure(operation in catalog)

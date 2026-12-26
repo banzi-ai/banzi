@@ -21,7 +21,8 @@ import native
 import plan_reports
 from native import Busy, GuidePending, Rejected, Unknown, find_turn, in_progress, key
 from settings import tr
-from team import Team as Team, allowed, atomic, ensure, group_origin, sender_name
+from team import (Team as Team, allowed, atomic, connector_member, ensure, group_origin,
+                  help_scope, parent_context, request_slot, sender_name)
 
 LEGACY_HINTS = (
     "【渠道提示】业务提问请用本轮最终答复列出问题和编号选项，等待飞书回复，不用桌面提问卡。",
@@ -358,7 +359,7 @@ class Collaboration:
 
     @staticmethod
     def scope(c):
-        return key("help-v1", c["cid"], c["thread"], c.get("project"), c.get("verifiedProfile"))
+        return help_scope(c)
 
     def valid(self, t, b):
         ref = b["help"]
@@ -540,7 +541,7 @@ class Collaboration:
                 if b is None:
                     ensure(not self.s.get("help-failed:" + rid) and not self.s.get("help-parent:" + rid))
                     try:
-                        b = self.accept(c, request, rid, tag)
+                        b = self.accept(c, request, rid, tag, written=stamp[1])
                     except (OSError, Rejected, Unknown, KeyError, ValueError):
                         self.s.put("help-failed:" + rid, True)
                         raise
@@ -568,7 +569,7 @@ class Collaboration:
         except (OSError, Rejected, ValueError, RuntimeError):
             return
 
-    def accept(self, c, request, rid, tag):
+    def accept(self, c, request, rid, tag, *, written=None):
         with self.s.lock:
             ensure(not self.s.get("help-parent:" + rid) and "followUpTo" not in request)
             t = self.team.get()
@@ -600,6 +601,18 @@ class Collaboration:
             self.team.check_path(dst)
             ref = dict(source=c["cid"], scope=self.scope(c), destination=self.scope(dst), separate=True,
                        name=t["members"][c["member"]]["name"], to=m["name"], tag=tag)
+            if c["uid"] != "owner" and connector_member(t, dst, read_only=True) == c["member"]:
+                import extensions
+
+                parent = self.s.get(request_slot(c))
+                if parent and extensions.enabled(self.team):
+                    parent_context(self.s, t, c, parent)
+                    # An old file left in the mailbox cannot use a new sender.
+                    if written is not None:
+                        start_ns = self.s.get(parent).get("requestStartNs")
+                        ensure(start_ns and start_ns <= written)
+                    ref.update(sourceTurn=parent, targetVersion=t["apps"][m["id"]]["version"])
+                    extensions.sync_access(self.team, dst)
             b = dict(id=rid, via=self.VIA, cid=dest, baseThread=dst["thread"], thread=None,
                      dialog="", origin=None,
                      help=ref, text=request["task"], files=[], status="排队", created=time.time(),
@@ -1550,12 +1563,20 @@ class Dispatcher:
                 if helping:
                     note, included = self.help.updates.bundle(b, payload[0]["text"])
                     payload[0]["text"] = note
+                    if parent := b["help"].get("sourceTurn"):
+                        slot = "group-assist:" + cid
+                        requests = {rid: turn for rid, turn in (self.s.get(slot) or {}).items()
+                                    if (self.s.get(rid) or {}).get("status") in self.IN_FLIGHT}
+                        requests[b["id"]] = parent
+                        self.s.put(slot, requests)
                     self.change(b, "提交中", client=client, submittedText=note,
                                 includedUpdates=included)
                 else:
-                    self.change(b, "提交中", client=client)
-                    if c.get("group"):
-                        self.s.put("group-turn:" + cid, b["id"])
+                    if b["via"] == "飞书" and c["uid"] != "owner":
+                        self.change(b, "提交中", client=client, requestStartNs=time.time_ns())
+                        self.s.put(request_slot(c), b["id"])
+                    else:
+                        self.change(b, "提交中", client=client)
         try:
             if planning:
                 # Reuse the native idle-only writer. It refuses desktop handoff

@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.58 | 用模拟群消息核对直连与跨成员协作的技能调用，覆盖原发起人变更、授权撤销和只读报表路径。未向真实群聊发消息。 |
 | 班子 Banzi 0.2.0-alpha.57 | 验证一个主对话和两张协作单并行运行，暂停只影响指定协作。使用临时 Codex 实测独立对话创建与重启后接续，执行与回传采用模拟消息。 |
 | 班子 Banzi 0.2.0-alpha.56 | 隔离测试覆盖更新时继续处理原任务、原会话补充、新请求换版、结果去重、更新失败及关闭自动更新。未使用真实飞书消息。 |
 | 班子 Banzi 0.2.0-alpha.55 | 在隔离的 Windows 环境中用真实 Codex 进程复现并验证群聊续聊、权限范围和撤销，用模拟侧栏库核对旧分组迁移。飞书收件测试使用模拟消息与资源，覆盖群附件直接引用、近期匹配、跨群拒绝和重复投递。尚未实测 Mac 桌面显示。 |
@@ -72,6 +73,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.58** uses simulated group messages to check direct and delegated skill access, sender changes, revocation and read-only report paths. No messages were sent to a live group.
 
 **Banzi 0.2.0-alpha.57** checks parallel requests and corrections on separate threads. A temporary Codex installation verifies creation and recovery. Execution and delivery use simulated messages.
 
