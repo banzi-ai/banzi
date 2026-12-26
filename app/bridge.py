@@ -854,6 +854,10 @@ class Bridge:
                 self.status[mid] = dict(state="已连接，历史消息补收不完整")
 
     def connect(self, mid, a):
+        # A new binding must not keep a version's request handlers alive
+        # for the lifetime of the Feishu connection.
+        if self is not self._transport:
+            return self._transport.connect(mid, a)
         self.status[mid] = dict(state="连接中")
 
         def runner():

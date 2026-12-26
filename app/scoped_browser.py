@@ -435,6 +435,9 @@ def validate(args, entries):
         ensure(args["direction"] in ("up", "down"))
 
 
+_browser_module = None
+
+
 def run_ego(request):
     # Only the fixed adapter can run. Arguments, including validated files, are data.
     script = allowed(BASE, "guest_browser.mjs")
@@ -445,7 +448,7 @@ def run_ego(request):
         "globalThis.banziInput=JSON.parse(Buffer.from('"
         + payload
         + "','base64').toString());await import("
-        + json.dumps(script.as_uri())
+        + json.dumps(_browser_module or script.as_uri())
         + ");"
     )
     cli = shutil.which("ego-browser")

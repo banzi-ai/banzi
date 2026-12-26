@@ -276,6 +276,9 @@ def _session_grant(profile):
     return _nonce(profile)
 
 
+_session_browser = None
+
+
 def _read_browser(profile, op, args):
     if op != DESKTOP_TOOL or not isinstance(args, dict):
         raise ValueError()
@@ -284,7 +287,7 @@ def _read_browser(profile, op, args):
     if len(json.dumps(args, allow_nan=False)) > 128 * 1024:
         raise ValueError()
     nonce = _session_grant(profile)
-    body = direct_ego(profile, nonce, op, args)
+    body = (_session_browser or direct_ego)(profile, nonce, op, args)
     raw = json.dumps(body, allow_nan=False)
     if not isinstance(body, dict) or len(raw) > 2097152 or nonce in raw:
         raise ValueError()
@@ -521,11 +524,14 @@ def respond(scope, request):
 
 
 def main():
+    global _session_browser
     if len(sys.argv) != 2:
         raise SystemExit(2)
     scope = sys.argv[1]
     if settings.valid_profile(scope):
         _session_grant(scope)
+        from local_units import browser_session
+        _session_browser = browser_session()
     elif settings.desktop():
         raise SystemExit(2)
     else:

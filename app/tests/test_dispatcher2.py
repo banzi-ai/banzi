@@ -8,14 +8,14 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import dialogs
 from bridge import Bridge, principal
 from demo import make_demo
 from deputy import review_line
 from messages import DM_HINT, Dispatcher, feishu_delivery, omit_local_links, private_reply
-from native import Busy, Rejected, Unknown, _Connection
+from native import Busy, Native, Rejected, Unknown, _Connection
 from site_app import App
 
 
@@ -234,6 +234,16 @@ class DispatcherTest(TestCase):
         self.assertFalse(self.sent())
         self.pump(c)
         note = self.current(c)["items"][0]["content"][0]["text"]
+        self.assertTrue(note.startswith("【飞书】Summarize\n群内发言人 · "))
+        guest = SimpleNamespace(guest=True, reader=Mock(), _queue_target=Mock())
+        guest.reader.call.return_value = {"queuedSubmission": {"id": "q", "clientUserMessageId": "m"}}
+        payload = [{"type": "text", "text": note}]
+        self.assertEqual(Native._enqueue(guest, c, payload, "m")[0], "q")
+        guest.reader.call.assert_called_once_with("thread/queue/add", threadId=c["thread"],
+                                                  input=payload, clientUserMessageId="m")
+        with self.assertRaises(Busy):
+            Native._enqueue(guest, c, [{"type": "text", "text": "unverified"}], "m")
+        self.assertEqual(guest.reader.call.call_count, 1)
         self.assertIn("仅供参考", note)
         self.assertIn("Bea", note)
         self.assertIn("Discuss orange", note)

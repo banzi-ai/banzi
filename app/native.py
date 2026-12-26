@@ -1202,8 +1202,8 @@ class _Connection:
 
 
 # A submission may still belong to an older running turn after an update.
-# Bind only the construction of new writers. The gate, live app-server and
-# pending client ID of an existing writer must remain owned by the same Native.
+# Bind new submissions. An unfinished turn retains its original app-server
+# and pending client ID even when a later generation handles the submission.
 WRITER_PROTOCOL = 1
 _task_connection = ContextVar("task_connection", default=None)
 
@@ -1215,6 +1215,9 @@ def task_writer(connection):
         yield
     finally:
         _task_connection.reset(marker)
+
+
+_HostConnection = _Connection
 
 
 class Native:
@@ -1340,7 +1343,7 @@ class Native:
         # A large thread/read on the general reader can hold up unrelated
         # pages. Reuse a hot reader, with one extra slot for overlapping reads.
         # An injected transport owns its own connection lifecycle.
-        if not isinstance(self.reader, _Connection):
+        if not isinstance(self.reader, _HostConnection):
             yield self.reader
             return
         with self._history_gate:
@@ -1371,7 +1374,7 @@ class Native:
             with slot as api:
                 # turns/list lacks cwd/project. Always verify the same thread
                 # and app-server process, including for unchanged responses.
-                scope = api.history_process() if isinstance(api, _Connection) else nullcontext()
+                scope = api.history_process() if isinstance(api, _HostConnection) else nullcontext()
                 with scope:
                     yield api, api.read(c, False)
 
@@ -1747,21 +1750,33 @@ class Native:
             )
         return q["id"], "已入原队列"
 
+    def _submission_writer(self, c, *, collaboration=False):
+        """Under the thread gate, close a superseded writer only on proven completion."""
+        tid = c["thread"]
+        api = self.writers.get(tid)
+        if api is None:
+            return None
+        connection = _task_connection.get()
+        # Generations may subclass one another. A full read on the old writer
+        # must confirm its exact turn (or lost receipt) before a new one owns it.
+        changed = connection is not None and type(api) is not connection
+        if not (changed or (not collaboration and api.turn
+                            and getattr(api, "executable", None)
+                            and codex_runtime.is_outdated(api.executable))):
+            return api
+        try:
+            if not self._finished(api, api.read(c)):
+                return api
+        except (Unknown, OSError) as error:
+            # This submission hasn't touched the thread yet.
+            raise Busy() from error
+        self._release(tid, api)
+        return None
+
     def send(self, m, c, payload, client_id):
         tid = c["thread"]
         with self._gate(tid):
-            api = self.writers.get(tid)
-            # The final reply may have arrived just before the writer watcher
-            # releases it. Retire only after verifying the exact completed turn.
-            if (
-                api
-                and api.turn
-                and getattr(api, "executable", None)
-                and codex_runtime.is_outdated(api.executable)
-                and self._finished(api, api.read(c))
-            ):
-                self._release(tid, api)
-                api = None
+            api = self._submission_writer(c)
             if api:
                 return api.send(m, c, payload, client_id)
             return self._new_writer(m, c, payload, client_id)
@@ -1812,9 +1827,7 @@ class Native:
         """Start a distinct collaboration. Only an explicit follow-up may steer it."""
         tid = self._collaboration_target(m, c, client_id)
         with self._gate(tid):
-            # Only the watcher/full read may retire an existing writer. Even a
-            # missing start receipt can hide a running turn on that connection.
-            if tid in self.writers:
+            if self._submission_writer(c, collaboration=True) is not None:
                 raise Busy()
             return self._new_writer(m, c, payload, client_id, collaboration=True)
 

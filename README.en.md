@@ -132,7 +132,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.58/Banzi-Community-0.2.0-alpha.58.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.60/Banzi-Community-0.2.0-alpha.60.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -200,7 +200,9 @@ Owners can see dates, versions and progress such as “3/5 completed” in task 
 
 The official standalone launcher checks [GitHub releases](https://github.com/banzi-ai/banzi/releases) at startup and every six hours while running, including alpha previews. Banzi verifies the archive’s SHA-256 and keeps the launcher folder intact.
 
-**Compatible updates can take effect while work continues.** Running tasks and corrections stay in the original conversation. New tasks use the new version. Refresh the web page to see changes. The first upgrade from older builds and changes to storage, permissions, the Feishu client or runtime dependencies still wait for pending work and messages to finish, followed by about 30 seconds of idle time and a backup.
+**Routine updates can go live while agents are busy.** Once the new version passes its checks, it takes new work. An ongoing request, its corrections and its final reply stay on the original version. Another conversation with the same agent can use the new version right away. Refresh the web page to see interface changes.
+
+This covers compatible updates to the web app, Feishu message handling, collaboration, planning and business tools. Installing this update mechanism for the first time or changing the database, permission boundaries, connection protocols or runtime dependencies still requires a backup after all work has finished and the service has been idle for about 30 seconds.
 
 If the new version fails its startup checks, Banzi rolls back automatically. Once the new version accepts work, Banzi keeps the current data and skips restoring the old backup. Updates, failures and rollbacks are silent. Open Settings at the top right to see the running version and the automatic update switch.
 

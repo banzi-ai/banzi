@@ -470,6 +470,42 @@ class Collaboration(Fixture):
     def correct(self, client="follow", turn="new"):
         return self.client.steer_collaboration(self.member, self.c, self.follow, client, turn)
 
+    def test_new_generation_cannot_take_an_active_collaboration(self):
+        self.active_collaboration()
+
+        class Updated(native._Connection):
+            send_collaboration = Mock(return_value=("second", "已提交"))
+
+        def submit():
+            return self.client.send_collaboration(self.member, self.c, self.payload, "next")
+
+        with native.task_writer(Updated):
+            with self.assertRaises(native.Busy):
+                submit()
+            self.assertEqual(self.correct(), ("new", "插话"))
+            self.api.close.assert_not_called()
+            self.assertIs(self.client.writers["thread"], self.api)
+            Updated.send_collaboration.assert_not_called()
+            self.post["status"] = dict(type="idle")
+            self.post["turns"][-1]["status"] = "completed"
+            self.assertEqual(submit(), ("second", "已提交"))
+        self.api.close.assert_called_once_with()
+        self.assertIs(type(self.client.writers["thread"]), Updated)
+        Updated.send_collaboration.assert_called_once_with(self.member, self.c, self.payload, "next")
+        self.client._connect.assert_not_called()
+
+    def test_generation_change_keeps_an_unconfirmed_collaboration(self):
+        self.active_collaboration(lost=True)
+        self.post["status"] = dict(type="idle")
+        self.post["turns"].pop()
+        with native.task_writer(type("Updated", (native._Connection,), {})):
+            with self.assertRaises(native.Busy):
+                self.client.send_collaboration(self.member, self.c, self.payload, "next")
+        self.assertIs(self.client.writers["thread"], self.api)
+        self.assertEqual(self.api.pending_client, "client")
+        self.api.close.assert_not_called()
+        self.assertEqual(self.methods(), ["thread/read"])
+
     def test_follow_up_uses_only_existing_writer_and_exact_turn(self):
         for guest in (True, False):
             for desktop in (True, False):
@@ -754,14 +790,22 @@ class Collaboration(Fixture):
         for case in ("active","incomplete","changed","pending","permission","network","root","wrong","already"):
             with self.subTest(case=case):
                 self.held_desktop()
-                if case == "active": self.post["turns"][-1].update(status="inProgress")
-                if case == "incomplete": self.post["turns"][-1].pop("completedAt")
-                if case == "changed": self.post["updatedAt"] = 8
-                if case == "pending": self.queue[-1] = dict(data=[dict(id="other")])
-                if case == "permission": self.saved["approval_policy"] = "never"
-                if case == "network": self.saved["permission_profile"]["network"] = "enabled"
-                if case == "root": self.saved["runtime_workspace_roots"].append(str(self.root))
-                if case == "wrong": self.pre["projectId"] = "other"
+                if case == "active":
+                    self.post["turns"][-1].update(status="inProgress")
+                if case == "incomplete":
+                    self.post["turns"][-1].pop("completedAt")
+                if case == "changed":
+                    self.post["updatedAt"] = 8
+                if case == "pending":
+                    self.queue[-1] = dict(data=[dict(id="other")])
+                if case == "permission":
+                    self.saved["approval_policy"] = "never"
+                if case == "network":
+                    self.saved["permission_profile"]["network"] = "enabled"
+                if case == "root":
+                    self.saved["runtime_workspace_roots"].append(str(self.root))
+                if case == "wrong":
+                    self.pre["projectId"] = "other"
                 if case == "already":
                     self.post["turns"][0]["items"] = [dict(type="userMessage", content=self.payload)]
                 with self.assertRaises(native.Unknown if case == "already" else native.Rejected):
@@ -1352,6 +1396,39 @@ class WriterLifecycleTests(unittest.TestCase):
         api.close = Mock()
         api.read = Mock(return_value={"status": {"type": "active"}})
         return api
+
+    def test_completed_writer_handoff_tracks_each_task_generation(self):
+        original = self.writer()
+        with patch.object(native, "threading", wraps=threading, Thread=Mock()):
+            prior = original
+            for number in range(2):
+                prior.close = Mock()
+                prior.read = Mock(return_value=dict(status=dict(type="idle"), turns=[
+                    dict(id=prior.turn, status="completed", items=[])]))
+                current = type("Updated", (type(prior),), {
+                    "send": Mock(return_value=("next", "已提交"))})
+                client = f"client-{number}"
+                with native.task_writer(current):
+                    self.assertEqual(self.client.send({}, self.chat, [], client), ("next", "已提交"))
+                prior.close.assert_called_once_with()
+                prior.read.assert_called_once_with(self.chat)
+                current.send.assert_called_once_with({}, self.chat, [], client)
+                prior = self.client.writers[self.chat["thread"]]
+                self.assertIs(type(prior), current)
+                prior.turn = "next"
+        self.assertIsNone(native._task_connection.get())
+
+    def test_active_writer_keeps_follow_up_and_read_failure_never_replays(self):
+        api = self.writer()
+        api.send = Mock(return_value=("first", "插话"))
+        with native.task_writer(type("Updated", (native._Connection,), {})):
+            self.assertEqual(self.client.send({}, self.chat, [], "follow"), ("first", "插话"))
+            api.read.side_effect = native.Unknown("no proof")
+            with self.assertRaises(native.Busy):
+                self.client.send({}, self.chat, [], "retry")
+        api.send.assert_called_once_with({}, self.chat, [], "follow")
+        api.close.assert_not_called()
+        self.assertIs(self.client.writers[self.chat["thread"]], api)
 
     def test_rename_only_after_verifying_original_thread_without_resume(self):
         api = self.writer()

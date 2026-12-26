@@ -103,6 +103,68 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(updater.current(settings.BASE, self.home, updater.state(self.home)),
                          (self.next, self.version))
 
+    def test_task_graph_keeps_one_resource_owner_and_pins_its_imports(self):
+        import banzi_inference
+        import team
+
+        replace(self.next, "site_app.py", "def _handle_action(self, role, act, x, preference):",
+                'def _handle_action(self, role, act, x, preference):\n        return "changed"')
+        replace(self.next, "team.py", "def member(self, t, mid):",
+                "def member(self, t, mid):\n        import extensions\n"
+                '        return extensions._adapter("shared_read")')
+        replace(self.next, "messages.py", "def _run_batch(self, cid, tid, t, c, base, m, api, todo):",
+                'def _run_batch(self, cid, tid, t, c, base, m, api, todo):\n        return "changed"')
+        self.offer()
+        current = self.units.current
+        modules = current.runtime.modules
+        owner = object.__new__(team.Team)
+        owner.ego = team.space
+        view = live._team_view(owner, current.runtime)
+        self.assertIs(view.member({}, ""), modules["shared_read"])
+        self.assertIs(view.ego, modules["team"].space)
+        owner.ego = Mock()
+        self.assertIs(view.ego, owner.ego)
+        self.assertIs(modules["native"]._HostConnection, native._Connection)
+        self.assertIs(modules["banzi_inference"]._SLOT, banzi_inference._SLOT)
+        self.assertEqual(current.web.app.handle("owner", "members", {}), "changed")
+        self.assertEqual(self.request("/api/members", b"{}")[0], 403)
+        with patch.object(self.app.f, "connect") as connect:
+            current.comm.connect("new", {})
+            connect.assert_called_once_with("new", {})
+
+    def test_read_only_helper_uses_only_activated_bytes_and_keeps_its_session(self):
+        import base64
+        from hashlib import sha256
+        import io
+        import zipfile
+        import local_units as local
+
+        control = self.home / "control"
+        control.mkdir()
+        replace(self.next, "guest_browser.mjs", "// Fixed", "// Next")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            for name in [k + ".py" for k in live._WORKERS] + [live._BROWSER]:
+                archive.write(self.next / name, f"Banzi-Community-{self.version}/{name}")
+        data = buf.getvalue()
+        release = local.source.Release(self.version, sha256(data).hexdigest(), len(data))
+        saved = control / (release.digest + ".zip")
+        saved.write_bytes(data)
+        (control / "pending.json").write_bytes(local._record(release, settings.VERSION))
+        with (patch("settings.desktop", return_value=True), patch.object(local, "_home", return_value=control),
+              patch.object(local, "_CONTROL", str(control))):
+            self.assertIsNone(local.browser_session())
+            (control / "pending.json").rename(control / "active.json")
+            session = local.browser_session()
+            adapter = session.__globals__["_adapter"]("scoped_browser")
+            self.assertEqual(adapter.settings.VERSION, self.version)
+            saved.write_bytes(data[:-1] + b"!")
+            with self.assertRaises(local.source.UpdateError):
+                local.browser_session()
+            script = base64.b64decode(adapter._browser_module.split(",", 1)[1])
+            self.assertIn(b"// Next", script)
+            self.assertIn((settings.BASE / "ego.mjs").as_uri().encode(), script)
+
     def test_no_partial_activation_on_failed_persistence_or_stale_candidate(self):
         original = self.units.current
         candidate = self.units.prepare(self.next, self.version)
@@ -118,7 +180,7 @@ class ServiceTests(unittest.TestCase):
 
     def test_fail_closed_on_fixed_code_protocol_and_runtime_changes(self):
         original = self.units.current
-        for name, extra in [("team.py", b"\n# schema"), ("feishu.cjs", b"\n// SDK"),
+        for name, extra in [("team.py", b"\nclass Store: pass\n"), ("feishu.cjs", b"\n// SDK"),
                             ("guides/ego.md", b"\nchanged"), ("template.md", b"\nchanged"),
                             ("native.py", b"\nraise AssertionError()")]:
             with self.subTest(name):
@@ -182,3 +244,96 @@ class ServiceTests(unittest.TestCase):
              patch.object(updater, "cold_monitor") as cold:
             updater.live_monitor(self.http, self.home)
         cold.assert_called_once_with(self.http, self.home)
+
+
+class InFlightHandoff(unittest.TestCase):
+    """Actual intake, task routing and receipts with synthetic Feishu and Codex."""
+
+    def setUp(self):
+        from tests.test_dispatcher2 import DispatcherTest
+
+        ServiceTests.setUp(self)
+        case = self.case = DispatcherTest()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        self.http.app = case.app
+        self.units = live.Units(self.http)
+        for avatar in case.team.avatars:
+            (self.next / avatar["file"]).write_bytes(b"fixture")
+        replace(self.next, "messages.py", "def note(self, c, b):",
+                'def note(self, c, b):\n        if b["via"] == "飞书": return "new " + b["text"]')
+        replace(self.next, "messages.py", "def note(b):",
+                'def note(b):\n        return "【协作】new " + b["text"]')
+        replace(self.next, "bridge.py", "def send(self, b, text, paths):",
+                'def send(self, b, text, paths):\n        text = "new " + text')
+
+    def switch(self):
+        pipe = self.case.b.pipes["deputy"]
+        candidate = self.units.prepare(self.next, self.version)
+        self.units.activate(candidate, lambda: None)
+        self.assertIs(candidate.comm.pipes["deputy"], pipe)
+        self.assertIs(candidate.tasks.s, self.case.d.s)
+
+    def test_supplement_stays_on_old_turn_next_message_switches_in_place(self):
+        c = self.case
+        dm = c.receive(1)
+        c.pump(dm)
+        original = c.current(dm)
+        self.switch()
+        c.receive(2, "Correction")
+        c.receive(2, "Correction")
+        c.pump(dm)
+        self.assertIs(c.current(dm), original)
+        self.assertEqual(c.log[-1][1]["input"][0]["text"].splitlines()[0], "【飞书】Correction")
+        c.finish(dm, "First answer")
+        c.receive(3, "Next")
+        c.pump(dm)
+        self.assertEqual(c.current(dm)["items"][0]["content"][0]["text"], "new Next")
+        c.finish(dm, "Second answer")
+        self.assertEqual([op for op, _ in c.log if op.startswith("turn/")],
+                         ["turn/start", "turn/steer", "turn/start"])
+        self.assertEqual([(r["message"], r["text"]) for r in c.sent()], [
+            ("om_1", "收到"), ("om_2", "收到"), ("om_2", "First answer"),
+            ("om_3", "收到"), ("om_3", "new Second answer"),
+        ])
+        self.assertFalse(c.d._task_units)
+
+    def test_group_waiter_runs_once_with_new_code_after_original_reply(self):
+        c = self.case
+        room = c.group_message(1)
+        c.pump(room)
+        c.group_message(2, who="B")
+        c.pump(room)
+        self.switch()
+        c.group_message(2, who="B")
+        c.finish(room, "First")
+        c.finish(room, "Second")
+        self.assertEqual([(r["to"], r["text"]) for r in c.sent()], [
+            ("ou_A", "收到"), ("ou_B", "收到"), ("ou_A", "First"), ("ou_B", "new Second"),
+        ])
+        self.assertEqual(sum(op == "turn/start" for op, _ in c.log), 2)
+        self.assertFalse(c.d._task_units)
+
+    def test_help_correction_targets_old_child_while_new_child_starts(self):
+        c = self.case
+        dest, src = c.app.owner(c.helper()), c.app.owner("deputy")
+        c.team.mockapi.steer_collaboration = c.steer_help
+        first = c.request_help(src)
+        c.pump(dest)
+        old = c.help_chat(dest)
+        self.switch()
+        update = c.update_help(src)
+        later = c.request_help(src, tag="second_request_2")
+        c.pump(dest, 2)
+        c.d.help.scan()
+        new = c.help_chat(dest, "second_request_2")
+        self.assertNotEqual(old["thread"], new["thread"])
+        self.assertIn("【协作】new ", c.current(new)["items"][0]["content"][0]["text"])
+        self.assertEqual(update(), dict(status="received", via="steer"))
+        self.assertEqual([p["threadId"] for op, p in c.log if op == "turn/steer"], [old["thread"]])
+        c.finish(new, "Second")
+        c.finish(old, "First")
+        c.d.help.scan()
+        self.assertEqual((first()["answer"], later()["answer"]), ("First", "Second"))
+        self.assertFalse(c.sent())
+        self.assertFalse(c.d._task_units)

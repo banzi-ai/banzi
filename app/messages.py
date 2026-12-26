@@ -741,7 +741,9 @@ class Dispatcher:
 
     def accept(self, c, request, text, files=(), via="web", origin=None, *, auto=False,
                group_context=None, group_source=None, group_issue=None):
-        runner = self._current_task()
+        # A web request or Feishu event already admitted to a version must
+        # finish intake with that version. Unstarted jobs select again at dispatch.
+        runner = self if hasattr(type(self), "planning") else self._current_task()
         with (native.task_writer(type(runner).writer_connection)
               if self.units is not None else nullcontext()):
             return runner._accept(c, request, text, files, via, origin, auto=auto,
@@ -1068,7 +1070,8 @@ class Dispatcher:
                 "Check later instructions and completed work before acting. Avoid duplicate actions.",
             ))
         if (b.get("origin") or {}).get("group"):
-            lines.insert(0, tr("群内发言人", "Group sender") + " · " + b["origin"]["speaker"])
+            # The desktop queue and steering both verify the channel prefix.
+            lines.insert(1, tr("群内发言人", "Group sender") + " · " + b["origin"]["speaker"])
             media = [b[k] for k in ("groupFileSource", "groupFileIssue") if b.get(k) in GROUP_MEDIA]
             if c.get("group") and media:
                 lines.append(tr("【群附件】", "[Group files] ") + " ".join(
@@ -1325,6 +1328,9 @@ class Dispatcher:
         # Guest connectors are granted to the original binding. Only the
         # verified child is passed to Codex for history, writing and steering.
         api = self.team.client(base)
+        return self._run_batch(cid, tid, t, c, base, m, api, todo)
+
+    def _run_batch(self, cid, tid, t, c, base, m, api, todo):
         turns = None
         for b in todo:
             if b["status"] not in ("提交中", "核实中", "已提交", "插话"):
@@ -1626,8 +1632,9 @@ class Dispatcher:
 
     def service(self, stopping=None):
         while stopping is None or not stopping.is_set():
+            runner = self._current_task()
             try:
-                self.help.scan()
+                runner.help.scan()
             except (OSError, Rejected, Unknown, ValueError, KeyError, RuntimeError):
                 # A broken workspace must not interrupt the main delivery loop.
                 pass
@@ -1642,7 +1649,7 @@ class Dispatcher:
                     else:
                         todo.add((row[0], None if k in self._intake else row[1]))
             for b in opening:
-                threading.Thread(target=self.help.prepare, args=(b,), daemon=True).start()
+                threading.Thread(target=runner.help.prepare, args=(b,), daemon=True).start()
             for job in todo:
                 if not self.gates[job].locked():
                     threading.Thread(target=self.work, args=(job,), daemon=True).start()

@@ -241,6 +241,43 @@ def _apply(units, *, restore=False):
             raise
 
 
+def browser_session():
+    """Pin the already activated image when a desktop MCP session starts.
+
+    Never use pending.json, a caller-supplied path, or a live workspace.
+    No extraction, writes or update locks are needed in the read-only client.
+    """
+    if not settings.desktop() or not os.path.lexists(_BASE / _CONTROL):
+        return None
+    home = _home()
+    active = home / "active.json"
+    if not os.path.lexists(active):
+        return None
+    release, baseline = _metadata(active)
+    if baseline != _VERSION:
+        return None
+    data = _read(home / (release.digest + ".zip"), release.size)
+    _require(len(data) == release.size and sha256(data).hexdigest() == release.digest)
+    import zipfile
+    import live_units as live
+
+    # The host validates the *entire* image before activating its descriptor.
+    # Recheck the packaged workers against the current host ABI in memory.
+    code = {}
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        prefix = release.name[:-4] + "/"
+        def read(name):
+            entry = archive.getinfo(prefix + name)
+            _require(0 < entry.file_size <= 16 * 1024 * 1024)
+            return archive.read(entry)
+        for name in live._WORKERS:
+            key = name + ".py"
+            surface, code[name] = live._surface(name, read(key))
+            _require(surface == live._surface(name, live._read(_BASE / key))[0])
+        code[live._BROWSER] = live._browser_module(read(live._BROWSER))
+    return live._Runtime(code, release.version).modules["extensions"].direct_ego
+
+
 def start(units, stop):
     """Restore synchronously before intake. A failed update leaves the host running."""
 

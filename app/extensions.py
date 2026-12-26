@@ -10,12 +10,15 @@ from native import Rejected
 
 BASE = Path(__file__).resolve().parent
 _BUNDLED = ("shared_read", "scoped_browser", "metric_tool", "skill_clients", "ego_recovery")
+_generation_modules = {}
 
 
 @lru_cache
 def _load(name):
     if name not in _BUNDLED:
         raise Rejected("Unknown local adapter")
+    if name in _generation_modules:
+        return _generation_modules[name]
     path = BASE / (name + ".py")
     if not path.is_file() or path.resolve() != path or path.stat().st_nlink != 1:
         raise Rejected("班子组件缺失，已停止对应操作")

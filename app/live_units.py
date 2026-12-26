@@ -7,6 +7,7 @@ Existing request threads hold references to their own generation.
 """
 
 import ast
+import base64
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -31,44 +32,36 @@ def require(ok):
         raise Incompatible("This release needs a full update")
 
 
-# Only implementations behind the existing admission points may change.
-# Signatures, decorators, defaults, imports, constructors, gates, data and
-# control protocols must be identical. Unknown changes take the cold path.
-_METHODS = {
-    "site_app": {
-        "App": {"handle", "conversations", "summary_users"},
-        "Handler": {"log_message"},
-    },
-    "bridge": {
-        "Bridge": set(
-            "request_names sync_owner_name sync_name info dialogues reconnected "
-            "_retry_media _reject_media _dispatch recover_direct _receive_group "
-            "receive ack send".split()
-        )
-    },
-    "messages": {
-        "Dispatcher": {"_pump_thread", "guide", "note", "relay_question"}
-    },
-    "native": {
-        "_Connection": {"_start_turn"}
-    },
+# The host owns process lifetime, one durable store, locks and authenticated
+# transports. Everything inside an application generation is loaded together,
+# including function-local imports on the second or later poll of an old job.
+_WORKERS = frozenset("""
+    site_app bridge messages native team extensions dialogs help_updates deputy
+    referral shared_read scoped_browser skill_api skill_clients horse_plans
+    plan_reports forecast banzi_inference
+""".split())
+
+# Check the small shared protocol, not a list of patchable function bodies.
+# An incompatible on-disk migration or security boundary needs a host upgrade.
+_HOST = {
+    "team": {"Store": None, "Team": {"__init__"}, "": {"allowed", "ensure"}},
+    "site_app": {"App": {"__init__", "role", "handle"}, "Handler": {"safe", "handle_call"},
+                 "_WebServer": None, "_WebUnit": None},
+    "bridge": {"Pipe": None, "Bridge": {"__init__", "listener", "access", "destination",
+                                       "_consume", "_room_worker", "connect"},
+               "": {"_comm_entry", "permitted_sender"}},
+    "messages": {"Dispatcher": {"__init__", "service", "_dispatch", "_current_task",
+                                "check_access", "_pump_thread", "_index_jobs", "next_arrival"}},
+    "native": {"_Connection": {"_start_turn", "__init__"}, "Native": {"__init__", "_gate"},
+               "": {"key", "task_writer"}},
 }
-_FUNCTIONS = {
-    "site_app": {"_skill_text", "_display_fields", "skill_hint"},
-    "bridge": {"attachment_name", "receive_files", "discard_duplicates", "media_check_fields"},
-    "messages": {"feishu_delivery"},
-}
-# Rebind these callers so they resolve generation-local helpers and VERSION.
-# Their own implementations must stay identical. This keeps login, access,
-# routing, queue transitions, deduplication and protocol checks in the host.
-_FIXED_CALLERS = {
-    "App": {"handle", "conversations", "summary_users"},
-    "Bridge": {"sync_owner_name", "sync_name", "_retry_media", "_reject_media",
-               "_dispatch", "recover_direct", "_receive_group", "receive", "ack", "send"},
-    "Dispatcher": {"_pump_thread", "guide", "relay_question"},
-    "_Connection": {"_start_turn"},
-}
+# Generation methods called by the host keep their calling conventions.
+_PORTS = {"bridge": {"Bridge": {"receive", "send", "ack", "info", "_dispatch"}},
+          "site_app": {"App": {"_handle_action"}},
+          "messages": {"Dispatcher": {"note", "_route_pending", "_accept", "_run_batch"}},
+          "team": {"Team": {"client", "get", "save"}}}
 _ASSETS = {"index.html", "style.css", "ui.js", "chat_format.js", "i18n.js", "banzi.png"}
+_BROWSER = "guest_browser.mjs"
 _SUFFIXES = {".py", ".pyw", ".js", ".cjs", ".mjs", ".json", ".cmd", ".command",
              ".ps1", ".html", ".css", ".png"}
 
@@ -88,53 +81,142 @@ def _files(root):
 
 
 def _surface(name, raw):
-    """Compare the host code; return just the eligible, explicitly named bodies."""
+    """Keep ingress, storage, permissions and long-lived resources host-owned."""
     tree = ast.parse(raw, filename=name + ".py")
-    methods = _METHODS[name]
-    parts = {}
-    for entry in tree.body:
-        if isinstance(entry, ast.ClassDef) and entry.name in methods:
-            parts[entry.name] = {}
-            for item in entry.body:
-                if isinstance(item, ast.FunctionDef) and item.name in methods[entry.name]:
-                    require(item.name not in parts[entry.name])
-                    parts[entry.name][item.name] = item
-            require(parts[entry.name].keys() == methods[entry.name])
-        elif isinstance(entry, ast.FunctionDef) and entry.name in _FUNCTIONS.get(name, ()):
-            parts.setdefault("", {})[entry.name] = entry
-    require(set(parts) - {""} == methods.keys())
-    # Retain all the original definition metadata in the ABI comparison.
-    import copy
-    implementations = copy.deepcopy(parts)
-    for owner, functions in parts.items():
-        for item in functions.values():
-            if item.name not in _FIXED_CALLERS.get(owner, ()):
-                item.body = []
-    return ast.dump(tree), implementations
+    pinned = {}
+    for owner, names in _HOST.get(name, {}).items():
+        node = tree
+        if owner:
+            found = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == owner]
+            require(len(found) == 1)
+            node = found[0]
+        if names is None:
+            pinned[owner] = ast.dump(node)
+            continue
+        for method in names:
+            found = [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == method]
+            require(len(found) == 1)
+            pinned[owner, method] = ast.dump(found[0])
+    for owner, names in _PORTS.get(name, {}).items():
+        nodes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == owner]
+        require(len(nodes) == 1)
+        for method in names:
+            found = [n for n in nodes[0].body if isinstance(n, ast.FunctionDef) and n.name == method]
+            require(len(found) == 1)
+            pinned[owner, method] = ast.dump(found[0].args)
+    # No new startup actions while a candidate is being checked. Keep module
+    # initialization declarative; never execute launchers or run a second main.
+    require(not any(isinstance(n, (ast.Raise, ast.While, ast.With, ast.For)) for n in tree.body))
+    return pinned, compile(tree, str(settings.BASE / (name + ".py")), "exec", dont_inherit=True)
 
 
-def _module(original, methods, version):
-    # Evaluate only the selected functions. Never re-run module startup, mutate
-    # sys.modules, replace exception classes, or start another dispatcher.
-    module = ModuleType(original.__name__)
-    namespace = vars(module)
-    namespace.update(vars(original))
-    local_settings = ModuleType("settings")
-    vars(local_settings).update(vars(settings))
-    local_settings.VERSION = version
-    namespace.update(settings=local_settings, VERSION=version)
-    for owner, items in methods.items():
-        body = list(items.values())
-        if owner:
-            base = getattr(original, owner)
-            node = ast.parse(f"class {owner}({owner}): pass").body[0]
-            node.body = body
-            body = [node]
-        tree = ast.fix_missing_locations(ast.Module(body=body, type_ignores=[]))
-        exec(compile(tree, original.__file__, "exec", dont_inherit=True), namespace)
-        if owner:
-            require(issubclass(namespace[owner], base))
-    return module
+class _Runtime:
+    """One immutable import graph per verified bundle, without a global reload.
+
+    The package directory can disappear immediately after prepare. Keep code in
+    memory. Paths to the database, guides, MCP entry points and installed skills
+    always refer to the stable installation, never the temporary extraction.
+    """
+    def __init__(self, code, version):
+        import builtins
+        self.code = dict(code)
+        self.browser = self.code.pop(_BROWSER)
+        self.modules = {}
+        self.builtins = dict(vars(builtins), __import__=self._import)
+        config = ModuleType("settings")
+        vars(config).update(vars(settings))
+        config.VERSION = version
+        self.modules["settings"] = config
+        # Load eagerly. No unvalidated file lookup on deferred imports.
+        for name in ("native", "extensions", "team", *sorted(_WORKERS)):
+            self.load(name)
+
+    def _import(self, name, globals=None, locals=None, fromlist=(), level=0):
+        if not level and (name in self.modules or name in self.code):
+            return self.load(name)
+        return __import__(name, globals, locals, fromlist, level)
+
+    def load(self, name):
+        if name in self.modules:
+            return self.modules[name]
+        module = self.modules[name] = ModuleType(name)
+        module.__file__ = str(settings.BASE / (name + ".py"))
+        module.__dict__["__builtins__"] = self.builtins
+        exec(self.code[name], vars(module))
+        if name == "native":
+            # Exceptions, task-local writer and open transports cross generations.
+            for key in ("Rejected", "Unknown", "Busy", "OtherWriter", "GuidePending", "_task_connection"):
+                setattr(module, key, getattr(native, key))
+            module._HostConnection = native._Connection
+            module._Connection = type("VersionWriter", (module._Connection, native._Connection), {})
+        if name == "extensions":
+            module._generation_modules = self.modules
+        if name == "scoped_browser":
+            module._browser_module = self.browser
+        if name == "team":
+            import team
+            module.Store = team.Store
+            # Clients in the common pool are resource owners, not version views.
+            module.Native = native.Native
+        if name in ("shared_read", "skill_api", "scoped_browser", "banzi_inference"):
+            original = __import__(name)
+            for key in ("LOCK", "_CAPACITY", "_guard", "_locks", "_SLOT"):
+                if hasattr(original, key):
+                    setattr(module, key, getattr(original, key))
+        return module
+
+
+def _pin(view, **refs):
+    """Data descriptors shadow references without changing the shared host dict."""
+    def bound(value):
+        return property(lambda _: value)
+    cls = type(view)
+    result = object.__new__(type(cls.__name__ + "View", (cls,),
+                                 {k: bound(v) for k,v in refs.items()}))
+    result.__dict__ = vars(view)
+    return result
+
+
+def _team_view(owner, runtime):
+    import team
+    if runtime is None or not isinstance(owner, team.Team):
+        return owner
+    impl = runtime.modules["team"].Team
+    worker = runtime.modules["native"].Native
+
+    def client_view(api):
+        if type(api) is not native.Native:
+            return api
+        view = object.__new__(worker)
+        view.__dict__ = vars(api)
+        return view
+
+    class TeamView(impl):
+        @property
+        def ego(self):
+            return runtime.modules["team"].space if owner.ego is team.space else owner.ego
+
+        @property
+        def api(self):
+            return client_view(owner.api)
+
+        def client(self, c):
+            return client_view(super().client(c))
+
+    view = object.__new__(TeamView)
+    view.__dict__ = vars(owner)
+    return view
+
+
+def _browser_module(raw):
+    # Keep the installed Ego interface and the new adapter together after the
+    # staged directory goes away. No command or URL comes from a tool caller.
+    text = raw.decode("utf8")
+    anchor = "from './ego.mjs'"
+    require(text.count(anchor) == 1 and len(raw) <= 512 * 1024)
+    url = (settings.BASE / "ego.mjs").as_uri()
+    pinned = text.replace(anchor, "from " + json.dumps(url)).encode()
+    return "data:text/javascript;base64," + base64.b64encode(pinned).decode("ascii")
 
 
 def _contract(root, version, *, candidate=False):
@@ -143,8 +225,11 @@ def _contract(root, version, *, candidate=False):
     for path in _files(root):
         raw = _read(path)
         name = path.stem
-        if path.suffix == ".py" and name in _METHODS:
+        if path.suffix == ".py" and name in _WORKERS:
             fixed[path.name], methods[name] = _surface(name, raw)
+        elif path.name == _BROWSER:
+            methods[_BROWSER] = _browser_module(raw)
+            fixed[path.name] = "ego-adapter-1"
         elif path.name == "settings.py":
             text = raw.decode().replace("\r\n", "\n")
             marker = f'VERSION = "{version}"'
@@ -158,7 +243,7 @@ def _contract(root, version, *, candidate=False):
             fixed[path.name] = info
         elif path.name not in _ASSETS:
             fixed[path.name] = sha256(raw.replace(b"\r\n", b"\n")).digest()
-    require(methods.keys() == _METHODS.keys())
+    require(methods.keys() == _WORKERS | {_BROWSER})
     # The desktop keeps private skills alongside the bundled ones. Refer only
     # to the distribution files, never enumerate installed business skills.
     bundled = {"guides/banzi-common/SKILL.md", "guides/banzi-common/牛.md",
@@ -191,6 +276,7 @@ class Generation:
     tasks: object
     host: object
     previous: str
+    runtime: object = None
 
 
 class Units:
@@ -204,18 +290,33 @@ class Units:
         # Attach before the first HTTP request, incoming event or task scan.
         http.units = http.app.f.units = http.app.d.units = self
 
-    def _build(self, base, version, previous, site, comm, tasks, writer):
+    def _build(self, base, version, previous, site, comm, tasks, writer, runtime=None):
         app = self.http.app
         web = self.site.web_unit(self.http, site, base)
         channel = bridge.comm_unit(app.f, comm)
         runner = messages.task_unit(app.d, tasks)
         require(writer.WRITER_PROTOCOL == native.WRITER_PROTOCOL)
         type(runner).writer_connection = writer._Connection
+        owner = _team_view(app.t, runtime)
+        # Keep one queue, but give each version its own handlers and all nested
+        # callbacks. In particular an old send must not re-enter current.comm.
+        channel = _pin(channel, team=owner)
+        runner = _pin(runner, team=owner, sender=channel.send, check=channel.access,
+                      ack=channel.ack, report_bridge=channel)
+        type(channel).d = property(lambda _: runner)
+        helper = tasks.Collaboration(runner)
+        helper.finished = app.d.help.finished
+        helper.directories = app.d.help.directories
+        router = tasks.dialogs.Router(runner)
+        type(runner).help = property(lambda _: helper)
+        type(runner).dialogs = property(lambda _: router)
+        type(runner).planning = tasks.horse_plans
+        web.app = _pin(web.app, t=owner, d=runner, f=channel)
         info = web.app.handle(None, "check", {})
         require(info["version"] == version and info["desktop"] == app.desktop)
-        require(web.app.d is app.d and web.app.f is app.f and web.app.t is app.t)
+        require(web.app.d.s is app.d.s and web.app.f.pipes is app.f.pipes and owner.s is app.t.s)
         require(all(web.assets.values()))
-        return Generation(version, web, channel, runner, self, previous)
+        return Generation(version, web, channel, runner, self, previous, runtime)
 
     def prepare(self, base: Path, version: str):
         """Prepare from a freshly verified release off the request path."""
@@ -224,13 +325,12 @@ class Units:
         require(base.resolve(strict=True) == base and base.is_dir())
         try:
             contract, methods = _contract(base, version, candidate=True)
-        except (FileNotFoundError, KeyError) as exc:
+        except (FileNotFoundError, KeyError, SyntaxError) as exc:
             raise Incompatible() from exc
         require(contract == self._fixed)
-        modules = [_module(mod, methods[key], version) for key, mod in (
-            ("site_app", self.site), ("bridge", bridge), ("messages", messages),
-            ("native", native))]
-        return self._build(base, version, current.version, *modules)
+        runtime = _Runtime(methods, version)
+        modules = [runtime.modules[name] for name in ("site_app", "bridge", "messages", "native")]
+        return self._build(base, version, current.version, *modules, runtime=runtime)
 
     def activate(self, candidate, persist):
         # Keep the old generation reachable until the new selection has been

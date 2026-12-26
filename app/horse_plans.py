@@ -437,10 +437,12 @@ def serve(dispatcher, stop, gate=None):
         if gate and not gate.enter():
             return
         try:
-            tick(dispatcher)
-            bridge = getattr(dispatcher, "report_bridge", None)
+            current = dispatcher._current_task() if getattr(dispatcher, "units", None) else dispatcher
+            impl = getattr(type(current), "planning", None)
+            (impl.tick if impl else tick)(current)
+            bridge = getattr(current, "report_bridge", None)
             if bridge is not None:
-                plan_reports.flush(bridge, datetime.now())
+                (impl.plan_reports if impl else plan_reports).flush(bridge, datetime.now())
         except Exception:
             LOG.warning("Goal scheduler unavailable.")
         finally:

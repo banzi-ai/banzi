@@ -287,8 +287,6 @@ class App:
         return users
 
     def handle(self, role, act, x):
-        import horse_plans
-
         team = self.t
         s = team.s
         if act == "login":
@@ -319,6 +317,12 @@ class App:
             ensure(preference is not None and not preference.locked)
             ensure(set(x) == {"enabled"} and type(x["enabled"]) is bool)
             return dict(autoUpdate=preference.set(x["enabled"]))
+        return self._handle_action(role, act, x, preference)
+
+    def _handle_action(self, role, act, x, preference):
+        import horse_plans
+
+        team = self.t
         t = team.get()
         mid = x.get("mid", "")
         if act == "autonomy":

@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.60 | 用隔离的临时安装和模拟传输验证连续换版、旧任务补充、协作并行、同群下一条消息使用新版、回执丢失和回退。验证桌面占用原会话时，群消息保留渠道标识和发言人并进入原队列。 |
 | 班子 Banzi 0.2.0-alpha.58 | 用模拟群消息核对直连与跨成员协作的技能调用，覆盖原发起人变更、授权撤销和只读报表路径。未向真实群聊发消息。 |
 | 班子 Banzi 0.2.0-alpha.57 | 验证一个主对话和两张协作单并行运行，暂停只影响指定协作。使用临时 Codex 实测独立对话创建与重启后接续，执行与回传采用模拟消息。 |
 | 班子 Banzi 0.2.0-alpha.56 | 隔离测试覆盖更新时继续处理原任务、原会话补充、新请求换版、结果去重、更新失败及关闭自动更新。未使用真实飞书消息。 |
@@ -73,6 +74,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.60** uses temporary installations and simulated transports to check consecutive updates, corrections to ongoing work, concurrent collaboration, new requests in the same group, missing receipts and rollback. The tests also check that group messages retain their channel and sender when queued while the desktop holds the conversation.
 
 **Banzi 0.2.0-alpha.58** uses simulated group messages to check direct and delegated skill access, sender changes, revocation and read-only report paths. No messages were sent to a live group.
 
