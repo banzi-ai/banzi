@@ -6,11 +6,12 @@ const {pipeline}=require('node:stream/promises');
 const io=require('node:readline').createInterface({input:process.stdin});
 const emit=o=>process.stdout.write(JSON.stringify(o)+'\n');
 const logger=Object.fromEntries(['log','warn','error','trace','info','debug','fatal'].map(k=>[k,()=>{}]));
-let ch,app,principal,stage,recover,updateInbound;
+let ch,app,principal,stage,recover,updateInbound,verifiedChannel;
 const allowGuests=(process.env?.BANZI_ALLOW_GUESTS??'1')==='1';
 const english=process.env?.BANZI_LANG==='en';
 const check=ok=>{if(!ok)throw Error('unverified')};
 function start(b){
+ verifiedChannel=undefined;
  app=minimal(b);
  // Do not enumerate the roster. Only read names for a verified message.
  ch=createLarkChannel({appId:app.client_id,appSecret:app.client_secret,logger,resolveSenderNames:false,includeRawEvent:true,
@@ -37,13 +38,27 @@ function signMessage(fields){
 function mediaProof(who,dm,type,body){
  return signMessage(['banzi-media-v1',app.client_id,'p2p',who,dm.chat,dm.message,dm.at,type,body]);
 }
-function botId(){
- const id=ch.getBotIdentity().openId;
+function checkedBotId(id){
  check(typeof id==='string'&&/^ou_[\w-]+$/.test(id));
  return id;
 }
-function groupProof(who,row,type,body,slots){
- const fields=[app.client_id,botId(),who,row.chat,row.message,row.at,type,body];
+const botId=()=>checkedBotId(ch.getBotIdentity().openId);
+// A verify-only client has no websocket and the SDK has not populated its
+// identity yet. Use the same authenticated endpoint as the SDK, once per
+// check. Never accept a caller-supplied identity or keep one across checks.
+async function verifiedBotId(channel){
+ check(channel===ch&&channel===verifiedChannel);
+ let info;
+ try{info=channel.getBotIdentity?.()}
+ catch(error){if(error?.code!=='not_connected')throw error}
+ if(info!=null)return checkedBotId(info.openId);
+ const result=await channel.rawClient.request({url:'/open-apis/bot/v3/info',method:'GET'});
+ check(channel===ch&&channel===verifiedChannel&&(result?.code===undefined||result.code===0)
+    &&result?.bot&&(!Object.hasOwn(result.bot,'app_id')||result.bot.app_id===app.client_id));
+ return checkedBotId(result.bot.open_id);
+}
+function groupProof(who,row,type,body,slots,self=botId()){
+ const fields=[app.client_id,self,who,row.chat,row.message,row.at,type,body];
  return slots?signMessage(['banzi-mention-v2',...fields,slots]):signMessage(['banzi-mention-v1',...fields]);
 }
 // Some message reads omit parent_id. Bind only the direct quote from the
@@ -66,9 +81,9 @@ async function originalPost(j){
 // message before dispatch and every send, including after a restart or upload.
 // No DM grants, directory names, chat history or other messages prove a mention.
 async function groupAccess(who,j){
- const startedAt=Date.now();
+ const startedAt=Date.now(),channel=ch;
  const denied={ok:false},unknown={ok:null};
- if(!allowGuests||j.group!==true||typeof j.groupProof!=='string'||!/^[a-f0-9]{64}$/.test(j.groupProof)
+ if(!channel||channel!==verifiedChannel||!allowGuests||j.group!==true||typeof j.groupProof!=='string'||!/^[a-f0-9]{64}$/.test(j.groupProof)
     ||typeof who!=='string'||!/^ou_[\w-]+$/.test(who)||typeof j.chat!=='string'||!/^oc_[\w-]+$/.test(j.chat)
     ||typeof j.message!=='string'||!/^om_[\w-]+$/.test(j.message)||!Number.isSafeInteger(j.at)||j.at<=0
     ||['boundDirect','confirmedRevision','readRevision','referralAvatar','mediaProof','planGuest','planOwner']
@@ -83,6 +98,7 @@ async function groupAccess(who,j){
      ||typeof list[0].in_black_list!=='boolean')return unknown;
   if(list[0].in_black_list)return denied;
  }
+ if(channel!==ch||channel!==verifiedChannel)return denied;
  const result=await originalPost(j);
  if([230002,230013,230050,230110].includes(result?.code))return denied;
  if(result?.code!==0)return unknown;
@@ -96,9 +112,11 @@ async function groupAccess(who,j){
  // GET may omit chat_type and mentions. The event signature also binds the
  // current bot and the original body; reject any contradictory GET metadata.
  if(item.mentions!=null&&!Array.isArray(item.mentions))return denied;
- let slots;
+ let slots,self;
+ try{self=await verifiedBotId(channel)}catch{return unknown}
+ if(channel!==ch||channel!==verifiedChannel||who===self)return denied;
  if(item.mentions?.length){
-  try{slots=mentionList(item.mentions).slots}catch{return denied}
+  try{slots=mentionList(item.mentions,undefined,self).slots}catch{return denied}
  }else if(item.updated)return denied;
  let body;
  try{body=JSON.parse(item.body.content)}catch{return denied}
@@ -107,8 +125,8 @@ async function groupAccess(who,j){
  // If GET omits mentions on an unmodified post, only a signed single
  // first mention can match this fallback. Legacy proofs also require no edit.
  const expected=slots??[['@_user_1',true]];
- if(groupProof(who,j,item.msg_type,body,expected)!==j.groupProof
-    &&(item.updated||groupProof(who,j,item.msg_type,body)!==j.groupProof))return denied;
+ if(groupProof(who,j,item.msg_type,body,expected,self)!==j.groupProof
+    &&(item.updated||groupProof(who,j,item.msg_type,body,undefined,self)!==j.groupProof))return denied;
  const status={ok:true,group:true};
  if(j.includeName===true&&typeof s.sender_name==='string'&&s.sender_name.trim()){
   status.from=who;status.name=s.sender_name.trim();
@@ -118,10 +136,11 @@ async function groupAccess(who,j){
  if(j.cmd==='access'&&j.includeName===true){
   const history=await groupBackground(j);
   if(history.context.length)status.groupContext=history.context;
-  try{await groupAttachments(j,item,body,history.rows,status,startedAt)}
+  if(channel!==ch||channel!==verifiedChannel)return denied;
+  try{await groupAttachments(j,item,body,history.rows,status,startedAt,self)}
   catch(err){status.groupFileIssue=err?.message==='timeout'?'timeout':'unavailable'}
  }
- return status;
+ return channel===ch&&channel===verifiedChannel?status:denied;
 }
 async function groupBackground(j){
  const start=Math.max(0,j.at-30*60*1000);
@@ -195,14 +214,14 @@ function fileRequest(text){
   return type==='image'||picture?image:video;
  }};
 }
-function roomMedia(j,row,recent){
+function roomMedia(j,row,recent,self){
  const at=Number(row?.create_time),sender=row?.sender;
  if(!Number.isSafeInteger(at)||at<=0||at>=j.at||(recent&&at<j.at-30*60*1000)
     ||row.chat_id!==j.chat||(row.chat_type!=null&&row.chat_type!=='group')
     ||typeof row.message_id!=='string'||!/^om_[\w-]{1,128}$/.test(row.message_id)||row.message_id===j.message
     ||row.deleted!==false||row.updated!==false||typeof row.body?.content!=='string'
     ||sender?.sender_type!=='user'||sender.id_type!=='open_id'||typeof sender.id!=='string'
-    ||!/^ou_[\w-]+$/.test(sender.id)||sender.id===botId()
+    ||!/^ou_[\w-]+$/.test(sender.id)||sender.id===self
     ||(row.mentions!=null&&(!Array.isArray(row.mentions)||(recent&&row.mentions.length)))
     ||!['file','image','media','video','post'].includes(row.msg_type))return;
  if(recent&&row.msg_type==='post'&&/@_(?:user_\d+|all)\b|<at\b|"tag"\s*:\s*"at"/i.test(row.body.content))return;
@@ -220,10 +239,10 @@ async function readRoomMedia(j,id,budget){
   ]);
   const rows=result?.data?.items;
   check(result?.code===0&&Array.isArray(rows)&&rows.length===1&&rows[0]?.message_id===id);
-  return roomMedia(j,rows[0],false);
+  return roomMedia(j,rows[0],false,budget.self);
  }finally{clearTimeout(timer)}
 }
-async function groupAttachments(j,item,body,rows,status,startedAt){
+async function groupAttachments(j,item,body,rows,status,startedAt,self){
  const {text,media}=contentParts(item.msg_type,body,{render:()=>'',finish:t=>t});
  if(media.length||ignoreAttachments(text))return;
  const request=fileRequest(text);
@@ -232,7 +251,7 @@ async function groupAttachments(j,item,body,rows,status,startedAt){
  if(!parent&&!quote&&!request)return;
  // Leave time for cleanup and the response before the receiver's 45s deadline.
  const end=Math.min(Date.now()+30000,startedAt+40000);
- const budget={bytes:100*MB,left(){
+ const budget={self,bytes:100*MB,left(){
   const ms=end-Date.now();
   if(ms<=0)throw new MediaError('timeout');
   return ms;
@@ -256,7 +275,7 @@ async function groupAttachments(j,item,body,rows,status,startedAt){
   status.groupFileSource='recent';
   check(rows);
   for(const row of rows){
-   const source=roomMedia(j,row,true);
+   const source=roomMedia(j,row,true,self);
    if(source&&source.media.some(request.match))sources.push(source);
    if(sources.length&&!request.many)break;
   }
@@ -448,8 +467,8 @@ const imageName=/\.(png|jpe?g|gif|webp|bmp|ico|tiff?|heic)$/i,videoName=/\.(mp4|
 const documentName=/\.(?:xlsx?|xlsm|xlsb|docx?|docm|pptx?|pptm|ppsx?|pdf|csv|tsv|txt|md|rtf|odt|ods|odp|wps|et|dps|json|xml|html?|srt|vtt|zip|7z|rar|tar|gz)$/i;
 // Event mentions use nested open IDs. GET can identify bots by app ID.
 // Neither a display name nor a typed placeholder can establish bot identity.
-function mentionList(rows,normalized){
- const self=botId(),keys=new Map(),ids=new Map();
+function mentionList(rows,normalized,self=botId()){
+ const keys=new Map(),ids=new Map();
  check(Array.isArray(rows)&&rows.length>0);
  if(normalized!==undefined)check(Array.isArray(normalized)&&normalized.length===rows.length);
  for(const [index,r] of rows.entries()){
@@ -827,6 +846,7 @@ function planMatches(j,guest){
 }
 async function send(j){
  const guest=Object.hasOwn(j,'planGuest');
+ const group=groupCommand(j),channel=ch;
  const planChannel=guest||Object.hasOwn(j,'planOwner')?ch:null;
  check(await proof()===principal);
  check(/^ou_[\w-]+$/.test(j.to));
@@ -834,7 +854,7 @@ async function send(j){
  // Historical DM fields are evidence only. The new post always targets
  // the pinned open_id, never the message used to prove the recipient.
  if(planChannel&&(ch!==planChannel||!planMatches(j,guest)))return stopped();
- const group=groupCommand(j);
+ if(group&&channel!==ch)return stopped();
  const allowed=async()=>group?(await groupAccess(j.to,j)).ok:guest?visible(j.to,j.planGuest,planChannel):visible(j.to,j);
  if(await allowed()!==true){
   if(guest||group)return stopped();
@@ -872,7 +892,7 @@ async function send(j){
  let receipt;
  for(const data of messageParts(j,msg_type,value,avatarKey)){
   if(receipt&&((await proof())!==principal||!await allowed()))return stopped();
-  if(planChannel&&ch!==planChannel)return stopped();
+  if(planChannel&&ch!==planChannel||group&&(ch!==channel||channel!==verifiedChannel))return stopped();
   let r;
   try{
    r=reply?await im.message.reply({path:{message_id:j.message},data}):
@@ -898,7 +918,9 @@ async function run(j){
   check(principal);return {app,principal};
  }
  if(j.cmd==='connect'){
-  start(j.app);stage=j.stage;principal=await proof();check(principal===j.principal);
+  start(j.app);stage=j.stage;
+  const channel=ch,owner=await proof();
+  check(channel===ch&&owner===j.principal);principal=owner;verifiedChannel=channel;
   const queues=new Map();
   let paused=false,disconnecting;
   function enqueue(chat,job,type){
@@ -955,9 +977,9 @@ async function run(j){
  }
  if(j.cmd==='verify'){
   start(j.app);
-  const owner=await proof();
+  const channel=ch,owner=await proof();
   // A verified reply-only client does not subscribe to websocket events.
-  if(j.principal){check(j.principal===owner);principal=owner}
+  if(j.principal){check(channel===ch&&j.principal===owner);principal=owner;verifiedChannel=channel}
   return {principal:owner};
  }
  if(j.cmd==='access'){

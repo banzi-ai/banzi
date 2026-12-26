@@ -14,13 +14,13 @@ function event(id,type='image',body=picture,chat='oc_one'){
   raw:{app_id:'cli_test',sender:{sender_type:'user',sender_id:{open_id:'ou_test'}},
    message:{chat_type:'p2p',message_id:id,chat_id:chat,message_type:type,content:JSON.stringify(body)}}};
 }
-async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadline,timers,rawClient={},env={}}={}){
+async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadline,timers,rawClient={},env={},verifyOnly=false}={}){
  const stage=fs.mkdtempSync(path.join(os.tmpdir(),'banzi-test-in-'));
  t.after(()=>{for(const f of fs.readdirSync(stage))fs.unlinkSync(path.join(stage,f));fs.rmdirSync(stage)});
  const events=[],requests=[],handlers={};
  let state='idle';
- const channel={connect:async()=>{state='connected'},disconnect:async()=>{state='idle'},
-  getConnectionStatus:()=>({state}),on:(name,cb)=>{handlers[name]=cb},
+ const channel={connect:async()=>{assert.ok(!verifyOnly);state='connected'},disconnect:async()=>{state='idle'},
+  getConnectionStatus:()=>({state}),on:(name,cb)=>{assert.ok(!verifyOnly);handlers[name]=cb},
   getAppInfo:async({userIdType})=>({ownerId:userIdType==='open_id'?'ou_test':'on_test'}),
   rawClient:{...rawClient,im:{v1:{messageResource:{get:async q=>{requests.push(q);return get(q)}},message:{list,get:messageGet}}}}};
  let policy;
@@ -28,7 +28,7 @@ async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadl
  const load=vm.compileFunction(source+'\nreturn run;',['require','process','setTimeout']);
  const run=load(n=>modules[n]||channelRequire(n),{env,stdin:null,stdout:{write:s=>events.push(JSON.parse(s))}},
   (fn,ms,...args)=>{timers?.push(ms);return setTimeout(fn,deadline??ms,...args)});
- await run({cmd:'connect',app:{client_id:'cli_test',client_secret:'test',user_info:{open_id:'ou_test'}},
+ await run({cmd:verifyOnly?'verify':'connect',app:{client_id:'cli_test',client_secret:'test',user_info:{open_id:'ou_test'}},
   principal:'on_test',stage,dialogues});
  const until=async ready=>{for(let i=0;i<200;i++){if(ready())return;await wait(5)}assert.fail('expected a receive event')};
  return {stage,events,requests,until,run,policy,channel,push:m=>handlers.message(m),reconnect:()=>handlers.reconnected()};
@@ -137,7 +137,10 @@ async function groupFixture(t,m,opts={}){
    {user_id:'ou_guest',in_white_list:false,in_black_list:!!opts.block}]}})
  }}}}});
  const p=m.raw.message,im=f.channel.rawClient.im.v1;
- f.channel.getBotIdentity=()=>({openId:'ou_bot'});
+ f.channel.getBotIdentity=()=>{
+  if(opts.verifyOnly)throw Object.assign(new Error('no websocket'),{code:'not_connected'});
+  return {openId:'ou_bot'};
+ };
  im.chat={get:async q=>{lookups.push(q);return {code:0,data:{name:'Room A',chat_mode:'group'}}}};
  const item={message_id:p.message_id,chat_id:p.chat_id,create_time:p.create_time,
   msg_type:p.message_type,body:{content:p.content},deleted:false,updated:false,
@@ -151,6 +154,74 @@ async function groupFixture(t,m,opts={}){
  const scope=()=>({group:true,groupProof:f.events[0].groupProof,chat:'oc_room',message:'om_mention',at:12345});
  return {...f,sent,creates,lookups,item,scope};
 }
+test('a verify-only group check resolves this bot without a websocket, including current app-id mentions',async t=>{
+ const m=groupMessage(undefined,'ou_guest'),live=await groupFixture(t,m),calls=[];
+ await live.push(m);
+ const f=await groupFixture(t,m,{verifyOnly:true});
+ f.channel.rawClient.request=async options=>{calls.push(options);return {code:0,bot:{open_id:'ou_bot'}}};
+ const read={cmd:'access',from:m.senderId,...live.scope()};
+ assert.deepEqual(await f.run(read),{ok:true,group:true});
+ f.item.mentions=[{key:'@_user_1',id:'cli_test',id_type:'app_id'}];
+ f.item.updated=true;
+ assert.deepEqual(await f.run(read),{ok:true,group:true});
+ const send={cmd:'send',to:m.senderId,...live.scope(),text:'Answer',token:'test'};
+ assert.equal((await f.run(send)).state,'飞书已接受');
+ assert.deepEqual(calls,Array(3).fill({url:'/open-apis/bot/v3/info',method:'GET'}));
+ assert.equal(f.channel.getConnectionStatus().state,'idle');
+ assert.deepEqual(f.events,[]);
+ assert.deepEqual(f.sent.map(r=>r.path.message_id),['om_mention']);
+ assert.equal((await f.run({cmd:'access',from:'ou_test'})).ok,true);
+ assert.equal(calls.length,3);
+ f.channel.rawClient.request=async()=>({bot:{open_id:'ou_other'}});
+ assert.equal((await f.run({...read,botId:'ou_bot'})).ok,false);
+ assert.equal((await f.run({...send,botId:'ou_bot'})).state,'已停止');
+ assert.equal(f.sent.length,1);
+});
+test('verify-only checks reject a failed identity lookup, forged identity, recall, wrong author or revoked access',async t=>{
+ const m=groupMessage(undefined,'ou_guest'),live=await groupFixture(t,m);
+ await live.push(m);
+ const read={cmd:'access',from:m.senderId,...live.scope(),botId:'ou_bot'};
+ const send={cmd:'send',to:m.senderId,...live.scope(),botId:'ou_bot',text:'Answer',token:'test'};
+ const f=await groupFixture(t,m,{verifyOnly:true});
+ for(const response of [null,{}, {code:1,bot:{open_id:'ou_bot'}},{bot:{open_id:'bad'}},
+     {bot:{open_id:'ou_bot',app_id:'cli_other'}},{bot:{open_id:'ou_other'}}]){
+  f.channel.rawClient.request=async()=>response;
+  assert.notEqual((await f.run(read)).ok,true);
+  assert.equal((await f.run(send)).state,'已停止');
+ }
+ f.channel.rawClient.request=async()=>{throw Error('offline')};
+ assert.equal((await f.run(read)).ok,null);
+ f.channel.rawClient.request=async()=>({bot:{open_id:'ou_bot'}});
+ f.item.deleted=true;
+ assert.equal((await f.run(read)).ok,false);
+ f.item.deleted=false;f.item.sender.id='ou_else';
+ assert.equal((await f.run(send)).state,'已停止');
+ f.item.sender.id=m.senderId;
+ assert.equal((await f.run({...read,groupProof:'0'.repeat(64)})).ok,false);
+ assert.equal((await f.run(read)).ok,true);
+ const denied=await groupFixture(t,m,{verifyOnly:true,block:true});
+ denied.channel.rawClient.request=f.channel.rawClient.request;
+ assert.equal((await denied.run(read)).ok,false);
+ assert.deepEqual(f.sent,[]);
+});
+test('an available connected identity is authoritative and stale identity lookups cannot survive re-verification',async t=>{
+ const m=groupMessage(),live=await groupFixture(t,m);
+ await live.push(m);
+ const read={cmd:'access',from:m.senderId,...live.scope()};
+ let count=0;
+ live.channel.rawClient.request=async()=>{count++;return {bot:{open_id:'ou_bot'}}};
+ assert.equal((await live.run(read)).ok,true);
+ live.channel.getBotIdentity=()=>({openId:'ou_other'});
+ assert.equal((await live.run(read)).ok,false);
+ assert.equal(count,0);
+ const f=await groupFixture(t,m,{verifyOnly:true});
+ f.channel.rawClient.request=async()=>{
+  await f.run({cmd:'verify',app:{client_id:'cli_test',client_secret:'test',user_info:{open_id:'ou_test'}}});
+  return {bot:{open_id:'ou_bot'}};
+ };
+ assert.notEqual((await f.run(read)).ok,true);
+ assert.equal((await f.run(read)).ok,false);
+});
 test('a group mention is bound to its bot, original message, author and room after reconnect',async t=>{
  const m=groupMessage(undefined,'ou_guest'),f=await groupFixture(t,m);
  assert.equal(f.policy.requireMention,true);
