@@ -342,6 +342,67 @@ test('existing group jobs still verify on a matching unedited post only',async t
  f.item.mentions=[{key:'@_user_1',id:'cli_test',id_type:'app_id'}];
  assert.equal((await f.run(read)).ok,false);
 });
+function ordinary(n,extra={}){
+ return {message_id:'om_plain'+n,chat_id:'oc_room',create_time:String(12000+n),
+  deleted:false,updated:false,msg_type:'text',body:{content:JSON.stringify({text:'note '+n})},
+  sender:{id_type:'open_id',id:'ou_friend',sender_type:'user',sender_name:'A'},...extra};
+}
+test('only a verified incoming mention can request ordinary history, never a reply or a passive event',async t=>{
+ const m=groupMessage(),calls=[];
+ const f=await groupFixture(t,m,{list:async q=>{
+  calls.push(q.params);
+  return {code:0,data:{items:[ordinary(3),ordinary(2),ordinary(3),ordinary(1)]}};
+ }});
+ const passive=structuredClone(m);
+ passive.mentionedBot=false;passive.mentions=[];passive.raw.message.mentions=[];
+ await f.push(passive);assert.deepEqual(f.events,[]);
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,...f.scope()};
+ assert.equal((await f.run(read)).ok,true);
+ assert.equal((await f.run({...read,includeName:true,chat:'oc_other'})).ok,false);
+ await f.run({cmd:'send',to:m.senderId,text:'ok',token:'ack',...f.scope()});
+ assert.deepEqual(calls,[]);
+ const result=await f.run({...read,includeName:true});
+ assert.deepEqual(result.groupContext,[1,2,3].map(n=>({at:12000+n,speaker:'A',text:'note '+n})));
+ assert.equal(calls.length,1);
+ assert.deepEqual(calls[0],{container_id_type:'chat',container_id:'oc_room',start_time:'0',
+   end_time:'13',sort_type:'ByCreateTimeDesc',page_size:50});
+ assert.equal(f.sent.length,1);
+});
+test('history drops other rooms, late edits, bot replies, attachments, deleted posts and other mentions',async t=>{
+ const m=groupMessage();const items=[
+  {chat_id:'oc_other'},{chat_type:'p2p'},{deleted:true},{create_time:'12346'},
+  {create_time:'12345'},{create_time:'0'},{updated:true,update_time:'12400'},
+  {message_id:'om_mention'},{msg_type:'image'},{body:{content:'{'}},
+  {mentions:[{id:'cli_other'}]},{body:{content:'{"text":"@_all hello"}'}},
+  {sender:{sender_type:'app',id_type:'app_id',id:'cli_test'}},
+  {sender:{sender_type:'user',id:'ou_next',id_type:'open_id'},body:{content:'{"text":"plain"}'}}
+ ].map((x,n)=>ordinary(n,x));
+ const f=await groupFixture(t,m,{list:async()=>({code:0,data:{items}})});
+ await f.push(m);
+ const result=await f.run({cmd:'access',from:m.senderId,includeName:true,...f.scope()});
+ assert.deepEqual(result.groupContext,[{at:12013,speaker:'',text:'plain'}]);
+ assert.equal(f.sent.length,0);assert.equal(f.requests.length,0);
+});
+test('group context is recent, bounded, and optional on denied or unavailable history',async t=>{
+ const m=groupMessage(),at=1900000;m.raw.message.create_time=String(at);
+ let items=Array.from({length:19},(_,k)=>ordinary(k,{create_time:String(at-100+k)}));
+ const f=await groupFixture(t,m,{list:async()=>({code:0,data:{items}})});
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,includeName:true,...f.scope(),at};
+ const recent=(await f.run(read)).groupContext;
+ assert.equal(recent.length,12);assert.equal(recent[0].text,'note 7');
+ items=[ordinary(1,{create_time:'99999'}),ordinary(2,{create_time:'100000'})];
+ assert.deepEqual((await f.run(read)).groupContext.map(x=>x.text),['note 2']);
+ items=Array.from({length:14},(_,k)=>ordinary(k,{create_time:String(at-100+k),
+   body:{content:JSON.stringify({text:'z'.repeat(500)})}}));
+ const large=(await f.run(read)).groupContext;
+ assert.equal(large.length,8);assert.equal(large[0].text.length,400);
+ for(const list of [async()=>({code:99991672}),async()=>{throw Error('unavailable')}, async()=>({code:0,data:{}})]){
+  f.channel.rawClient.im.v1.message.list=list;
+  const res=await f.run(read);assert.equal(res.ok,true);assert.equal(res.groupContext,undefined);
+ }
+});
 test('group post retains inline images, tolerates no chat name and verifies before replying',async t=>{
  const m=groupMessage({content:[[{tag:'at',user_id:'ou_bot'},{tag:'text',text:' inspect '},picture]]});
  const f=await groupFixture(t,m);

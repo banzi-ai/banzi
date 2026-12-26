@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.54 | 模拟验证普通群聊不触发回复，点名时只参考本群前 30 分钟内最多 12 条普通文字，未获群消息读取权限时仍能处理点名。 |
 | 班子 Banzi 0.2.0-alpha.53 | 模拟验证飞书回查时以应用标识返回的群聊点名，核对原文和点名对象，拒绝内容或对象不符的消息。 |
 | 班子 Banzi 0.2.0-alpha.52 | 模拟验证群内点名、原消息引用回复、同名群隔离、多人接续、附件、撤回及私聊手动切换。 |
 | 班子 Banzi 0.2.0-alpha.51 | 在临时工作区验证首次飞书单聊授权、共享页与交互工具共存、技能登记与撤销、Ego 延后启动恢复及安装包一致性。使用模拟站点，不含真实业务登录。 |
@@ -68,6 +69,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.54** simulates silent group discussion, an explicit mention using up to 12 ordinary texts from the same group in the previous 30 minutes, and a mention when group history is unavailable.
 
 **Banzi 0.2.0-alpha.53** tests Feishu group mentions returned as application IDs. A different message body or mention target must fail verification.
 

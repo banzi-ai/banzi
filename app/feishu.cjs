@@ -109,7 +109,51 @@ async function groupAccess(who,j){
  if(j.includeName===true&&typeof s.sender_name==='string'&&s.sender_name.trim()){
   status.from=who;status.name=s.sender_name.trim();
  }
+ // Only the initial, verified receive requests background. Sending a reply,
+ // retries of its delivery and all direct messages must never load history.
+ if(j.cmd==='access'&&j.includeName===true){
+  const context=await groupBackground(j);
+  if(context.length)status.groupContext=context;
+ }
  return status;
+}
+async function groupBackground(j){
+ const start=Math.max(0,j.at-30*60*1000);
+ const params={container_id_type:'chat',container_id:j.chat,start_time:String(Math.floor(start/1000)),
+  end_time:String(Math.floor(j.at/1000)+1),sort_type:'ByCreateTimeDesc',page_size:50};
+ let timer;
+ try{
+  // A tenant without the history grant can still address its bot normally.
+  const result=await Promise.race([ch.rawClient.im.v1.message.list({params}),
+   new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1500)})]);
+  if(result?.code!==0||!Array.isArray(result.data?.items))return [];
+  const seen=new Set(),context=[];
+  let remaining=3200;
+  const rows=result.data.items.slice(0,50).sort((a,b)=>Number(b?.create_time)-Number(a?.create_time));
+  for(const row of rows){
+   const at=Number(row?.create_time),sender=row?.sender;
+   if(!Number.isSafeInteger(at)||at<=0||at<start||at>=j.at||row.chat_id!==j.chat
+      ||(row.chat_type!=null&&row.chat_type!=='group')||row.message_id===j.message
+      ||typeof row.message_id!=='string'||!/^om_[\w-]+$/.test(row.message_id)||seen.has(row.message_id)
+      ||row.deleted!==false||row.msg_type!=='text'||typeof row.body?.content!=='string'
+      ||sender?.sender_type!=='user'||sender.id_type!=='open_id'||!/^ou_[\w-]+$/.test(sender.id)
+      ||(row.mentions!=null&&(!Array.isArray(row.mentions)||row.mentions.length)))continue;
+   if(row.updated!==false&&!(row.updated===true&&Number(row.update_time)>=at&&Number(row.update_time)<j.at))continue;
+   let raw;
+   try{raw=JSON.parse(row.body.content)?.text}catch{continue}
+   if(typeof raw!=='string'||/@_(?:user_\d+|all)\b|<at\b/i.test(raw))continue;
+   const chars=Array.from(raw.trim()).slice(0,Math.min(400,remaining));
+   if(!chars.length)continue;
+   seen.add(row.message_id);
+   const name=typeof sender.sender_name==='string'?sender.sender_name.trim():'';
+   const speaker=/(?:ou|on|om|oc|cli)_[\w-]+/.test(name)?'':Array.from(name).slice(0,40).join('');
+   context.push({at,speaker,text:chars.join('')});
+   remaining-=chars.length;
+   if(!remaining||context.length===12)break;
+  }
+  return context.reverse();
+ }catch{return []}
+ finally{clearTimeout(timer)}
 }
 async function groupName(chat){
  let timer;

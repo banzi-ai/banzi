@@ -108,6 +108,7 @@ If Codex says the chat is open in another app, check whether Banzi is still work
 Invite the same agent to two Feishu groups. In Spring Campaign, @mention the agent and ask for a launch checklist. In Weekly Meeting, @mention it to prepare an agenda. Each group has its own conversation with the agent. Both can run at the same time. Replies and files go back to the original post.
 
 - **Mention the agents you need.** Select one or more bots from Feishu's @ list, including on follow-ups. Ordinary conversation and @everyone do not trigger replies. Include a picture and the mention in the same rich-text message.
+- **Discuss first, then ask.** Once the group has agreed on dates and responsibilities, try “@Old Ox, turn our decisions into a checklist.” With permission to read group messages, the agent can use up to 12 ordinary text messages from the same group in the 30 minutes before the mention. Those messages provide context and never start work on their own.
 - **Share context within a group.** People in the same group can continue the conversation. DMs and other groups have separate histories. The owner can review group conversations in the web app. Manage your team in an owner DM or in the web app.
 - **DMs stay in the current chat.** Banzi no longer guesses when to create a chat. Quote a previous message to follow up. You can still switch chats manually or use **＋** in the web app.
 
@@ -117,7 +118,7 @@ The agent's browser space is shared. Avoid editing the same draft or publishing 
 
 Skip this section if you only use the web interface. To connect an agent, open its profile in **My team** and select **Connect Feishu**. Scan the QR code with your Feishu account to create an app. Check its avatar and permissions, then wait for the connected status. You can reopen a valid code or request a new one after expiry. Each agent you choose to connect needs its own app. Your organization may require approval.
 
-**Existing apps.** Enable `im:message.group_at_msg:readonly` for mentions and `im:chat:read` for group names in the Feishu Developer Console. Check that the receive-message event is active. New bindings request both scopes. Reading all group messages is unnecessary. Test with a fresh @mention after upgrading.
+**Group permissions.** New connections request three app permissions by default. These cover mentions (`im:message.group_at_msg:readonly`), group names (`im:chat:read`) and group messages (`im:message.group_msg`). For existing apps, enable any missing permissions in the Feishu Developer Console and check that the receive-message event is active. If access to group messages is unavailable, @mentions still work. Include the background in the same message.
 
 Send a direct message without sensitive information. Check the acknowledgment, the full answer in Feishu and the conversation history on the web. Keep Banzi running to receive messages. Chats, the work log and the original desktop installation’s Codex sidebar use the teammate alias you set. Without an alias, they use the Feishu name or nickname, or a label such as “Teammate 01” until the name syncs.
 
@@ -128,7 +129,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.53/Banzi-Community-0.2.0-alpha.53.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.54/Banzi-Community-0.2.0-alpha.54.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

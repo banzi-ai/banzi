@@ -1077,7 +1077,10 @@ class Bridge:
                 if enabled(self.team):
                     sync_access(self.team, c)
             paths = receive_files(c, stage, x["files"], x.get("fileNames"))
-            self.d.accept(c, x["message"], x["text"], paths, "飞书", origin)
+            # Only the reply from this verified pipe can supply background.
+            # Do not take it from the event, a direct chat or a later send.
+            self.d.accept(c, x["message"], x["text"], paths, "飞书", origin,
+                          group_context=result.get("groupContext"))
 
     def receive(self, mid, a, x):
         # Directory requests and direct-message verification can block. Do not
