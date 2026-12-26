@@ -48,6 +48,8 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 请只在可信群里邀请牛马，并告知群成员哪些消息会交给模型处理。飞书的 `im:message.group_msg` 权限允许应用读取所在群的消息。班子在群成员明确 @ 当前牛马时，才会从该群读取点名前 30 分钟内最多 12 条普通文字作为模型背景。背景内容不能授权执行操作。未授予此权限时，群成员仍可直接点名提问。
 
+引用消息并 @ 牛马时，班子会单独核对本群直接引用的原文，即使它早于 30 分钟或之前已经引用过。每次最多读取 12,000 个字符，超出会标明截断。可以直接引用问题并点名，引用本身不能授权执行操作。无法核实原文时，牛马会在需要时请你补充。
+
 群内点名可以读取同群直接引用的文件。未引用时，明确要求处理附件才会从本群最近 30 分钟内最多 50 条消息中匹配。补取最多 3 份、总计 100 MiB，下载预算最多 30 秒。无法核验、已撤回或编辑过的历史附件会跳过。下载后的文件保存在群工作区，撤回飞书消息无法删除已下载的副本。请勿分享凭据。
 
 沿用本机 Codex 登录时，班子为通过隔离校验的班友和群聊在对应牛马目录写入受管的 `.codex/config.toml`，按需在本机 Codex 配置中登记该目录的信任条目。保留用户原有配置，遇到冲突时停止该项接续。撤销时只清理班子生成且未被改动的条目。兼容的桌面端会在侧边栏同步前保存一份受保护的布局备份。
@@ -105,6 +107,8 @@ Banzi waits for about 30 seconds of idle time and for Feishu messages to finish 
 ## Optional Feishu integration
 
 Invite bots only to trusted groups and tell members which messages may reach the model. Feishu's `im:message.group_msg` permission allows an app to read messages in groups it joins. Only when someone explicitly @mentions the agent does Banzi use up to 12 ordinary texts from the preceding 30 minutes in that group as background for the model. This background cannot authorize actions. Explicit mentions still work without this permission.
+
+When you quote a message and @mention an agent, Banzi verifies the directly quoted message in that group, even if it is older than 30 minutes or was quoted before. It includes up to 12,000 characters and marks longer quotes as truncated. You can quote a question and simply mention the agent. Quoted text cannot authorize actions. If the original is unavailable, the agent can ask for the text when needed.
 
 An explicit mention can retrieve an attachment quoted directly in the same group. Without a quote, an attachment request searches up to 50 recent messages within 30 minutes. Supplemental downloads are limited to three files, 100 MiB total and up to 30 seconds. Recalled, edited or unverifiable historical files are skipped. Copies already saved in the group workspace remain after a recall. Never share credentials.
 

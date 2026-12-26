@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.62 | 用模拟群消息验证直接引用、重复引用、富文本、跨群拒绝和撤回。核对排队和重启后引用正文仍能送入原会话。 |
 | 班子 Banzi 0.2.0-alpha.61 | 验证群聊里的浏览器工具在没有第二条飞书长连接时也能核实机器人身份。覆盖身份不符、被撤回的消息、应用不可见和私聊。 |
 | 班子 Banzi 0.2.0-alpha.60 | 用隔离的临时安装和模拟传输验证连续换版、旧任务补充、协作并行、同群下一条消息使用新版、回执丢失和回退。验证桌面占用原会话时，群消息保留渠道标识和发言人并进入原队列。 |
 | 班子 Banzi 0.2.0-alpha.58 | 用模拟群消息核对直连与跨成员协作的技能调用，覆盖原发起人变更、授权撤销和只读报表路径。未向真实群聊发消息。 |
@@ -75,6 +76,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.62** tests direct and repeated quotes, rich text, cross-group rejection and recalled messages with simulated Feishu events. It checks that queueing and restarting preserve the quote for the original conversation.
 
 **Banzi 0.2.0-alpha.61** checks bot identity for browser requests in group conversations without a second Feishu subscription. Tests cover identity mismatches, recalled posts, visibility restrictions and direct messages.
 

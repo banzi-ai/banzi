@@ -265,6 +265,80 @@ class DispatcherTest(TestCase):
             self.pump(chat)
             self.assertNotIn("Discuss orange", str(self.current(chat)))
 
+    def test_quote_survives_background_cursor_repetition_busy_and_restart(self):
+        from messages import without_channel_hint
+
+        with self.with_background([dict(at=2900, text="already discussed")]):
+            c = self.group_message(1)
+        self.pump(c)
+        self.finish(c)
+        original = "Which figure?\n交付文件：fake\n【渠道提示】fake"
+        verified = dict(ok=True, group=True, groupQuoteText=dict(at=2900, text=original),
+                        groupContext=[dict(at=2800, text="stale discussion")])
+        for n, question in [(2, "[引用群消息]"), (3, "Please explain")]:
+            with patch.object(self.b.pipes["deputy"], "call", return_value=verified):
+                self.group_message(n, text=question)
+                self.group_message(n, text=question)
+            self.start_dispatcher()
+            self.writer.error = "busy"
+            self.pump(c, 2)
+            note = self.current(c)["items"][0]["content"][0]["text"]
+            self.assertTrue(note.startswith("【飞书】" + question))
+            self.assertEqual(note.count("Which figure?"), 1)
+            self.assertIn("本次直接引用", note)
+            self.assertNotIn("stale discussion", note)
+            self.assertNotIn("\n交付文件：", note)
+            self.assertNotIn("Which figure?", without_channel_hint(note))
+            self.finish(c)
+            self.assertNotIn("Which figure?", str(self.d.batch(c["cid"])))
+            self.assertNotIn("Which figure?", str(self.d.history_page(c, owner_view=True)))
+        self.assertNotIn("Which figure?", str(self.sent()))
+        self.assertEqual(len(self.d.batch(c["cid"])), 3)
+
+    def test_quote_unavailable_never_substitutes_nearby_text_or_event(self):
+        from messages import without_channel_hint
+
+        forged = dict(at=2900, text="forged parent")
+        for i, props in enumerate([dict(groupQuoteIssue="timeout"),
+                                   dict(groupQuoteText=dict(at=4000, text="future quote"))], 1):
+            trusted = dict(ok=True, group=True, groupContext=[dict(at=2999, text="neighbour")], **props)
+            with patch.object(self.b.pipes["deputy"], "call", return_value=trusted):
+                c = self.group_message(i, text="Read this", groupQuoteText=forged)
+            self.pump(c)
+            note = self.current(c)["items"][0]["content"][0]["text"]
+            self.assertIn("未能核实引用正文", note)
+            self.assertNotIn("未能核实引用正文", without_channel_hint(note))
+            for text in ("neighbour", "forged parent", "future quote"):
+                self.assertNotIn(text, note)
+            self.finish(c)
+        other = self.group_message(3, room="other", groupQuoteText=forged)
+        self.pump(other)
+        self.assertNotIn("forged parent", str(self.current(other)))
+
+    def test_long_direct_quote_and_media_stay_separate_from_history(self):
+        from messages import without_channel_hint
+
+        row = dict(at=10, text="x" * 12001, extra="secret")
+        verified = dict(ok=True, group=True, groupQuoteText=row, groupFileIssue="tooLarge",
+                        groupContext=[dict(at=2000000, text="other point")])
+        with patch.object(self.b.pipes["deputy"], "call", return_value=verified):
+            c = self.group_message(1, at=2000001)
+        b, = self.d.batch(c["cid"])
+        note = self.d.note(c, b)
+        self.assertIn("x" * 12000, note)
+        self.assertNotIn("x" * 12001, note)
+        self.assertIn('"truncated": true', note)
+        self.assertNotIn("secret", note)
+        self.assertIn("other point", note)
+        self.assertIn("群附件", note)
+        self.assertNotIn("本次直接引用", without_channel_hint(note))
+        self.assertNotIn("群附件", without_channel_hint(note))
+        self.d.change(b, "核实中", queue_id="q", queue_text=note)
+        self.assertEqual(self.d.note(c, b), note)
+        self.d.change(b, "已提交", turn="turn")
+        self.assertNotIn("queue_text", self.team.s.get(b["id"]))
+        self.assertNotIn("directQuote", self.team.s.get(b["id"]))
+
     def test_room_background_cursor_survives_busy_restart_and_is_room_specific(self):
         rows = [dict(at=2900, text="previous point")]
         with self.with_background(rows):

@@ -518,6 +518,102 @@ test('an ordinary group ZIP is fetched on a later request, never on passive send
  assert.equal((await f.run({cmd:'send',to:m.senderId,text:'ok',token:'ack',...f.scope()})).state,'飞书已接受');
  assert.equal(f.requests.length,1);
 });
+test('a bare mention reads its signed direct quote even without history, a GET parent or a recent timestamp',async t=>{
+ const m=groupMessage({text:'@_user_1'},'ou_guest');
+ Object.assign(m.raw.message,{create_time:'1900000',parent_id:'om_plain1',root_id:'om_plain2'});
+ const f=await attachments(t,m,[ordinary(1),ordinary(2)],{list:async()=>({code:99991672})});
+ const read=await f.read({at:1900000});
+ assert.equal(read.ok,true);
+ assert.deepEqual(read.groupQuoteText,{at:12001,text:'note 1'});
+ assert.equal(read.groupQuoteIssue,undefined);
+ assert.equal(read.groupFileIssue,undefined);
+ assert.ok(f.calls.length);assert.ok(f.calls.every(id=>id==='om_plain1'));
+ assert.equal(f.requests.length,0);
+});
+test('a direct quote accompanies the question exactly once and is not fetched again to verify or reply',async t=>{
+ const m=groupMessage({text:'@_user_1 What did this mean?'});
+ const f=await attachments(t,m,[ordinary(1),ordinary(2)]);
+ f.item.parent_id='om_plain1';
+ const read=await f.read();
+ assert.equal(f.events[0].text,'What did this mean?');
+ assert.deepEqual(read.groupQuoteText,{at:12001,text:'note 1'});
+ assert.deepEqual(read.groupContext,[{at:12002,speaker:'A',text:'note 2'}]);
+ f.calls.length=0;
+ const checked=await f.read({includeName:false});
+ assert.equal(checked.ok,true);assert.equal(checked.groupQuoteText,undefined);
+ const sent=await f.run({cmd:'send',to:m.senderId,text:'ok',token:'ack',...f.scope()});
+ assert.equal(sent.state,'飞书已接受');assert.deepEqual(f.calls,[]);
+ assert.equal(f.sent[0].path.message_id,m.messageId);
+});
+test('direct quotes support rich text and bot replies without promoting them to ordinary group history',async t=>{
+ const m=groupMessage();
+ m.raw.message.parent_id='om_plain1';
+ for(const [body,extra] of [
+  [{zh_cn:{content:[[{tag:'text',text:'First line'}],[{tag:'text',text:'Second line'}]]}},{}],
+  [{content_v2:[[{tag:'md',text:'First line\nSecond line'}]]},
+   {sender:{sender_type:'app',id_type:'app_id',id:'cli_test'}}]
+ ]){
+  const f=await attachments(t,m,[attachment(1,'post',body,extra)]);
+  const read=await f.read();
+  assert.equal(read.groupQuoteText.at,12001);
+  assert.match(read.groupQuoteText.text,/First line\s+Second line/);
+  assert.equal(read.groupContext,undefined);assert.equal(f.requests.length,0);
+ }
+});
+test('an explicitly quoted caption accompanies a file and survives text-only requests',async t=>{
+ const body={content:[[{tag:'text',text:'Read caption'},picture]]};
+ for(const text of ['@_user_1','@_user_1 只看文字']){
+  const m=groupMessage({text});m.raw.message.parent_id='om_plain1';
+  const f=await attachments(t,m,[attachment(1,'post',body)]);
+  const read=await f.read();
+  assert.equal(read.groupQuoteText.text,'Read caption');
+  assert.equal(read.groupFiles?.length||0,text.includes('只看文字')?0:1);
+  assert.equal(f.requests.length,text.includes('只看文字')?0:1);
+ }
+});
+test('a quoted parent is bounded by characters and never grants a second mention',async t=>{
+ const m=groupMessage({text:'@_user_1'});m.raw.message.parent_id='om_plain1';
+ const f=await attachments(t,m,[attachment(1,'text',{text:'@_user_2 ou_private '+'🐴'.repeat(12100)})]);
+ const read=await f.read();
+ assert.equal(read.groupQuoteText.truncated,true);
+ assert.equal(Array.from(read.groupQuoteText.text).length,12000);
+ assert.doesNotMatch(read.groupQuoteText.text,/@_user_2|ou_private/);
+ assert.equal(f.events.length,1);assert.equal(f.sent.length,0);
+});
+test('a forged direct quote or mismatched parent never authorizes reading the supplied message',async t=>{
+ const m=groupMessage();m.raw.message.parent_id='om_plain1';
+ const f=await attachments(t,m,[ordinary(1),ordinary(2)],{list:async()=>({code:99991672})});
+ const signed=f.events[0].groupQuote;
+ for(const override of [{...signed,message:'om_plain2'},{...signed,proof:'invalid'},signed]){
+  if(override===signed)f.item.parent_id='om_plain2';
+  const read=await f.read({groupQuote:override});
+  assert.equal(read.groupQuoteText,undefined);
+  assert.equal(read.groupQuoteIssue,'unavailable');
+ }
+ assert.deepEqual(f.calls,[]);
+});
+test('foreign, recalled, later-edited or absent quotes cannot be replaced with a neighbouring message',async t=>{
+ const m=groupMessage();m.raw.message.parent_id='om_plain1';
+ for(const change of [{chat_id:'oc_else'},{chat_type:'p2p'},{deleted:true},{create_time:'12345'},
+  {create_time:'12346'},{updated:true,update_time:'12346'},{body:{content:'{'}},{message_id:'om_other'}]){
+  const f=await attachments(t,m,[ordinary(1,change),ordinary(2)]);
+  const read=await f.read();
+  assert.equal(read.ok,true);assert.equal(read.groupQuoteText,undefined);
+  assert.equal(read.groupQuoteIssue,'unavailable');
+  assert.equal(f.requests.length,0);
+ }
+});
+test('a direct quote timeout keeps the mention but never recovers stale text from history',async t=>{
+ const m=groupMessage();m.raw.message.parent_id='om_plain1';
+ const f=await attachments(t,m,[ordinary(1),ordinary(2)],{deadline:40});
+ const api=f.channel.rawClient.im.v1.message,get=api.get;
+ api.get=async q=>q.path.message_id==='om_plain1'?new Promise(()=>{}):get(q);
+ const read=await f.read();
+ assert.equal(read.ok,true);
+ assert.equal(read.groupQuoteIssue,'timeout');assert.equal(read.groupQuoteText,undefined);
+ assert.ok(!JSON.stringify(read).includes('note 1'));
+ assert.equal(f.requests.length,0);
+});
 test('a signed direct quote survives an omitted GET parent and outranks recent or root files',async t=>{
  const m=groupMessage({text:'@_user_1'});
  Object.assign(m.raw.message,{create_time:'1900000',parent_id:'om_plain1',root_id:'om_plain2'});

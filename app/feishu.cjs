@@ -134,15 +134,15 @@ async function groupAccess(who,j){
  // Only the initial, verified receive requests background. Sending a reply,
  // retries of its delivery and all direct messages must never load history.
  if(j.cmd==='access'&&j.includeName===true){
-  const history=await groupBackground(j);
+  const history=await groupBackground(j,item.parent_id);
   if(history.context.length)status.groupContext=history.context;
   if(channel!==ch||channel!==verifiedChannel)return denied;
-  try{await groupAttachments(j,item,body,history.rows,status,startedAt,self)}
+  try{await groupSupplement(j,item,body,history.rows,status,startedAt,self)}
   catch(err){status.groupFileIssue=err?.message==='timeout'?'timeout':'unavailable'}
  }
  return channel===ch&&channel===verifiedChannel?status:denied;
 }
-async function groupBackground(j){
+async function groupBackground(j,parent){
  const start=Math.max(0,j.at-30*60*1000);
  const params={container_id_type:'chat',container_id:j.chat,start_time:String(Math.floor(start/1000)),
   end_time:String(Math.floor(j.at/1000)+1),sort_type:'ByCreateTimeDesc',page_size:50};
@@ -159,6 +159,7 @@ async function groupBackground(j){
    const at=Number(row?.create_time),sender=row?.sender;
    if(!Number.isSafeInteger(at)||at<=0||at<start||at>=j.at||row.chat_id!==j.chat
       ||(row.chat_type!=null&&row.chat_type!=='group')||row.message_id===j.message
+      ||row.message_id===parent||row.message_id===j.groupQuote?.message
       ||typeof row.message_id!=='string'||!/^om_[\w-]+$/.test(row.message_id)||seen.has(row.message_id)
       ||row.deleted!==false||row.msg_type!=='text'||typeof row.body?.content!=='string'
       ||sender?.sender_type!=='user'||sender.id_type!=='open_id'||!/^ou_[\w-]+$/.test(sender.id)
@@ -230,7 +231,7 @@ function roomMedia(j,row,recent,self){
   if(media.length)return {id:row.message_id,at,sender:sender.id,type:row.msg_type,media};
  }catch{} // Unsupported background attachments never invalidate a request.
 }
-async function readRoomMedia(j,id,budget){
+async function readRoomRow(id,budget){
  let timer;
  try{
   const result=await Promise.race([
@@ -239,13 +240,43 @@ async function readRoomMedia(j,id,budget){
   ]);
   const rows=result?.data?.items;
   check(result?.code===0&&Array.isArray(rows)&&rows.length===1&&rows[0]?.message_id===id);
-  return roomMedia(j,rows[0],false,budget.self);
+  return rows[0];
  }finally{clearTimeout(timer)}
 }
-async function groupAttachments(j,item,body,rows,status,startedAt,self){
+async function readRoomMedia(j,id,budget){
+ return roomMedia(j,await readRoomRow(id,budget),false,budget.self);
+}
+// This is an explicit reference, independent of the short background window.
+// A quoted bot response is data too. Neither it nor mentions inside it can
+// establish the current sender or grant permission to perform an action.
+function quoteText(j,row){
+ const at=Number(row.create_time),sender=row.sender;
+ check(Number.isSafeInteger(at)&&at>0&&at<j.at&&row.chat_id===j.chat
+    &&(row.chat_type==null||row.chat_type==='group')&&row.deleted===false
+    &&(row.updated===false||(row.updated===true&&Number(row.update_time)>=at&&Number(row.update_time)<j.at))
+    &&typeof row.body?.content==='string'&&typeof sender?.id==='string'
+    &&((sender.sender_type==='user'&&sender.id_type==='open_id'&&/^ou_[\w-]+$/.test(sender.id))
+      ||(sender.sender_type==='app'&&sender.id_type==='app_id'&&/^cli_[\w-]+$/.test(sender.id))));
+ if(['image','file','media','video'].includes(row.msg_type))return;
+ check(row.msg_type==='text'||row.msg_type==='post');
+ const body=JSON.parse(row.body.content);
+ const {text,media}=contentParts(row.msg_type,body);
+ check(typeof text==='string');
+ const plain=text.replace(/<at\b[^>]*>([^<]*)<\/at>/gi,'@$1')
+  .replace(/@_(?:user_\d+|all)\b/g,english?'@Member':'@群成员')
+  .replace(/\b(?:ou|on|oc|om|cli|img|file)_[\w-]+\b/g,'[…]')
+  .trim();
+ if(!plain&&media.length)return;
+ check(plain);
+ const chars=Array.from(plain);
+ return {at,text:chars.slice(0,12000).join(''),...(chars.length>12000?{truncated:true}:{})};
+}
+async function groupSupplement(j,item,body,rows,status,startedAt,self){
  const {text,media}=contentParts(item.msg_type,body,{render:()=>'',finish:t=>t});
- if(media.length||ignoreAttachments(text))return;
- const request=fileRequest(text);
+ const textOnly=/(?:只看文字|只读文字|\btext only\b)/i.test(text);
+ if(!textOnly&&ignoreAttachments(text))return;
+ const allowFiles=!media.length&&!textOnly;
+ const request=allowFiles&&fileRequest(text);
  const quote=j.groupQuote;
  const parent=item.parent_id||quote?.message;
  if(!parent&&!quote&&!request)return;
@@ -258,19 +289,32 @@ async function groupAttachments(j,item,body,rows,status,startedAt,self){
  }};
  const sources=[];
  if(parent||quote){
-  status.groupFileSource='quoted';
-  check(typeof parent==='string'&&/^om_[\w-]{1,128}$/.test(parent)&&parent!==j.message);
-  if(quote!=null)check(quote.message===parent&&quote.proof===quoteProof(j.groupProof,parent));
-  let source;
-  try{source=await readRoomMedia(j,parent,budget)}
-  catch(error){
-   // A reply to an ordinary text (or an inaccessible text) is not a
-   // missing-file report. Never substitute a neighbouring file for a quote.
-   if(request)throw error;
-   delete status.groupFileSource;return;
+  if(typeof parent!=='string'||!/^om_[\w-]{1,128}$/.test(parent)||parent===j.message
+     ||(quote!=null&&(quote.message!==parent||quote.proof!==quoteProof(j.groupProof,parent)))){
+   status.groupQuoteIssue='unavailable';
+   status.groupFileSource='quoted';
+   status.groupFileIssue='unavailable';
+   return;
   }
+  let row;
+  try{row=await readRoomRow(parent,budget)}
+  catch(error){
+   status.groupQuoteIssue=error?.message==='timeout'?'timeout':'unavailable';
+   if(request){
+    status.groupFileSource='quoted';
+    status.groupFileIssue=status.groupQuoteIssue;
+   }
+   return;
+  }
+  try{
+   const part=quoteText(j,row);
+   if(part)status.groupQuoteText=part;
+  }catch{status.groupQuoteIssue='unavailable'}
+  if(!allowFiles)return;
+  const source=roomMedia(j,row,false,self);
+  if(!source&&!request)return;
+  status.groupFileSource='quoted';
   if(source)sources.push(source);
-  else if(!request){delete status.groupFileSource;return}
  }else{
   status.groupFileSource='recent';
   check(rows);
@@ -307,14 +351,18 @@ async function groupAttachments(j,item,body,rows,status,startedAt,self){
     const name=await download(source.id,type,key,picture,doc,budget);
     pending.push([name,doc?.name]);
    }
-   const current=await readRoomMedia(j,source.id,budget);
+   const refreshed=await readRoomRow(source.id,budget);
+   const current=roomMedia(j,refreshed,false,self);
    check(current&&JSON.stringify(current)===JSON.stringify(source));
+   if(parent&&status.groupQuoteText)
+    check(JSON.stringify(quoteText(j,refreshed))===JSON.stringify(status.groupQuoteText));
    for(const [name,original] of pending){
     files.push(name);
     if(original)names[name]=original;
    }
   }catch(err){
    for(const [name] of pending)discard(path.join(stage,name));
+   if(parent&&status.groupQuoteText){delete status.groupQuoteText;status.groupQuoteIssue='unavailable'}
    status.groupFileIssue=err?.message==='mediaTooLarge'?'tooLarge':err?.message==='timeout'?'timeout':'unavailable';
    break;
   }
