@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 import dialogs
 from messages import file_ok
-from native import Rejected
+from native import Rejected, Unknown, key
 from tests import test_dispatcher2 as base
 
 
@@ -34,6 +34,152 @@ class Dialogs(TestCase):
 
     def children(self, c):
         return dialogs.all_chats(self.team, c)[1:]
+
+    def test_help_thread_pinned_across_restart_and_hidden_from_web(self):
+        c = self.app.owner("deputy")
+        rid, other = ("msg:" + key(n) for n in (1, 2))
+        first = dialogs.create_help(self.team, c, rid)
+        second = dialogs.create_help(self.team, c, other)
+        self.assertEqual(len({chat["thread"] for chat in (c, first, second)}), 3)
+        self.assertEqual(self.children(c), [first, second])
+        self.start_dispatcher()
+        with patch.object(self.team.mockapi, "create", side_effect=AssertionError):
+            self.assertEqual(dialogs.create_help(self.team, c, rid), first)
+            self.assertEqual(
+                dialogs.select_help(self.team, c, first["dialog"], rid), first
+            )
+            with self.assertRaises(Rejected):
+                dialogs.select_help(self.team, c, second["dialog"], rid)
+        self.assertEqual(self.app.owner("deputy"), c)
+        self.assertFalse(dialogs.matches(self.team, c, first))
+        self.assertTrue(dialogs.matches(self.team, c, first, include_help=True))
+        self.assertEqual([r["key"] for r in self.d.dialogs.listing(c)], [""])
+        for child in (first, second):
+            metadata = self.team.mockapi.read(child)
+            self.assertEqual(metadata["turns"], [])
+            member = self.team.get()["members"]["deputy"]
+            expected = member["name"] + " · 协作 · " + child["dialog"][:5]
+            self.assertEqual(metadata["name"], expected)
+            self.assertEqual(dialogs.codex_name(self.team, member, child), expected)
+            renamed = dialogs.named(self.team, dict(member, name="New"), child)
+            self.assertEqual(renamed["name"], "New · 协作 · " + child["dialog"][:5])
+            for act in ("history", "post"):
+                with self.assertRaises(Rejected):
+                    self.app.handle("owner", act, dict(
+                        mid="deputy", dialog=child["dialog"], text="Hi", id="one", files=[]
+                    ))
+        self.assertFalse(self.log)
+
+    def test_help_preserves_guest_picker_and_ignores_stale_quotes(self):
+        c = self.send(1, "新开对话，准备会议")
+        (public,) = self.children(c)
+        rid = "msg:" + key("example")
+        child = dialogs.create_help(self.team, c, rid)
+        self.assertEqual(child, dict(c, dialog=child["dialog"], thread=child["thread"]))
+        with self.assertRaises(Rejected):
+            dialogs.select(self.team, c, child["dialog"])
+        other = self.receive(2, who="B")
+        with self.assertRaises(Rejected):
+            dialogs.create_help(self.team, other, rid)
+        with self.assertRaises(Rejected):
+            dialogs.select_help(self.team, other, child["dialog"], rid)
+        self.assertFalse(self.children(other))
+        scope = dialogs._scope(c, self.d.batch(c["cid"])[0])
+        self.team.s.put(dialogs._link(scope, "om_bad"), child["dialog"])
+        self.send(3, "继续", parent_id="om_bad")
+        self.assertEqual(self.log[-1][1]["threadId"], public["thread"])
+        self.send(4, "查看对话列表")
+        self.assertNotIn("协作", self.sent()[-1]["text"])
+        self.send(5, "切换到协作对话")
+        self.send(6, "好")
+        self.assertEqual(self.log[-1][1]["threadId"], public["thread"])
+        self.assertFalse(self.team.mockapi.read(child)["turns"])
+
+    def test_help_in_group_is_internal_and_still_archivable_after_revocation(self):
+        room = base.DispatcherTest.group_message(self)
+        rid = "msg:" + key("room")
+        child = dialogs.create_help(self.team, room, rid)
+        self.assertTrue(child["group"])
+        self.assertEqual(child["uid"], room["uid"])
+        self.assertEqual(child["project"], room["project"])
+        self.assertEqual(child["verifiedProfile"], room["verifiedProfile"])
+        self.assertEqual(dialogs.select_help(self.team, room, child["dialog"], rid), child)
+        self.assertEqual(len(self.d.dialogs.listing(room)), 1)
+        with self.assertRaises(Rejected):
+            dialogs.create(self.team, room)
+        with self.assertRaises(Rejected):
+            dialogs.select(self.team, room, child["dialog"])
+        self.pump(room)
+        self.assertEqual(self.log[-1][1]["threadId"], room["thread"])
+        state = self.team.get()
+        state["revoked"].append(room["cid"])
+        state["members"][room["member"]]["retired"] = True
+        self.team.save(state)
+        self.assertEqual(self.children(room), [child])
+        with self.assertRaises(Rejected):
+            dialogs.select_help(self.team, room, child["dialog"], rid)
+
+    def test_help_lost_response_never_recreates_or_claims_an_ordinary_thread(self):
+        c = self.app.owner("deputy")
+        rid = "msg:" + key("unconfirmed")
+        public = dialogs.create(self.team, c, request=rid)
+        with patch.object(self.team.mockapi, "read", side_effect=Unknown()):
+            with self.assertRaises(Unknown):
+                dialogs.create_help(self.team, c, rid)
+        self.start_dispatcher()
+        with patch.object(self.team.mockapi, "create", side_effect=AssertionError):
+            with self.assertRaises(Rejected):
+                dialogs.create_help(self.team, c, rid)
+            with self.assertRaises(Rejected):
+                dialogs.select_help(self.team, c, public["dialog"], rid)
+        self.assertEqual(self.children(c), [public])
+
+    def test_help_requires_empty_history_and_exact_stored_thread(self):
+        c = self.app.owner("deputy")
+        read = self.team.mockapi.read
+
+        def mismatched(chat, full):
+            self.assertTrue(full)
+            return dict(read(chat), turns=[dict(id="other")])
+
+        with patch.object(self.team.mockapi, "read", side_effect=mismatched):
+            with self.assertRaises(Rejected):
+                dialogs.create_help(self.team, c, "msg:" + key("stale"))
+        self.assertFalse(self.children(c))
+        rid = "msg:" + key("new")
+        child = dialogs.create_help(self.team, c, rid)
+        public = dialogs.create(self.team, c)
+        slot = dialogs._help_slot(c)
+        index = self.team.s.get(slot)
+        index[child["dialog"]]["thread"] = public["thread"]
+        self.team.s.put(slot, index)
+        with self.assertRaises(Rejected):
+            dialogs.select_help(self.team, c, child["dialog"], rid)
+        with self.assertRaises(Rejected):
+            dialogs.create_help(self.team, c, rid)
+
+    def test_help_parallel_create_reservation_and_binding_change(self):
+        c = self.app.owner("deputy")
+        rid = "msg:" + key("once")
+        create = self.team.mockapi.create
+
+        def during_create(*args):
+            with self.assertRaises(Rejected):
+                dialogs.create_help(self.team, c, rid)
+            return create(*args)
+
+        with patch.object(self.team.mockapi, "create", side_effect=during_create) as rpc:
+            child = dialogs.create_help(self.team, c, rid)
+        rpc.assert_called_once()
+        state = self.team.get()
+        updated = state["chats"][c["cid"]]
+        updated["project"] = "changed"
+        self.team.save(state)
+        for base_chat in (c, updated):
+            with self.assertRaises(Rejected):
+                dialogs.select_help(self.team, base_chat, child["dialog"], rid)
+            with self.assertRaises(Rejected):
+                dialogs.create_help(self.team, base_chat, rid)
 
     def test_explicit_parallel_work_and_reply_fast_first(self):
         c = self.send(1, "帮我分析本月的办公开支")

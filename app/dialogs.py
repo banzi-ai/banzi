@@ -1,6 +1,6 @@
 """Conversation selection inside an existing user/member binding.
 
-Groups have a single thread. Private conversations keep the user's explicit
+Groups have a single user-facing thread. Private conversations keep the user's explicit
 selection until they choose a different thread, e.g. by replying to a message.
 The original chat is always key "". A child changes only the Codex thread,
 never the identity, workspace, granted tools, Feishu destination or Ego space.
@@ -32,8 +32,27 @@ def _chat(base, ident, entry):
     return dict(base, dialog=ident, thread=entry["thread"]) if ident else base
 
 
+def _help_slot(base):
+    # Even an older build must never present a helper thread in the chat picker.
+    return "help-" + _slot(base)
+
+
+def _binding(base):
+    return key(_slot(base), base["uid"], base["member"], base.get("project"),
+               base.get("verifiedProfile"), base.get("cwd"), bool(base.get("group")))
+
+
+def _reservation(request):
+    ensure(isinstance(request, str) and re.fullmatch(r"msg:[0-9a-f]{64}", request))
+    # One reservation per request, even if the destination has since changed.
+    return "help-dialog-create:" + key(request)
+
+
 def all_chats(team, base):
-    return [_chat(base, k, e) for k, e in _data(team, base).items()]
+    # Lifecycle operations such as archiving run *after* access was revoked.
+    with team.s.lock:
+        records = (_data(team, base), team.s.get(_help_slot(base), {}))
+        return [_chat(base, k, e) for data in records for k, e in data.items()]
 
 
 def select(team, base, ident):
@@ -50,11 +69,35 @@ def select(team, base, ident):
     return _chat(base, ident, entry)
 
 
-def matches(team, base, c):
+def select_help(team, base, dialog, request):
+    """Resolve one original collaboration, never a user-supplied dialog key."""
+    ensure(not base.get("dialog") and isinstance(dialog, str)
+           and re.fullmatch("[0-9a-f]{32}", dialog))
+    with team.lock:
+        state = team.get()
+        ensure(state["chats"].get(base["cid"]) == base and base["cid"] not in state["revoked"])
+        ensure(team.member(state, base["member"]).get("ready"))
+        slot = _reservation(request)
+        entry = team.s.get(_help_slot(base), {}).get(dialog)
+        ensure(
+            entry and entry.get("request") == request and entry.get("binding") == _binding(base)
+            and entry.get("thread") and entry["thread"] != base["thread"]
+            and team.s.get(slot) == dict(dialog=dialog, thread=entry["thread"]),
+            "协作对话尚未核实或已变更",
+        )
+        return _chat(base, dialog, entry)
+
+
+def matches(team, base, c, *, include_help=False):
     if not base:
         return False
     try:
-        return select(team, base, c.get("dialog", "")) == c
+        ident = c.get("dialog", "")
+        if include_help and isinstance(ident, str) and ident:
+            entry = team.s.get(_help_slot(base), {}).get(ident)
+            if entry:
+                return select_help(team, base, ident, entry.get("request")) == c
+        return select(team, base, ident) == c
     except Rejected:
         return False
 
@@ -91,7 +134,10 @@ def codex_name(team, member, c):
     if not c.get("dialog"):
         return member["name"]
     base = team.get()["chats"][c["cid"]]
-    entry = _data(team, base)[c["dialog"]]
+    entry = _data(team, base).get(c["dialog"])
+    if entry is None:
+        entry = team.s.get(_help_slot(base), {}).get(c["dialog"])
+    ensure(entry and entry["thread"] == c["thread"])
     return _name(member, c["dialog"], entry["nativeTitle"])
 
 
@@ -118,7 +164,16 @@ def _titles(data):
 
 def create(team, base, title="", *, request=None):
     """Create and verify a fresh thread. Lost responses never start a second one."""
-    ensure(not base.get("dialog") and not base.get("group"))
+    return _create(team, base, title, request, helping=False)
+
+
+def create_help(team, base, request):
+    """One internal thread per collaboration, including in a group workspace."""
+    return _create(team, base, tr("协作", "Team help"), request, helping=True)
+
+
+def _create(team, base, title, request, *, helping):
+    ensure(not base.get("dialog") and (helping or not base.get("group")))
     with team.lock:
         t = team.get()
         ensure(t["chats"].get(base["cid"]) == base and base["cid"] not in t["revoked"])
@@ -126,13 +181,18 @@ def create(team, base, title="", *, request=None):
         ensure(m.get("ready") and base.get("thread"))
         team.check_path(base)
         ident = uuid.uuid4().hex
-        if request:
-            slot = "dialog-create:" + key(_slot(base), request)
+        if helping or request:
+            slot = (_reservation(request) if helping
+                    else "dialog-create:" + key(_slot(base), request))
             prev = team.s.get(slot)
-            if prev:
+            if prev is not None:
+                if helping:
+                    ensure(isinstance(prev, dict) and prev.get("thread"),
+                           "协作对话创建结果待核，不重复创建")
+                    return select_help(team, base, prev.get("dialog"), request)
                 ensure(prev in _data(team, base), "新对话尚未核实，请查看已有对话")
                 return select(team, base, prev)
-            team.s.put(slot, ident)
+            team.s.put(slot, dict(dialog=ident, thread=None) if helping else ident)
         api = team.client(base)
     # No team/store lock during an RPC. Check again before saving.
     display = _name(m, ident, title)
@@ -141,8 +201,11 @@ def create(team, base, title="", *, request=None):
     tid = api.create(dict(m, name=display), target)
     ensure(isinstance(tid, str) and tid and tid != base["thread"])
     target["thread"] = tid
-    row = api.read(target, False)
+    # Read actual turns for a helper. A metadata-only read hides old messages.
+    row = api.read(target, helping)
     ensure(row["id"] == tid and row.get("name") == display and not row.get("turns"))
+    if helping:
+        ensure(row.get("turns") == [] and not row.get("forkedFromId"))
     with team.lock:
         t = team.get()
         ensure(
@@ -150,12 +213,22 @@ def create(team, base, title="", *, request=None):
             and base["cid"] not in t["revoked"]
             and team.member(t, base["member"]) == m
         )
-        data = _data(team, base)
-        ensure(not any(e["thread"] == tid for e in data.values()))
-        data[ident] = dict(
-            thread=tid, title=title, updated=time.time(), nativeTitle=title
-        )
-        team.s.put(_slot(base), data)
+        normal, internal = _data(team, base), team.s.get(_help_slot(base), {})
+        for data in (normal, internal):
+            ensure(ident not in data and not any(e["thread"] == tid for e in data.values()))
+        if helping:
+            ensure(team.s.get(slot) == dict(dialog=ident, thread=None))
+            internal[ident] = dict(thread=tid, nativeTitle=title,
+                                   request=request, binding=_binding(base))
+            team.s.put_many({
+                _help_slot(base): internal,
+                slot: dict(dialog=ident, thread=tid),
+            })
+        else:
+            normal[ident] = dict(
+                thread=tid, title=title, updated=time.time(), nativeTitle=title
+            )
+            team.s.put(_slot(base), normal)
         if getattr(team, "local_sidebar", None):
             team.local_sidebar.wake.set()
     return target

@@ -56,6 +56,7 @@ class ExecutionUpdate(TestCase):
         case.team.mockapi.steer_collaboration = case.steer_help
         original = case.request_help(source)
         case.pump(target)
+        target = case.help_chat(target)
         turn = case.current(target)
         first = case.receive(1, "First")
         case.pump(first)

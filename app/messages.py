@@ -364,12 +364,62 @@ class Collaboration:
         ref = b["help"]
         src = t["chats"].get(ref["source"])
         dst = t["chats"].get(b["cid"])
-        return bool(
+        if not (
             self.enabled(t, src) and self.enabled(t, dst)
             and src["uid"] == dst["uid"] and src["member"] != dst["member"]
             and self.scope(src) == ref["scope"] and self.scope(dst) == ref["destination"]
-            and b["thread"] == dst["thread"]
-        )
+        ):
+            return False
+        if not ref.get("separate"):
+            # Old records already submitted to the original thread must never
+            # be moved, even when their receipt arrives after a restart.
+            return not b.get("dialog") and b["thread"] == dst["thread"]
+        if (b.get("baseThread") != dst["thread"]
+                or b["id"] != "msg:" + key(self.VIA, ref["scope"], ref["tag"].lower())):
+            return False
+        if not b.get("dialog"):
+            return b["thread"] is None and b["status"] == "排队" and not b.get("client")
+        try:
+            return dialogs.select_help(self.team, dst, b["dialog"], b["id"])["thread"] == b["thread"]
+        except Rejected:
+            return False
+
+    def prepare(self, b):
+        """Provision one dedicated chat without holding any conversation gate."""
+        rid = b["id"]
+        with self.s.lock:
+            if (rid in self.d.running or b["via"] != self.VIA or b["status"] != "排队"
+                    or b["thread"] is not None or self.s.get(rid) != b):
+                return
+            t = self.team.get()
+            if not self.valid(t, b):
+                self.d.change(b, "已停止")
+                return
+            base = t["chats"][b["cid"]]
+            self.d.running.add(rid)
+        try:
+            child = dialogs.create_help(self.team, base, rid)
+            with self.s.lock:
+                if self.s.get(rid) != b:
+                    return
+                bound = dict(b, thread=child["thread"], dialog=child["dialog"])
+                if not self.valid(self.team.get(), bound):
+                    self.d.change(b, "已停止")
+                    return
+                self.s.put(rid, bound)
+        except Exception:
+            # Creation may have reached Codex. Never redirect to the user's
+            # thread or blindly retry after a missing creation receipt.
+            with self.s.lock:
+                if self.s.get(rid) == b:
+                    self.d.change(b, "明确失败", helpError=tr(
+                        "独立协作对话未能核实，任务尚未提交。",
+                        "The separate collaboration chat could not be verified. No task was sent.",
+                    ))
+        finally:
+            with self.s.lock:
+                self.d.running.discard(rid)
+            self.d.wake.set()
 
     def directory(self, c):
         folder = self.team.check_path(c) / ".banzi-help"
@@ -548,9 +598,10 @@ class Collaboration:
                 dst = self.team.chat(t, m, c["uid"])
             ensure(self.enabled(t, dst) and dst["uid"] == c["uid"] and dst["member"] == m["id"])
             self.team.check_path(dst)
-            ref = dict(source=c["cid"], scope=self.scope(c), destination=self.scope(dst),
+            ref = dict(source=c["cid"], scope=self.scope(c), destination=self.scope(dst), separate=True,
                        name=t["members"][c["member"]]["name"], to=m["name"], tag=tag)
-            b = dict(id=rid, via=self.VIA, cid=dest, thread=dst["thread"], origin=None,
+            b = dict(id=rid, via=self.VIA, cid=dest, baseThread=dst["thread"], thread=None,
+                     dialog="", origin=None,
                      help=ref, text=request["task"], files=[], status="排队", created=time.time(),
                      arrival=self.d.next_arrival())
             ensure(self.valid(t, b) and self.s.get(rid) is None)
@@ -576,7 +627,7 @@ class Collaboration:
             f"[Team help] From {ref['name']}, request {ref['tag']}. Keep the original scope. "
             "Return a final answer for the requesting member. Do not contact the user separately, "
             "delegate back to the sender or execute a management plan.",
-        ) + help_updates.hint(b))
+        ) + ("\n" + dialogs.delivery_hint(b) if b.get("dialog") else "") + help_updates.hint(b))
 
     @staticmethod
     def desktop_queue(c):
@@ -746,6 +797,8 @@ class Dispatcher:
             or t["members"][c["member"]].get("retired")
         ):
             return False
+        if b["via"] == Collaboration.VIA:
+            return self.help.valid(t, b)
         if b.get("dialog"):
             try:
                 if dialogs.select(self.team,c,b["dialog"])["thread"] != b["thread"]:
@@ -758,8 +811,6 @@ class Dispatcher:
             return horse_plans.valid(self.team, t, c, b)
         if b["via"] == "web":
             return c["uid"] == "owner"
-        if b["via"] == Collaboration.VIA:
-            return self.help.valid(t, b)
         a = t["apps"].get(c["member"])
         o = b.get("origin")
         if (c.get("group") or (isinstance(o, dict) and ("group" in o or "groupProof" in o))
@@ -1188,8 +1239,12 @@ class Dispatcher:
     def pump(self, cid):
         """Synchronous drain for local tools and isolated tests."""
         self.route_pending(cid)
+        for b in self.batch(cid, states={"排队"}):
+            if b["thread"] is None and b["via"] == Collaboration.VIA:
+                self.help.prepare(b)
         for tid in dict.fromkeys(b["thread"] for b in self.batch(cid, states=self.IN_FLIGHT)):
-            self.pump_thread(cid, tid)
+            if tid:
+                self.pump_thread(cid, tid)
 
     def route_pending(self, cid):
         self._dispatch((cid, None))
@@ -1225,6 +1280,8 @@ class Dispatcher:
         self._dispatch((cid, tid))
 
     def _pump_thread(self, cid, tid):
+        if not tid:
+            return
         t = self.team.get()
         c = t["chats"].get(cid)
         todo = [b for b in self.batch(cid, states=self.IN_FLIGHT)
@@ -1241,14 +1298,20 @@ class Dispatcher:
                 self.change(b, "回执不明")
         if not c or cid in t["revoked"]:
             return
+        base = c
         if tid != c["thread"]:
             child = next((b for b in todo if self.valid(t,b)), None)
             if not child:
                 return
-            c = dialogs.select(self.team, c, child.get("dialog",""))
+            if child["via"] == Collaboration.VIA:
+                c = dialogs.select_help(self.team, base, child["dialog"], child["id"])
+            else:
+                c = dialogs.select(self.team, base, child.get("dialog",""))
             ensure(c["thread"] == tid)
         m = self.team.member(t, c["member"])
-        api = self.team.client(c)
+        # Guest connectors are granted to the original binding. Only the
+        # verified child is passed to Codex for history, writing and steering.
+        api = self.team.client(base)
         turns = None
         for b in todo:
             if b["status"] not in ("提交中", "核实中", "已提交", "插话"):
@@ -1548,8 +1611,17 @@ class Dispatcher:
                 # A broken workspace must not interrupt the main delivery loop.
                 pass
             with self.s.lock:
-                todo = {(r[0], None if k in self._intake else r[1])
-                        for k,r in self._index_jobs().items() if r[4] in self.IN_FLIGHT}
+                todo, opening = set(), []
+                for k, row in self._index_jobs().items():
+                    if row[4] not in self.IN_FLIGHT:
+                        continue
+                    if row[1] is None:
+                        if k not in self.running:
+                            opening.append(self.s.get(k))
+                    else:
+                        todo.add((row[0], None if k in self._intake else row[1]))
+            for b in opening:
+                threading.Thread(target=self.help.prepare, args=(b,), daemon=True).start()
             for job in todo:
                 if not self.gates[job].locked():
                     threading.Thread(target=self.work, args=(job,), daemon=True).start()
@@ -1559,14 +1631,16 @@ class Dispatcher:
     def _history_source(self, c, owner_view):
         ensure(c["uid"] == "owner" or owner_view)
         cfg = self.team.get()
+        base = cfg["chats"].get(c["cid"])
+        current = dialogs.matches(self.team, base, c)
         if owner_view:
             ensure(
                 c["uid"] != "owner"
-                and (dialogs.matches(self.team, cfg["chats"].get(c["cid"]),c)
+                and (current
                      or any(dialogs.matches(self.team, a,c) for a in cfg.get("archived", [])
                             if a.get("cid")==c["cid"]))
             )
-        reader = self.team.api if settings.desktop() else self.team.client(c)
+        reader = self.team.api if settings.desktop() else self.team.client(base if current else c)
         return cfg, reader
 
     def history(self, c, *, owner_view=False):

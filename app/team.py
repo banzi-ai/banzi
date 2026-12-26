@@ -133,6 +133,13 @@ HELP_REPLY = (
     "Never edit the directory or receipts or dispatch twice. The original member verifies the result "
     "and replies in the original chat. Helpers must not send separate messages.",
 )
+HELP_PARALLEL = (
+    "每张独立协作单会自动新开对话，可以同时派给同一成员。写清必要背景、输入和交付要求，"
+    "不要假定对方能看到主对话。补充、纠正或暂停一张已有的单时，沿用该单编号。",
+    "Each independent request opens a fresh chat, even when the same helper is busy. "
+    "Give the necessary context, inputs and deliverables. Use the original request ID "
+    "for corrections, updates or pauses.",
+)
 HELP_FOLLOW_UP = (
     "以上三字段用于独立任务。同一发起人向同一成员补充、更正、暂停或缩小原任务时，立即在同目录新建 ask-<新编号>.json，"
     '填写 {"scope":"原scope","to":"原成员全名","task":"仅本次变更","followUpTo":"最初的请求编号"}。'
@@ -168,7 +175,7 @@ OWNER_FALLBACK = (
 
 
 def _help_text(policy, *extra):
-    sections = (policy, HELP_DIRECTORY, HELP_REQUEST, HELP_REPLY,
+    sections = (policy, HELP_DIRECTORY, HELP_REQUEST, HELP_REPLY, HELP_PARALLEL,
                 HELP_FOLLOW_UP, HELP_FOLLOW_REPLY, HELP_CHECK_UPDATES, *extra)
     return tuple("\n".join(lines) for lines in zip(*sections, strict=True))
 

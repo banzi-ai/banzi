@@ -724,6 +724,7 @@ class Upgrade(TestCase):
         self.assertEqual(set(update), {"scope", "to", "task", "followUpTo"})
         self.assertEqual(guide.count('"followUpTo"'), 1)
         locale = 0 if lang == "zh" else 1
+        self.assertEqual(guide.count(team.HELP_PARALLEL[locale]), 1)
         self.assertIn("逐单补充" if lang == "zh" else "one update per request", guide)
         self.assertIn("禁止另发普通单" if lang == "zh" else "Never send a change as a separate task", guide)
         for state in ("queued", "pending", "received", "uncertain", "failed", "reason"):

@@ -18,6 +18,7 @@ class TaskHandoff(TestCase):
     helper = base.DispatcherTest.helper
     steer_help = base.DispatcherTest.steer_help
     request_help = base.DispatcherTest.request_help
+    help_chat = base.DispatcherTest.help_chat
     update_help = base.DispatcherTest.update_help
     pump = base.DispatcherTest.pump
     current = base.DispatcherTest.current
@@ -178,21 +179,39 @@ class TaskHandoff(TestCase):
         self.team.mockapi.steer_collaboration = self.steer_help
         original = self.request_help(src)
         self.pump(target)
+        first = self.help_chat(target)
         new = self.switch("new")
         update = self.update_help(src)
         later = self.request_help(src, tag="later_request_b")
         self.pump(target, 2)
         self.d.help.scan()
         self.assertEqual(update(), dict(status="received", via="steer"))
-        self.assertEqual(later()["status"], "queued")
-        self.assertIs(self.d._task_units[self.job(target)], self.old)
-        self.finish(target, "Adjusted")
-        self.assertIs(self.d._task_units[self.job(target)], new)
-        self.finish(target, "Next")
+        second = self.help_chat(target, "later_request_b")
+        self.assertEqual(later()["status"], "running")
+        self.assertIs(self.d._task_units[self.job(first)], self.old)
+        self.assertIs(self.d._task_units[self.job(second)], new)
+        self.finish(second, "Next")
+        self.assertIs(self.d._task_units[self.job(first)], self.old)
+        self.finish(first, "Adjusted")
         self.d.help.scan()
         self.assertEqual((original()["answer"], later()["answer"]), ("Adjusted", "Next"))
         self.assertEqual(sum(op == "turn/steer" for op, _ in self.log), 1)
         self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 2)
+
+    def test_helper_client_uses_guest_grants_but_writer_only_sees_child(self):
+        mid = self.helper()
+        src = self.receive(1, "Help")
+        self.request_help(src)
+        dest = self.team.get()["chats"][src["uid"] + ":" + mid]
+        [pending] = self.d.batch(dest["cid"])
+        self.d.help.prepare(pending)
+        child = self.help_chat(dest)
+        with patch.object(self.team, "client", wraps=self.team.client) as client:
+            self.pump(dest)
+            client.assert_called_once_with(dest)
+        self.assertFalse(self.team.mockapi.read(dest)["turns"])
+        self.assertEqual(self.current(child)["status"], "inProgress")
+        self.assertIn("交付/" + child["dialog"], self.current(child)["items"][0]["content"][0]["text"])
 
     def test_incompatible_generation_rejected_without_swapping(self):
         for invalid in (

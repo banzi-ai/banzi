@@ -81,7 +81,12 @@ def collect(team, today):
         if not b or not b.get("created"):
             continue
         stamp = datetime.fromtimestamp(b["created"]).date().isoformat()
-        queue.setdefault((b["cid"], b["thread"]), []).append((stamp, b["status"]))
+        # A helper's separate thread shares the member's existing work log.
+        # Only aggregate status within the original binding, never its text.
+        tid = b["thread"]
+        if b.get("via") == "协作" and (b.get("help") or {}).get("separate"):
+            tid = b["baseThread"]
+        queue.setdefault((b["cid"], tid), []).append((stamp, b["status"]))
     t = team.get()
     for cid, c in t["chats"].items():
         m = t["members"][c["member"]]

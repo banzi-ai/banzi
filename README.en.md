@@ -77,6 +77,8 @@ You can also send the link alone and reply “Confirm and bind to Echo” after 
 
 **Team members can ask each other for help by default.** For example, an agent drafting your weekly report can ask an analyst to check the figures and then reply to you. Existing and new agents can coordinate without asking for permission each time. They share only what the task needs and keep the original requester's permissions and chat boundaries.
 
+**Helpers can work on several requests at once.** Each independent request opens its own chat while the main conversation continues. You get the answer in the chat where you asked. Banzi tries to stagger changes to the same item.
+
 **Change an instruction in the same chat.** Try “For that report you asked the analyst to check, review just the first two pages.” Pending requests start with the update included. For work in progress, Banzi sends the change to the original turn. If the desktop app controls the chat, the helper checks for updates before the next step. A receipt confirms delivery. Check the final reply for what changed. Actions already submitted are not automatically reversed.
 
 **We recommend asking Old Ox.** Select **Hire an agent** in the sidebar, then **Ask Old Ox to hire**. Fill in the field, task and outcome in the editable template before sending. Old Ox will choose a role, agent type and skills. If you have an unsent draft, **Insert hiring template** keeps your original text.
@@ -130,7 +132,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.56/Banzi-Community-0.2.0-alpha.56.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.57/Banzi-Community-0.2.0-alpha.57.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

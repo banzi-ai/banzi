@@ -143,7 +143,7 @@ class LocalSidebar:
             chat["cid"] not in t["revoked"]
             and member.get("ready")
             and not member.get("retired")
-            and dialogs.matches(team, base, chat)
+            and dialogs.matches(team, base, chat, include_help=True)
             and chat["thread"] not in client.writers
             and (
                 chat["uid"] == "owner"

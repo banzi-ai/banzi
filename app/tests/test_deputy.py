@@ -729,6 +729,18 @@ class DeputyTest(unittest.TestCase):
             rows[ids[1]]["business"]["multi"], rows[ids[2]]["business"]["multi"]
         )
 
+    def test_review_tracks_only_status_for_help_on_the_same_binding(self):
+        for i, thread in enumerate((self.c["thread"], "previous-binding")):
+            self.team.s.put("msg:help-" + str(i), dict(
+                created=time.time(), cid=self.cid, via="协作", thread="internal-" + str(i),
+                baseThread=thread, help=dict(separate=True), status="核实中",
+                text="do not copy into the review",
+            ))
+        with patch.object(reviews, "collect_one") as collect:
+            reviews.collect(self.team, date.today())
+        [events] = [call.args[-1] for call in collect.call_args_list if call.args[1]["cid"] == self.cid]
+        self.assertEqual(events, [(date.today().isoformat(), "核实中")])
+
     def test_local_reviews_daily_weekly_without_sending_turns(self):
         t = self.team.get()
         t["chats"][self.cid]["since"] = "2025-01-03"
