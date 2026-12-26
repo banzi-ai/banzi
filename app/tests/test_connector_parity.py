@@ -21,6 +21,28 @@ import update_source
 
 
 class ConnectorParity(unittest.TestCase):
+    def test_room_grants_cannot_reuse_an_owner_or_another_binding(self):
+        mid = "a" * 32
+        uid = team.group_uid(mid, "one", "oc_room")
+        c = dict(group=True, member=mid, uid=uid, cid=uid + ":" + mid, thread="original")
+        room = dict(group=True, binding="one", member=mid, room="oc_room")
+        state = dict(chats={c["cid"]: c}, people={uid: room}, apps={mid: {"version": "one"}}, revoked=[])
+        self.assertEqual(team.recipient_id(state, c), uid)
+        self.assertIsNone(team.recipient_id(state, dict(c, member="b" * 32)))
+        self.assertIsNone(team.recipient_id(state, dict(c, group=False)))
+        origin = dict(group=True, groupProof="e" * 64, at=100, chat="oc_room",
+                      version="one", person=uid, message="om_post", **{"from": "ou_sender"})
+        job = dict(id="request", cid=c["cid"], thread=c["thread"], via="飞书", origin=origin, status="排队")
+        store = {"group-turn:" + c["cid"]: "request", "request": job}
+        with self.assertRaises(native.Rejected):
+            team.sender_context(store, state, c)
+        job["status"] = "已提交"
+        self.assertEqual(team.sender_context(store, state, c), team.group_fields(origin))
+        state["apps"][mid]["version"] = "two"
+        self.assertIsNone(team.recipient_id(state, c))
+        with self.assertRaises(native.Rejected):
+            team.sender_context(store, state, c)
+
     def test_release_and_updater_require_the_same_connectors(self):
         script = Path(__file__).resolve().parents[2] / "tools" / "release.py"
         spec = importlib.util.spec_from_file_location("build", script)

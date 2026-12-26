@@ -35,15 +35,10 @@ class Dialogs(TestCase):
     def children(self, c):
         return dialogs.all_chats(self.team, c)[1:]
 
-    def test_classify_busy_separate_and_reply_fast_first(self):
+    def test_explicit_parallel_work_and_reply_fast_first(self):
         c = self.send(1, "帮我分析本月的办公开支")
-        with patch(
-            "banzi_inference.infer", return_value={"action": "new", "index": 0}
-        ) as infer:
-            self.send(2, "本周新增多少订阅")
-        self.assertEqual(
-            infer.call_args.args[2]["dialogs"][0]["recent"], ["帮我分析本月的办公开支"]
-        )
+        with patch("banzi_inference.infer", side_effect=AssertionError):
+            self.send(2, "新开个对话，本周新增多少订阅")
         (child,) = self.children(c)
         self.assertNotEqual(child["thread"], c["thread"])
         self.assertEqual(child["cwd"], c["cwd"])
@@ -56,7 +51,7 @@ class Dialogs(TestCase):
         self.finish(c, "开支已核对")
         self.assertEqual(self.sent()[-1]["message"], "om_1")
         self.assertEqual(len(self.sent()), 4)
-        self.send(2, "本周新增多少订阅")
+        self.send(2, "新开个对话，本周新增多少订阅")
         self.assertEqual(len(self.sent()), 4)
         self.assertEqual(len(self.children(c)), 1)
         self.assertEqual(self.team.get()["chats"][c["cid"]], c)
@@ -80,89 +75,66 @@ class Dialogs(TestCase):
         self.assertNotEqual(other["thread"], child["thread"])
         self.assertFalse(self.children(other))
 
-    def test_ordinary_followup_and_inference_timeout_keep_context(self):
+    def test_ordinary_followup_keeps_context_without_inference(self):
         c = self.send(1, "汇总会议数据")
-        with patch("banzi_inference.infer", return_value=None):
+        with patch("banzi_inference.infer", side_effect=AssertionError):
             self.send(2, "另外按地区拆开")
         self.assertFalse(self.children(c))
         self.assertEqual(self.log[-1][0], "turn/steer")
         self.finish(c, "表格")
         self.assertEqual([r["text"] for r in self.sent()], ["收到", "收到", "表格"])
 
-    def check_separate_project(self, c, request, who="A"):
-        with patch("banzi_inference.infer", return_value=None) as infer:
+    def assert_keeps_thread(self, c, request, who="A"):
+        with patch("banzi_inference.infer", side_effect=AssertionError):
             self.send(2, request, who=who)
-        children = self.children(c)
-        self.assertEqual(len(children), 1)
-        infer.assert_not_called()
-        child = children[0]
-        self.assertNotEqual(c["thread"], child["thread"])
-        self.assertNotIn("春季活动", str(self.current(c)))
-        self.assertNotIn(LINK, str(self.current(c)))
-        text = self.current(child)["items"][0]["content"][0]["text"]
-        self.assertIn(request, text)
-        self.assertNotIn(WINTER, text)
-        titles = {r["key"]: r["title"] for r in self.d.dialogs.listing(c)}
-        member = self.team.get()["members"]["deputy"]
-        for title in (
-            titles[child["dialog"]],
-            dialogs.codex_name(self.team, member, child),
-        ):
-            self.assertIn("春季活动", title)
-            self.assertNotIn("https", title)
-            self.assertNotIn("from=share", title)
-        self.finish(child, "春季方案已完成")
-        self.assertEqual(self.sent()[-1]["message"], "om_2")
+        self.assertFalse(self.children(c))
+        self.assertIn(request, self.current(c)["items"][-1]["content"][-1]["text"])
+        self.assertEqual(self.log[-1][1]["threadId"], c["thread"])
+        self.assertEqual(self.sent()[-1]["text"], "收到")
+        self.assertNotIn("recent", dialogs._data(self.team, c)[""])
+        self.assertNotIn("documents", dialogs._data(self.team, c)[""])
 
     def test_linked_project_in_same_batch(self):
         c = self.receive(1, WINTER)
-        self.check_separate_project(c, LINK + " " + SPRING)
-        self.assertEqual(self.current(c)["status"], "inProgress")
+        self.assert_keeps_thread(c, LINK + " " + SPRING)
+        (batch,) = self.current(c)["items"]
+        self.assertEqual(len(batch["content"]), 2)
+        self.assertIn(WINTER, batch["content"][0]["text"])
 
     def test_owner_linked_project_while_busy(self):
         c = self.send(1, WINTER, who="owner")
-        self.check_separate_project(c, LINK + "\n" + SPRING, who="owner")
-        self.assertEqual(self.current(c)["status"], "inProgress")
-        self.finish(c, "冬季材料已修改")
-        self.assertEqual(self.sent()[-1]["message"], "om_1")
+        self.assert_keeps_thread(c, LINK + "\n" + SPRING, who="owner")
+        self.assertEqual(self.log[-1][0], "turn/steer")
+        self.finish(c, "材料已修改")
+        self.assertEqual(self.sent()[-1]["message"], "om_2")
 
     def test_linked_project_after_completion(self):
         c = self.send(1, WINTER)
         self.finish(c, "冬季材料已修改")
         self.start_dispatcher()
-        self.check_separate_project(c, LINK + " " + SPRING)
-        self.assertEqual(len(self.team.mockapi.read(c)["turns"]), 1)
+        self.assert_keeps_thread(c, LINK + " " + SPRING)
+        self.assertEqual(len(self.team.mockapi.read(c)["turns"]), 2)
 
     def test_named_project_without_link(self):
         c = self.send(1, WINTER)
-        self.check_separate_project(
-            c, "另外这是《春季活动》的资料，按同样规格继续做全套"
-        )
-        self.assertEqual(self.current(c)["status"], "inProgress")
+        self.assert_keeps_thread(c, "另外这是《春季活动》的资料，按同样规格继续做全套")
 
     def test_linked_project_redelivery_after_restart(self):
         c = self.send(1, WINTER)
         request = LINK + " " + SPRING
-        self.check_separate_project(c, request)
-        (child,) = self.children(c)
+        self.assert_keeps_thread(c, request)
         before = len(self.log)
         self.start_dispatcher()
         self.send(2, request)
         self.assertEqual(len(self.log), before)
-        self.assertEqual(self.children(c), [child])
-        self.assertEqual(len(self.team.mockapi.read(child)["turns"]), 1)
-        self.finish(c, "冬季材料已修改")
-        self.assertEqual([s["message"] for s in self.sent()[2:]], ["om_2", "om_1"])
+        self.assertFalse(self.children(c))
+        self.assertEqual(len(self.current(c)["items"]), 2)
+        self.finish(c, "材料已修改")
+        self.assertEqual([s["message"] for s in self.sent()[2:]], ["om_2"])
 
-    def test_separate_project_without_link_or_inference(self):
+    def test_separate_project_without_link(self):
         c = self.send(1, WINTER)
-        with patch("banzi_inference.infer", return_value=None) as infer:
-            self.send(2, "另一个项目，帮我拟一份夏季活动方案")
-        children = self.children(c)
-        self.assertEqual(len(children), 1)
-        infer.assert_not_called()
-        self.assertIn("夏季活动", str(self.current(children[0])))
-        self.assertNotIn("夏季活动", str(self.current(c)))
+        self.assert_keeps_thread(c, "另一个项目，帮我拟一份夏季活动方案")
 
     def test_same_document_shared_again_keeps_context(self):
         c = self.send(1, LINK + " 整理这份材料")
@@ -186,32 +158,36 @@ class Dialogs(TestCase):
         self.assertFalse(self.children(c))
         self.assertEqual(self.log[-1][0], "turn/steer")
 
-    def test_linked_brief_does_not_leak_link_or_credentials(self):
-        for private in ("api_key=example", "Bearer example"):
-            msg = "另一个项目，" + LINK + " " + private + " 先检查接口"
-            self.assertFalse(dialogs._new_topic(msg))
-        c = self.send(1, WINTER)
-        long_link = LINK + "&utm_source=" + "x" * 180
-        self.check_separate_project(c, long_link + " " + SPRING)
+    def test_title_does_not_leak_links_or_credentials(self):
+        for private in ("api_key=example", "Bearer example", LINK):
+            self.assertFalse(dialogs._title("另一个项目，" + private + " 先检查接口"))
+        c = self.send(1, "新开个对话，" + LINK + " " + SPRING)
         (child,) = self.children(c)
-        entry = dialogs._data(self.team, c)[child["dialog"]]
-        self.assertNotIn("https", str(entry))
-        self.assertIn("春季活动", entry["recent"][0])
+        self.assertNotIn("https", str(dialogs._data(self.team, c)))
+        self.assertIn(LINK, str(self.current(child)))
 
-    def test_no_forced_split_for_status_question_or_dependent_message(self):
-        for body in (
-            "另外这是春季活动的资料，做完了吗",
-            "另一个问题，这个怎么改",
-            "另一个项目，按照前一个的格式写方案",
-            "另外这是春季活动的资料，改成按上面说的做",
-            "另外这是春季活动的资料，整理好后发给我",
-        ):
-            with self.subTest(body=body):
-                self.assertFalse(dialogs._new_topic(LINK + " " + body))
+    def test_project_clues_and_similar_phrases_are_plain_messages(self):
+        c = self.send(1, WINTER)
+        with patch("banzi_inference.infer", side_effect=AssertionError):
+            for n, text in enumerate(
+                (
+                    "另一个问题，这个怎么改",
+                    "另外这是春季活动的资料，整理好后发给我",
+                    "新建对话框为什么没出现",
+                    "切换到直播页",
+                    "回到昨天的问题",
+                    "New project, compare growth by region.",
+                ),
+                2,
+            ):
+                self.send(n, text)
+                self.assertEqual(self.log[-1][1]["threadId"], c["thread"])
+                self.assertIn(text, self.current(c)["items"][-1]["content"][0]["text"])
+        self.assertFalse(self.children(c))
 
     def test_linked_brief_with_no_space_and_distinct_resource_ids(self):
         c = self.send(1, LINK.split("?")[0] + "?id=1 整理冬季活动资料")
-        self.check_separate_project(c, LINK + "&id=2" + SPRING)
+        self.assert_keeps_thread(c, LINK + "&id=2" + SPRING)
 
     def test_linked_project_preserves_quoted_thread(self):
         c = self.send(1, WINTER)
@@ -243,19 +219,41 @@ class Dialogs(TestCase):
         self.assertEqual(len(self.current(child)["items"]), 2)
         self.assertIn(LINK, str(self.current(child)))
 
-    def test_doubt_waits_for_selection_without_resend(self):
+    def test_ambiguous_followup_stays_on_selected_chat_without_prompt(self):
         c = self.send(1, "昨日会议")
-        self.send(2, "新开个对话，今天排期")
-        before = len(self.current(c)["items"])
-        self.send(3, "按地区拆开")
-        self.assertIn("昨日会议", self.sent()[-1]["text"])
-        self.assertEqual(len(self.current(c)["items"]), before)
+        (child,) = self.children(self.send(2, "新开个对话，今天排期"))
         self.start_dispatcher()
-        self.send(4, "昨日会议")
-        self.assertEqual(len(self.current(c)["items"]), before + 1)
-        self.assertIn("按地区拆开", self.current(c)["items"][-1]["content"][0]["text"])
-        self.pump(c)
-        self.assertEqual(len(self.current(c)["items"]), before + 1)
+        with patch("banzi_inference.infer", side_effect=AssertionError):
+            self.send(3, "按地区拆开")
+        self.assertEqual(len(self.current(c)["items"]), 1)
+        self.assertIn(
+            "按地区拆开", self.current(child)["items"][-1]["content"][0]["text"]
+        )
+        self.assertEqual([r["text"] for r in self.sent()], ["收到"] * 3)
+        self.assertEqual(self.log[-1][0], "turn/steer")
+
+    def test_old_clarification_cannot_replay_or_redirect_numeric_reply(self):
+        c = self.send(1, "原会话")
+        (child,) = self.children(self.send(2, "新开个对话，新会话"))
+        job = self.d.batch(c["cid"])[0]
+        scope = dialogs._scope(c, job)
+        # Simulate a delivered clarification from an older build.
+        old = dict(job, id="old-question", control=True, status="飞书已接受")
+        self.team.s.put(old["id"], old)
+        self.team.s.put(
+            "clarify:" + scope,
+            dict(
+                job=old["id"],
+                choices={"": "原会话", child["dialog"]: "新会话"},
+                receipts=["om_previous"],
+                expires=time.time() + 1800,
+            ),
+        )
+        self.start_dispatcher()
+        self.send(3, "1")
+        self.assertEqual(self.log[-1][1]["threadId"], child["thread"])
+        self.assertEqual(self.team.s.get(old["id"]), old)
+        self.assertEqual(len(self.current(c)["items"]), 1)
 
     def test_new_thread_stays_active_after_previous_reply(self):
         c = self.send(1, "昨日会议")
@@ -299,31 +297,76 @@ class Dialogs(TestCase):
         self.assertNotIn("只在这条", str(self.d.history(c, owner_view=True)))
         self.assertEqual(len(self.children(owner)), 1)
 
-    def test_web_auto_selects_only_when_requested(self):
+    def test_legacy_web_auto_flag_cannot_move_conversation(self):
         c = self.app.owner("deputy")
-        for i in range(3):
-            with patch(
-                "banzi_inference.infer", return_value={"action": "new", "index": 0}
-            ) as infer:
+        with patch("banzi_inference.infer", side_effect=AssertionError):
+            for i, text in enumerate((WINTER, SPRING, "新开个对话，看看明天")):
                 self.app.handle(
                     "owner",
                     "post",
-                    dict(
-                        mid="deputy",
-                        text=f"查看表格{i}",
-                        files=[],
-                        auto=i == 1,
-                        id=str(i),
-                    ),
+                    dict(mid="deputy", text=text, files=[], auto=True, id=str(i)),
                 )
                 self.pump(c)
-                self.assertEqual(infer.call_count, int(i == 1))
-        (child,) = self.children(c)
-        view = self.app.handle("owner", "conversations", dict(mid="deputy"))
-        self.assertEqual(view["webRequest"], "1")
-        self.assertEqual(view["webDialog"], child["dialog"])
-        self.assertEqual(len(self.current(c)["items"]), 2)
-        self.assertEqual(len(self.current(child)["items"]), 1)
+        self.assertFalse(self.children(c))
+        self.assertEqual(len(self.current(c)["items"]), 3)
+
+    def test_group_pinned_to_base_despite_commands_stale_routes_or_quotes(self):
+        c = dict(cid="group:deputy", uid="group", thread="group", group=True)
+        other = "a" * 32
+        self.team.s.put(
+            dialogs._slot(c), {other: dict(thread="unrelated", title="private")}
+        )
+        self.assertEqual(dialogs.all_chats(self.team, c), [c])
+        with self.assertRaises(Rejected):
+            dialogs.create(self.team, c, "topic")
+        with self.assertRaises(Rejected):
+            dialogs.select(self.team, c, other)
+        with (
+            patch.object(self.team, "get", return_value={"chats": {c["cid"]: c}}),
+            patch.object(self.d, "valid", return_value=True),
+            patch.object(self.d.dialogs, "_reply", side_effect=AssertionError),
+            patch("banzi_inference.infer", side_effect=AssertionError),
+        ):
+            for i, text in enumerate(
+                ("新开个对话", "切回原对话", "查看历史对话", "/new", SPRING)
+            ):
+                o = {
+                    "group": True,
+                    "message": f"om_group{i}",
+                    "parent_id": "om_prior",
+                    "chat": "oc_group",
+                    "from": f"ou_member{i}",
+                }
+                b = dict(
+                    cid=c["cid"],
+                    id=o["message"],
+                    thread=c["thread"],
+                    via="飞书",
+                    origin=o,
+                    text=text,
+                    files=[],
+                    routed=False,
+                )
+                scope = dialogs._scope(c, b)
+                self.team.s.put("current:" + scope, other)
+                self.team.s.put(dialogs._link(scope, "om_prior"), other)
+                self.team.s.put(b["id"], b)
+                self.d.dialogs.route(c, b)
+                self.assertTrue(b["routed"])
+                self.assertEqual((b["thread"], b["dialog"]), (c["thread"], ""))
+                self.assertEqual(self.team.s.get(b["id"])["text"], text)
+                self.assertEqual(self.d.dialogs.label(c, "reply"), "reply")
+                self.d.dialogs.remember(b, ["om_sent"])
+                self.assertIsNone(self.team.s.get(dialogs._link(scope, "om_sent")))
+                self.assertIsNone(self.team.s.get(dialogs._link(scope, b["id"])))
+                self.assertEqual(self.team.s.get("current:" + scope), other)
+
+    def test_group_origin_mismatch_stops_before_routing(self):
+        for is_group in (True, False):
+            with patch.object(self.d, "change") as change:
+                b = dict(origin={"group": not is_group})
+                self.d.dialogs.route(dict(group=is_group), b)
+                change.assert_called_once_with(b, "已停止")
 
     def test_child_access_revoked_and_output_guard(self):
         c = self.send(1, "核对数据")
@@ -368,19 +411,19 @@ class Dialogs(TestCase):
         self.assertIn("test", dialogs.codex_name(self.team, m, child))
         self.assertEqual(dialogs.codex_name(self.team, m, c), m["name"])
 
-    def test_missing_inference_and_busy_do_not_duplicate_files_or_actions(self):
+    def test_busy_work_does_not_duplicate_actions_or_prompt(self):
         c = self.send(1, "整理上周数据")
-        self.send(2, "新开个对话，查看今日业绩")
+        (child,) = self.children(self.send(2, "新开个对话，查看今日业绩"))
         with patch("banzi_inference.infer", side_effect=AssertionError):
             self.send(3, "发布第二份草稿")
         before = len(self.log)
-        prompt = self.sent()[-1]
-        self.assertIn("回复序号", prompt["text"])
-        self.send(4, "1")
-        self.assertGreater(len(self.log), before)
-        self.finish(self.children(c)[0], "处理完成")
+        self.send(3, "发布第二份草稿")
+        self.assertEqual(len(self.log), before)
+        self.assertEqual(self.sent()[-1]["text"], "收到")
+        self.assertEqual(len(self.current(c)["items"]), 1)
+        self.assertEqual(len(self.current(child)["items"]), 2)
+        self.finish(child, "处理完成")
         self.assertEqual(self.sent()[-1]["message"], "om_3")
-        self.assertNotEqual(self.sent()[-1]["token"], prompt["token"])
         self.assertEqual(len({p["token"] for p in self.sent()}), len(self.sent()))
 
     def test_duplicate_empty_titles_are_switchable(self):
@@ -397,10 +440,12 @@ class Dialogs(TestCase):
         # A mock send is observable before its delivery receipt reaches SQLite.
         # Join each dispatcher child before the fixture closes the connection.
         children = []
+
         def track(**kwargs):
             child = threading.Thread(**kwargs)
             children.append(child)
             return child
+
         self.enterContext(patch("messages.threading", wraps=threading, Thread=track))
         worker = threading.Thread(target=self.d.service, args=(stop,), daemon=True)
         worker.start()

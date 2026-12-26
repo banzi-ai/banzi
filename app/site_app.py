@@ -17,7 +17,7 @@ from login import DesktopLogin
 from messages import Dispatcher, file_ok, ticket
 from native import Rejected, Unknown, key, session_member
 from settings import language, project_links, is_guest_enabled, tr
-from team import BASE, MANAGEMENT, Team, allowed, ensure, sender_name, teammate_name
+from team import BASE, MANAGEMENT, Team, allowed, ensure, group_record, sender_name, teammate_name
 
 
 # Tabs opened before a desktop upgrade still hold the old avatar URLs.
@@ -152,7 +152,7 @@ class App:
         return None
 
     def upload(self, x, r, n):
-        ensure(x.get("conversation", "") == "", "班友的会话仅供查看")
+        ensure(x.get("conversation", "") == "", "班友和群聊的会话仅供查看")
         c = dialogs.select(self.t, self.owner(x["mid"]), x.get("dialog", ""))
         name = Path(x["name"]).name
         ensure(
@@ -193,7 +193,12 @@ class App:
         t = self.t.get()
         m = self.t.member(t, mid)
         ensure(m.get("ready"), "成员创建尚未完成")
-        return t["chats"]["owner:" + mid]
+        c = t["chats"]["owner:" + mid]
+        ensure(
+            c.get("uid", "owner") == "owner" and c.get("member", mid) == mid
+            and c.get("cid", "owner:" + mid) == "owner:" + mid and not c.get("group")
+        )
+        return c
 
     def conversations(self, t, mid):
         # List identity labels only. An opaque selector is scoped to one member
@@ -201,7 +206,7 @@ class App:
         m = self.t.member(t, mid)
         ensure(m.get("ready"), "成员创建尚未完成")
         owner = t["chats"]["owner:" + mid]
-        ensure(owner["uid"] == "owner" and owner["member"] == mid)
+        ensure(owner["uid"] == "owner" and owner["member"] == mid and not owner.get("group"))
         rows = {"": (owner, dict(key="", name="班长", mine=True, state="",
                                   ownerChatKey=owner_chat_key(mid, owner)))}
         for saved, c in [
@@ -219,6 +224,13 @@ class App:
                 or Path(c["cwd"]) != self.t.root / "项目" / uid / mid
             ):
                 continue
+            # A helper may share a group's workspace identity but is not the
+            # recipient of that group's messages. Only show the original bot.
+            group = c.get("group") is True
+            if group or t.get("people", {}).get(uid, {}).get("group"):
+                record = group_record(t, uid)
+                if not group or not record or record["member"] != mid:
+                    continue
             ident = key("owner-history", mid, c["cid"], c["thread"])
             if ident in rows:
                 continue
@@ -233,7 +245,7 @@ class App:
             )
             rows[ident] = (
                 c,
-                dict(key=ident, name=name, alias=alias, mine=False, state=state),
+                dict(key=ident, name=name, alias=alias, mine=False, state=state, group=group),
             )
         return rows
 
@@ -253,6 +265,9 @@ class App:
                 continue
             if not re.fullmatch("[0-9a-f]{64}", uid) or uid not in t["people"]:
                 continue
+            if c.get("group") or t["people"][uid].get("group"):
+                if c.get("group") is not True or not group_record(t, uid):
+                    continue
             labels[uid] = teammate_name(t, uid)
         users = {}
         counts = {}
@@ -264,6 +279,8 @@ class App:
             if counts[label] > 1:
                 label += " · " + str(seen[label])
             users[uid] = dict(key=key("summary-user", uid), name=label)
+            if uid != "owner" and t["people"][uid].get("group"):
+                users[uid]["group"] = True
             if uid != "owner" and t.get("viewNames", {}).get(uid):
                 users[uid]["custom"] = True
         return users
@@ -436,7 +453,7 @@ class App:
             import referral
             return referral.handle(self, role, act, x)
         if act == "new-dialog":
-            ensure(x.get("conversation", "") == "", "班友的会话仅供查看")
+            ensure(x.get("conversation", "") == "", "班友和群聊的会话仅供查看")
             c = dialogs.create(team, self.owner(mid))
             return dict(key=c["dialog"], title="")
         if act == "hire":
@@ -461,11 +478,12 @@ class App:
             if len(rows) > 1:
                 self.f.request_names(mid, t["apps"].get(mid))
             for base, row in rows.values():
+                if row.get("group"):
+                    continue
                 local = (getattr(team, "local_sidebar", None)
                          if row.get("mine") and not self.demo and not self.desktop else None)
                 row["dialogs"] = self.d.dialogs.listing(base, local=local)
-            active = self.d.dialogs.web_state(rows[""][0])
-            return dict(items=[row for _, row in rows.values()], **active)
+            return dict(items=[row for _, row in rows.values()])
         selection = x.get("conversation", "")
         if act == "view-name":
             name = x.get("name")
@@ -477,7 +495,7 @@ class App:
             )
             with team.lock:
                 latest = team.get()
-                ensure(isinstance(selection, str) and selection, "请先选择班友的会话")
+                ensure(isinstance(selection, str) and selection, "请先选择班友或群聊")
                 found = self.conversations(latest, mid).get(selection)
                 ensure(found and not found[1]["mine"], "会话不存在或已变更")
                 uid = found[0]["uid"]
@@ -525,14 +543,16 @@ class App:
             ensure(
                 not info["mine"] and Path(chat["cwd"]).resolve() == Path(chat["cwd"])
             )
+            if info.get("group"):
+                ensure(x.get("dialog", "") == "", "会话不存在或已变更")
+                return history(chat, owner_view=True)
             return history(dialogs.select(team, chat, x.get("dialog", "")), owner_view=True)
-        ensure(selection == "", "班友的会话仅供查看")
+        ensure(selection == "", "班友和群聊的会话仅供查看")
         c = dialogs.select(team, self.owner(mid), x.get("dialog", ""))
         if act == "history":
             return history(c)
         if act == "post":
-            return dict(status=self.d.accept(c, x["id"], x["text"], x["files"],
-                                             auto=x.get("auto") is True and not c.get("dialog")))
+            return dict(status=self.d.accept(c, x["id"], x["text"], x["files"]))
         if act == "bind":
             self.f.start_pair(mid)
         elif act == "confirm":

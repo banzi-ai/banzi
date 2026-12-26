@@ -25,7 +25,9 @@ async function register(appPreset, emit, { registerApp, render }) {
         // messageResource.get needs message read access even with im:resource.
         // contact.v3.user.get and its name field have separate read permissions.
         scopes: { tenant: ['im:message:send_as_bot', 'im:message.p2p_msg:readonly', 'application:application:self_manage', 'im:resource', 'im:message:readonly',
-          'contact:contact.base:readonly', 'contact:user.base:readonly'] },
+          'contact:contact.base:readonly', 'contact:user.base:readonly',
+          // Individual user mentions and the optional group label, never history.
+          'im:message.group_at_msg:readonly', 'im:chat:read'] },
         events: { items: { tenant: ['im.message.receive_v1'] } },
       },
       onStatusChange({ status }) {

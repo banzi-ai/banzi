@@ -11,22 +11,6 @@ from unittest.mock import Mock, patch
 import banzi_inference as engine
 
 
-def question():
-    return dict(
-        text="Please compare this week too",
-        current=3,
-        dialogs=[
-            dict(
-                index=3,
-                title="Report",
-                recent=["yesterday", "calculate totals"],
-                busy=True,
-            ),
-            dict(index=7, title="Planning", recent=[], busy=False),
-        ],
-    )
-
-
 def referral():
     return dict(
         role="Editor",
@@ -49,7 +33,7 @@ class MockTransport(engine._Transient):
             sandbox=dict(type="readOnly", networkAccess=False),
             thread=dict(id="temporary", ephemeral=True, turns=[]),
         )
-        self.output = '{"action":"continue","index":7}'
+        self.output = '{"lessons":["Include a source column in reports."]}'
         self.status = "completed"
         self.reply_turn = "different"
         self.reply_thread = "temporary"
@@ -100,26 +84,25 @@ class InferenceTests(unittest.TestCase):
         self.make = self.enterContext(
             patch.object(engine, "_Transient", return_value=self.api)
         )
-        self.enterContext(
-            patch.object(
-                engine,
-                "_SLOTS",
-                {
-                    "route": threading.BoundedSemaphore(),
-                    "referral": threading.BoundedSemaphore(),
-                },
-            )
-        )
+        self.enterContext(patch.object(engine, "_SLOT", threading.BoundedSemaphore()))
 
-    def test_request_and_response_are_narrow_and_tied_to_candidate(self):
-        request = question()
+    def test_unknown_and_retired_purposes_never_start_a_worker(self):
+        with engine._SLOT:
+            self.assertIsNone(engine.infer(self.team, "route", referral()))
+        for purpose in ("route", "other", None, [], 1):
+            self.assertIsNone(engine.infer(self.team, purpose, referral()))
+        self.make.assert_not_called()
+
+    def test_request_and_response_are_narrow_and_redacted(self):
+        request = referral()
         request.update(source="client-secret", attachments=["file-only"])
-        request["dialogs"][0].update(
+        request["messages"][0].update(
             thread="hidden-thread",
-            recent=["not recent", "token=example-value", "sender@example.invalid"],
+            q="Use a source. token=example-value",
+            a="OK sender@example.invalid",
         )
-        result = engine.infer(self.team, "route", request)
-        self.assertEqual(result, dict(action="continue", index=7))
+        result = engine.infer(self.team, "referral", request)
+        self.assertEqual(result, json.loads(self.api.output))
         start, send = (p for _, p in self.api.calls)
         self.assertTrue(start["isolatedDynamicTools"] and start["ephemeral"])
         self.assertEqual((start["environments"], start["dynamicTools"]), ([], []))
@@ -127,17 +110,23 @@ class InferenceTests(unittest.TestCase):
             (start["sandbox"], start["approvalPolicy"]), ("read-only", "never")
         )
         self.assertFalse(start["config"]["features.hooks"])
-        self.assertNotIn("Report", str(start))
+        self.assertNotIn("Use a source.", str(start))
         self.assertNotEqual(start["cwd"], str(Path.cwd()))
         self.assertEqual(send["threadId"], "temporary")
         self.assertEqual(send["effort"], "low")
         self.assertFalse(send["outputSchema"]["additionalProperties"])
-        self.assertEqual(send["outputSchema"]["properties"]["index"]["enum"], [0, 3, 7])
+        self.assertEqual(send["outputSchema"]["required"], ["lessons"])
+        self.assertEqual(
+            send["outputSchema"]["properties"],
+            {"lessons": {"type": "array", "items": {"type": "string"}}},
+        )
+        body = json.loads(send["input"][0]["text"])
+        self.assertEqual(body["messages"], [{"q": "Use a source. […]", "a": "OK […]"}])
+        self.assertEqual(set(body), {"role", "practices", "messages"})
         for private in (
             "client-secret",
             "file-only",
             "hidden-thread",
-            "not recent",
             "example-value",
             "sender@example.invalid",
         ):
@@ -154,22 +143,23 @@ class InferenceTests(unittest.TestCase):
             api = MockTransport()
             api.receipt.update(edit)
             self.make.return_value = api
-            self.assertIsNone(engine.infer(self.team, "route", question()))
+            self.assertIsNone(engine.infer(self.team, "referral", referral()))
             self.assertEqual([method for method, _ in api.calls], ["thread/start"])
 
-    def test_bad_output_never_selects_another_user_or_invents_a_destination(self):
-        body, _ = engine._request("route", question())
+    def test_bad_output_never_bypasses_the_lessons_schema(self):
         for value in (
-            {"action": "continue", "index": 8},
-            {"action": "ask", "index": 3},
-            {"action": "continue", "index": 7, "other": True},
-            {"action": "new", "index": False},
-            {"action": "stop", "index": 0},
+            {"lessons": [], "extra": "private"},
+            {"lessons": "text"},
+            {"lessons": None},
+            {"other": "text"},
+            [],
+            0,
         ):
-            self.assertIsNone(engine._answer("route", body, json.dumps(value)))
-        for action in ("new", "ask"):
-            value = dict(action=action, index=0)
-            self.assertEqual(engine._answer("route", body, json.dumps(value)), value)
+            self.assertIsNone(engine._answer(json.dumps(value)))
+        for lessons in ([], ["General practice."], ["x" * 120] * 12):
+            value = dict(lessons=lessons)
+            self.assertEqual(engine._answer(json.dumps(value)), value)
+        self.assertIsNone(engine._answer("x" * 10001))
 
     def test_no_replay_on_failed_mismatched_or_invalid_results(self):
         for key, value in [
@@ -182,7 +172,7 @@ class InferenceTests(unittest.TestCase):
             api.reply_turn = "turn"
             setattr(api, key, value)
             self.make.return_value = api
-            self.assertIsNone(engine.infer(self.team, "route", question()))
+            self.assertIsNone(engine.infer(self.team, "referral", referral()))
             self.assertEqual(len(api.calls), 2)
 
     def test_only_structured_lessons_and_no_forced_effort_for_other_models(self):
@@ -192,29 +182,37 @@ class InferenceTests(unittest.TestCase):
         self.assertEqual(result, json.loads(self.api.output))
         self.assertNotIn("effort", self.api.calls[-1][1])
         for lessons in (["text"] * 13, ["x" * 121], ["token=secret"], ["a\nb"], [True]):
-            self.assertIsNone(
-                engine._answer("referral", "", json.dumps(dict(lessons=lessons)))
-            )
+            self.assertIsNone(engine._answer(json.dumps(dict(lessons=lessons))))
 
     def test_invalid_payload_skips_runtime_even_before_slot_acquisition(self):
         for payload in (
-            dict(question(), text="x" * 1201),
-            dict(question(), current=99),
-            dict(question(), dialogs=question()["dialogs"] * 2),
+            dict(referral(), role="x" * 24001),
+            dict(referral(), practices=["x"] * 129),
+            dict(referral(), messages=[]),
+            dict(referral(), messages=[{}] * 129),
+            dict(referral(), messages=[dict(q="x" * 1800, a="a" * 2400)] * 5),
+            dict(referral(), messages=[dict(q="q", a=False)]),
             {},
         ):
-            self.assertIsNone(engine.infer(self.team, "route", payload))
-        self.assertIsNone(engine.infer(self.team, "other", question()))
+            self.assertIsNone(engine.infer(self.team, "referral", payload))
         self.team.demo = True
-        self.assertIsNone(engine.infer(self.team, "route", question()))
+        self.assertIsNone(engine.infer(self.team, "referral", referral()))
         self.team.demo = False
         self.team.mockapi = object()
         self.assertIsNone(engine.infer(self.team, "referral", referral()))
         self.make.assert_not_called()
 
+    def test_start_failure_keeps_the_slot_available(self):
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError):
+            self.assertIsNone(engine.infer(self.team, "referral", referral()))
+        self.assertFalse(self.api.calls)
+        self.assertEqual(
+            engine.infer(self.team, "referral", referral()), json.loads(self.api.output)
+        )
+
     def test_busy_and_slow_workers_do_not_queue_more_work(self):
-        with engine._SLOTS["route"]:
-            self.assertIsNone(engine.infer(self.team, "route", question()))
+        with engine._SLOT:
+            self.assertIsNone(engine.infer(self.team, "referral", referral()))
             self.assertFalse(self.api.calls)
         unblocked = threading.Event()
         process = Mock()
@@ -223,7 +221,7 @@ class InferenceTests(unittest.TestCase):
         self.api.proc = process
         self.api.evaluate = lambda *args: unblocked.wait(1)
         before = time.monotonic()
-        with patch.dict(engine._LIMIT, route=0.03):
-            self.assertIsNone(engine.infer(self.team, "route", question()))
+        with patch.object(engine, "_LIMIT", 0.03):
+            self.assertIsNone(engine.infer(self.team, "referral", referral()))
         self.assertLess(time.monotonic() - before, 0.5)
         process.terminate.assert_called_once()

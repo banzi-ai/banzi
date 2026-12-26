@@ -11,7 +11,7 @@ English below · [安全与隐私](SECURITY.md)
 | 执行指定接口操作 | `banziapi` 的 `skill_api` | 管理员登记经审查的程序，班长绑定对应 Skill |
 | 使用专用只读查询 | `banziread` | 管理员登记一对读工具和查询程序，班长绑定该 Skill |
 
-班友需通过飞书单聊身份和会话隔离检查。每个牛马只使用自己的固定 Ego 空间。共享文字和工具结果可能进入模型及聊天记录，班长可以查看记录。演示模式不连接真实浏览器。
+班友需通过飞书私聊或群内点名消息核验及会话隔离检查。每个牛马只使用自己的固定 Ego 空间。共享文字和工具结果可能进入模型及聊天记录，班长可以查看记录。演示模式不连接真实浏览器。
 
 ## 固定空间找不到时
 
@@ -97,7 +97,7 @@ English below · [安全与隐私](SECURITY.md)
 | Call named operations | `skill_api` on `banziapi` | Register a reviewed provider and assign the Skill |
 | Run a dedicated read-only query | `banziread` | Register a reader pair and assign its Skill |
 
-Feishu teammates need a verified direct message and an isolated chat. Each agent uses its own Ego space. Shared text and results can reach the model and conversation history. The owner can review conversations. Demos never connect to a real browser.
+Feishu teammates need a verified DM or group mention and an isolated chat. Each agent uses its own Ego space. Shared text and results can reach the model and conversation history. The owner can review conversations. Demos never connect to a real browser.
 
 ## Missing Ego spaces
 

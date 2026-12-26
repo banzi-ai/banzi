@@ -78,9 +78,11 @@ const enText = Object.freeze({
   "会话对象": "Chat with",
   "切换会话对象": "Switch conversations",
   "只读查看 · {0} 与 {1} 的会话": "Read only · {0} with {1}",
+  "只读查看 · 请在飞书群里 @{0} 继续对话": "Read only · Mention @{0} in the Feishu group to continue.",
+  "群聊 · {0}": "Group · {0}",
   "当前会话已变更，请重新选择": "This chat changed. Select it again.",
   "会话已变更，请重新选择。": "This chat changed. Select it again.",
-  "重新加载会话对象": "Reload people",
+  "重新加载会话对象": "Reload conversations",
   "正在加载会话…": "Loading chat…",
   "会话加载超时": "Chat loading timed out.",
   "正在同步最新消息…": "Checking for new messages…",
@@ -90,6 +92,7 @@ const enText = Object.freeze({
   "正在加载…": "Loading…",
   "给{0}发消息…": "Message {0}…",
   "这位班友还没有聊天记录": "No messages from this person yet.",
+  "这个群还没有聊天记录": "No messages from this group yet.",
   "附件 · {0}": "File · {0}",
   "上传中 · {0}": "Uploading · {0}",
   "移除 {0}": "Remove {0}",
@@ -111,7 +114,7 @@ const enText = Object.freeze({
   "二维码已过期，请重新绑定": "QR code expired. Connect again for a new code.",
   "剩余 {0} 秒": "Expires in {0} s",
   "发送  ↑": "Send  ↑",
-  "正在加载会话对象…": "Loading people…",
+  "正在加载会话对象…": "Loading conversations…",
   "确定": "Confirm",
   "选择头像": "Choose avatar",
   "选择头像 · {0}": "Choose avatar · {0}",
@@ -230,11 +233,10 @@ const enText = Object.freeze({
   "正在回复…": "Replying…",
   "在 Codex 打开": "Open in Codex",
   "正在回复，请在当前网页或飞书补充。": "Reply in progress. Add details here or in Feishu.",
-  "已在另一段对话中处理，可点标题查看。": "This is being handled in another chat. Select its title to view it.",
   "招聘中…": "Hiring…",
   "选择类型": "Agent type",
   "请填写姓名、岗位和职责。": "Enter a name, a role and responsibilities.",
-  "应用可见范围内通过飞书核验的班友可通过单聊发起任务，班长可查看这些会话。请确认应用的可见范围。": "Teammates with verified access can send tasks to this app in Feishu direct messages. The owner can read those chats. Check who can access the app before connecting.",
+  "班友可在飞书私聊，或在群里 @ 这位牛马。每个群有独立对话，班长可查看记录。请确认应用的可见范围。": "Teammates can message this agent directly or @mention it in a Feishu group. Each group has its own chat. The owner can read these conversations. Check who can access the app.",
   "暂无可绑定的本地 Skill。": "No installed skills available to link.",
   "登录中…": "Verifying…",
   "请先登录": "Sign in first.",
@@ -284,7 +286,7 @@ const enText = Object.freeze({
   "{0}（班长）": "{0} (owner)",
   "使用社区版独立的 Codex 工作区。": "Uses a dedicated Banzi Community workspace for Codex.",
   "仅使用演示数据。": "Only synthetic data is used in the demo.",
-  "班友的会话仅供查看": "Teammates’ chats are read-only.",
+  "班友和群聊的会话仅供查看": "Teammate and group chats are read-only.",
   "操作未完成，请核对文件、连接及配置。": "Check the file, connection and settings, then try again.",
   "请核对身份、成员及工作范围": "Check your identity, agent and workspace.",
   "成员创建尚未完成": "This agent is still being created.",
@@ -301,7 +303,7 @@ const enText = Object.freeze({
   "未知请求": "Unknown request.",
   "委托人已变更，请刷新": "The list of people has changed. Refresh the page.",
   "请填写不超过 32 个字的备注": "Enter an alias of up to 32 characters.",
-  "请先选择班友的会话": "Select a teammate’s chat first.",
+  "请先选择班友或群聊": "Select a teammate or a group first.",
   "仅班长可按委托人筛选": "Only the owner can filter by requester.",
   "该操作仅限班长本人": "Only the owner can do this.",
   "模型或推理强度不可用": "Model or reasoning effort unavailable.",
@@ -368,7 +370,8 @@ function statusLabel(value) {
   const parts = String(value).split(' · ');
   return () => parts.map(text => msg(text)()).join(' · ');
 }
-function userLabel(name) {
+function userLabel(name, group=false) {
+  if (group) return msg('群聊 · {0}',name.replace(/^(?:群聊|Group) · /,''));
   const anon = /^(?:班友|同事)(?: (\d+))?（姓名未同步）$/.exec(name);
   if (anon) return anon[1] ? msg('班友 {0}（姓名未同步）',anon[1].padStart(2,'0')) : msg('班友（姓名未同步）');
   if (name === '班长') return msg(name);

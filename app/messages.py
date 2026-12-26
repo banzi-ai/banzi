@@ -20,7 +20,7 @@ import horse_plans
 import plan_reports
 from native import Busy, GuidePending, Rejected, Unknown, find_turn, in_progress, key
 from settings import tr
-from team import Team as Team, allowed, atomic, ensure
+from team import Team as Team, allowed, atomic, ensure, group_origin
 
 LEGACY_HINTS = (
     "【渠道提示】业务提问请用本轮最终答复列出问题和编号选项，等待飞书回复，不用桌面提问卡。",
@@ -45,11 +45,16 @@ DESKTOP_HINTS = (
     "[Feishu] Auto-reply. Number questions here.",
 )
 DM_HINT = tr(*(DESKTOP_HINTS if settings.desktop() else FEISHU_HINTS))
+GROUP_HINTS = (
+    "【渠道提示】这是飞书群里的点名消息。答复和交付文件将自动引用原消息回到全群。仅使用本群上下文，不发私信。需要补充时请对方在本群再次 @ 我。",
+    "[Feishu group] The whole group will see your reply and marked files under the original message. "
+    "Use only this group's context. Do not DM. Ask for another @mention here if clarification is needed.",
+)
 
 
 def without_channel_hint(value):
     # Preserve literal user text if it contains an older marker higher up.
-    for hint in (*FEISHU_HINTS, *LEGACY_HINTS, *DESKTOP_HINTS):
+    for hint in (*GROUP_HINTS, *FEISHU_HINTS, *LEGACY_HINTS, *DESKTOP_HINTS):
         before, found, after = value.rpartition("\n" + hint)
         if found:
             return before + after
@@ -604,10 +609,10 @@ class Dispatcher:
                 created=time.time(),
                 arrival=self.next_arrival(),
                 dialog=c.get("dialog",""), baseThread=base["thread"],
-                routed=False, autoRoute=via=="飞书" or auto, request=request,
+                routed=False, request=request,
             )
             ensure(self.valid(t, B))
-            if plan := deputy.intent(c, text, files, team=self.team, via=via, origin=origin):
+            if not c.get("group") and (plan := deputy.intent(c, text, files, team=self.team, via=via, origin=origin)):
                 B["plan"] = plan
             if via == "飞书" and self.ack:
                 B.update(ack="待发送", dm_hint=True)
@@ -640,6 +645,14 @@ class Dispatcher:
             return self.help.valid(t, b)
         a = t["apps"].get(c["member"])
         o = b.get("origin")
+        if (c.get("group") or (isinstance(o, dict) and ("group" in o or "groupProof" in o))
+                or t.get("people", {}).get(c["uid"], {}).get("group")):
+            return bool(
+                settings.is_guest_enabled() and b["via"] == "飞书" and not b.get("dialog")
+                and not b.get("plan") and c.get("verifiedProfile") and group_origin(t, c, o)
+                and b.get("request") == o["message"]
+                and b.get("id") == "msg:" + key(c["cid"], "飞书", o["message"])
+            )
         if (
             not isinstance(a, dict)
             or not isinstance(o, dict)
@@ -727,13 +740,14 @@ class Dispatcher:
             return True
         # Never time out actual Codex work or replay an uncertain submission.
         # Back off only failed read checks on intake / completed-turn delivery.
-        if b.get("files") and b["status"] in ("排队", "已提交", "插话"):
+        if (b.get("files") or (b.get("origin") or {}).get("group")) and b["status"] in ("排队", "已提交", "插话"):
             self.fail_check(b)
         return False
 
     def fail_check(self, b, issue=None, *, ack_stopped=False):
         with self.s.lock:
-            if (b.get("via") != "飞书" or not b.get("files")
+            group = (b.get("origin") or {}).get("group")
+            if (b.get("via") != "飞书" or not (b.get("files") or group)
                     or b["status"] not in ("排队", "已提交", "插话")
                     or self.s.get(b["id"]) != b):
                 return
@@ -741,6 +755,9 @@ class Dispatcher:
             if not issue and attempts < 7:
                 self.change(b, b["status"], checkAttempts=attempts,
                             retryCheckAt=time.time() + 2 ** attempts)
+                return
+            if group:
+                self.change(b, "明确失败", ack="已停止" if b.get("ack") == "待发送" else b.get("ack"))
                 return
             self.change(b, "附件无法访问" if b["status"] == "排队" else "明确失败",
                         mediaIssue=issue or "unavailable",
@@ -854,7 +871,10 @@ class Dispatcher:
                 f"[Channel] Latest edit of the message sent at {sent:%Y-%m-%d %H:%M:%S %z}. "
                 "Check later instructions and completed work before acting. Avoid duplicate actions.",
             ))
-        if b.get("dm_hint") and b["via"] == "飞书":
+        if (b.get("origin") or {}).get("group"):
+            lines.insert(0, tr("群内发言人", "Group sender") + " · " + b["origin"]["speaker"])
+            lines.append(tr(*GROUP_HINTS))
+        elif b.get("dm_hint") and b["via"] == "飞书":
             # Legacy desktop submissions have no snapshot. Match their original
             # text byte-for-byte so a restart cannot strand a queued message.
             lines.append(
@@ -907,6 +927,8 @@ class Dispatcher:
         if not self.sender or not self.check_access(b):
             return
         body = omit_local_links(c, question_text(question))
+        if c.get("group"):
+            body += tr("\n请在本群再次 @ 我回复。", "\nPlease @mention me again in this group.")
         if not body or private_reply(c, body):
             return {"state": "明确失败", "receipts": []}
         record = dict(state="回执不明", receipts=[])
@@ -1009,15 +1031,12 @@ class Dispatcher:
         base = t["chats"].get(cid)
         batch = self.batch(cid, states=self.IN_FLIGHT)
         pending = []
-        active = set()
         for b in sorted(batch, key=lambda b: (b["created"],b.get("arrival",0),b["id"])):
             if not self.valid(t,b):
                 if b.get("routed") is False:
                     self.change(b,"已停止")
                 continue
             if b.get("routed") is not False:
-                if b["via"] not in (Collaboration.VIA, horse_plans.VIA):
-                    active.add(b["thread"])
                 continue
             if b["status"] == "交付中":
                 self.change(b,"回执不明")
@@ -1029,11 +1048,9 @@ class Dispatcher:
         for b in pending:
             if not self.valid(self.team.get(), b) or self.s.get(b["id"]) != b:
                 continue
-            if plan_reports.control(self,base,b):
+            if not base.get("group") and plan_reports.control(self,base,b):
                 continue
-            self.dialogs.route(base,b,active)
-            if b.get("routed") and b["status"] == "排队":
-                active.add(b["thread"])
+            self.dialogs.route(base,b)
             self.wake.set()
 
     def pump_thread(self, cid, tid):
@@ -1246,6 +1263,13 @@ class Dispatcher:
             pending = pending[:first_review or 1]
         helping = pending[0]["via"] == Collaboration.VIA
         planning = pending[0]["via"] == horse_plans.VIA
+        if c.get("group") and not helping:
+            # An unrelated speaker must not steer another person's turn or
+            # receive their answer. Keep each group request pinned to its post.
+            if ongoing and any((j.get("origin") or {}).get("from") != pending[0]["origin"]["from"]
+                               for j in ongoing):
+                return
+            pending = pending[:1]
         payload, accepted = [], []
         for b in pending:
             try:
@@ -1282,6 +1306,8 @@ class Dispatcher:
                                 includedUpdates=included)
                 else:
                     self.change(b, "提交中", client=client)
+                    if c.get("group"):
+                        self.s.put("group-turn:" + cid, b["id"])
         try:
             if planning:
                 # Reuse the native idle-only writer. It refuses desktop handoff

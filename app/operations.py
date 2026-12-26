@@ -110,7 +110,7 @@ def maintain(server, x):
                         if m["space"] != old:
                             t.guide(m, c)
                         continue
-                    if k not in data["apps"]:
+                    if k not in data["apps"] or c.get("group"):
                         continue
                     pipe = server.f.pipes.get(k)
                     ensure(
@@ -193,13 +193,15 @@ def maintain(server, x):
             if cmd == "revoke":
                 server.f.revoke(data, cid)
             else:
-                ensure(
-                    cid in data["revoked"]
-                    and server.f.pipes[c["member"]].call(
+                ensure(cid in data["revoked"])
+                if c.get("group"):
+                    # Restoring only allows a new verified mention. It does not
+                    # revive the revoked job, a connector grant or a DM.
+                    ensure(recipient_id(data, c) == c["uid"] and is_guest_enabled())
+                else:
+                    ensure(server.f.pipes[c["member"]].call(
                         "access", **{"from": data["people"][c["uid"]][c["member"]]}
-                    )["ok"]
-                    is True
-                )
+                    )["ok"] is True)
                 data["revoked"].remove(cid)
                 c["since"] = date.today().isoformat()
                 t.save(data)

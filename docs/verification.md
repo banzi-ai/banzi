@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.52 | 模拟验证群内点名、原消息引用回复、同名群隔离、多人接续、附件、撤回及私聊手动切换。 |
 | 班子 Banzi 0.2.0-alpha.51 | 在临时工作区验证首次飞书单聊授权、共享页与交互工具共存、技能登记与撤销、Ego 延后启动恢复及安装包一致性。使用模拟站点，不含真实业务登录。 |
 | 班子 Banzi 0.2.0-alpha.50 | 用临时工作区检验 Windows 协作目录的访问、空间恢复请求的重试与防重复处理。 |
 | 班子 Banzi 0.2.0-alpha.49 | 使用本地模拟消息验证每匹马独立汇报、指定班友、计划预测、缺项重拟及保留已约定的复查。 |
@@ -66,6 +67,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.52** simulates direct mentions, replies to the original group message, separate groups sharing a name, multiple senders, files, withdrawals and manual DM selection.
 
 **Banzi 0.2.0-alpha.51** tests first-message grants, read-only pages alongside interactive browser tools, registration and revocation, delayed Ego startup and package parity with synthetic fixtures.
 

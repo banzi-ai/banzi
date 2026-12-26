@@ -238,6 +238,79 @@ class WebModes(TestCase):
                 other.handle(role, action, dict(req, desktop=True))
         other.d.accept.assert_called_once()
 
+    def test_owner_group_views_are_independent_read_only_and_never_routed(self):
+        import os
+        import tempfile
+        import threading
+        from pathlib import Path
+        from team import group_uid
+
+        self.enterContext(patch.dict(os.environ, BANZI_LANG="zh"))
+        app = make_app(False)
+        app.t.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        app.t.lock = threading.RLock()
+        app.t.save = Mock()
+        t = app.t.get()
+        app.t.get = lambda: t
+        t.update(people={}, owners=[], revoked=[], apps={"deputy": dict(version="v")})
+        t["chats"]["owner:deputy"].update(
+            member="deputy", uid="owner", cid="owner:deputy", thread="owner"
+        )
+        rooms = []
+        for i, mid in enumerate(("deputy", "deputy", "helper")):
+            room = "oc_test_" + str(i)
+            uid = group_uid(mid, "v", room)
+            t["people"][uid] = dict(group=True, name="QA", room=room, binding="v", member=mid)
+            # A helper's internal copy is not a direct receipt by this member.
+            cid = uid + ":deputy"
+            t["chats"][cid] = dict(
+                uid=uid, member="deputy", group=True, thread="g" + str(i), cid=cid,
+                project="p" + str(i), cwd=str(app.t.root / "项目" / uid / "deputy")
+            )
+            rooms.append(t["chats"][cid])
+        app.d.dialogs.listing.return_value = [dict(key="")]
+        app.d.history.return_value = ["example"]
+
+        def call(action, **kwargs):
+            return app.handle("owner", action, dict(mid="deputy", **kwargs))
+
+        rows = call("conversations")["items"]
+        self.assertEqual([r["name"] for r in rows], ["班长", "群聊 · QA", "群聊 · QA 02"])
+        self.assertNotIn("oc_test", json.dumps(rows))
+        self.assertNotEqual(rows[1]["key"], rows[2]["key"])
+        self.assertEqual(app.d.dialogs.listing.call_count, 1)
+        for record, chat in zip(rows[1:], rooms):
+            self.assertTrue(record["group"])
+            self.assertNotIn("dialogs", record)
+            selection = record["key"]
+            self.assertEqual(call("history", conversation=selection), dict(items=["example"]))
+            app.d.history.assert_called_with(chat, owner_view=True)
+            for action in ("new-dialog", "post", "history"):
+                with self.subTest(action=action), self.assertRaises(Rejected):
+                    call(action, conversation=selection, id="attempt", text="no", files=[], dialog="a"*32)
+            with self.assertRaises(Rejected):
+                app.upload(dict(mid="deputy", conversation=selection, name="x.txt"), io.BytesIO(b"X"), 1)
+        app.d.accept.assert_not_called()
+        call("view-name", conversation=rows[2]["key"], name="Editors")
+        updated = call("conversations")["items"][2]
+        self.assertEqual((updated["name"], updated["alias"]), ("群聊 · Editors", "Editors"))
+        self.assertEqual(updated["key"], rows[2]["key"])
+        summary = app.summary_users(t)[rooms[1]["uid"]]
+        self.assertEqual(summary["name"], updated["name"])
+        self.assertTrue(summary["group"])
+        t["people"][rooms[0]["uid"]]["room"] = "oc_different"
+        with self.assertRaises(Rejected):
+            call("history", conversation=rows[1]["key"])
+        self.assertNotIn(rooms[0]["uid"], app.summary_users(t))
+        rooms[1].pop("group")
+        with self.assertRaises(Rejected):
+            call("history", conversation=rows[2]["key"])
+        call("post", text="message", files=[], id="from-old-tab", auto=True)
+        app.d.accept.assert_called_once_with(t["chats"]["owner:deputy"], "from-old-tab", "message", [])
+        t["chats"]["owner:deputy"] = rooms[0]
+        with self.assertRaises(Rejected):
+            call("post", text="message", files=[], id="spoof")
+
     def test_standalone_entry_point_will_not_open_a_desktop_workspace(self):
         with (
             patch("settings.desktop", return_value=False),

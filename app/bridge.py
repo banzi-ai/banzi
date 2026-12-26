@@ -15,7 +15,8 @@ import settings
 from messages import preview_avatar, ticket
 from native import Rejected, Unknown, key
 from settings import is_guest_enabled, language, tr
-from team import BASE, allowed, ensure, sender_name
+from team import (BASE, allowed, ensure, group_fields, group_origin,
+                  group_record, group_uid, sender_name)
 
 
 def permitted_sender(binding, sender):
@@ -334,10 +335,12 @@ MEDIA_ISSUES = {"deleted", "changed", "unverified"}
 
 def media_check_fields(source):
     """The proof is produced by the receiving pipe. Never reconstruct it from a filename."""
+    origin = source.get("origin") or source
+    if origin.get("group") is True:
+        return dict(group=True, groupProof=origin["groupProof"])
     if not source.get("files"):
         return {}
     fields = {"hasMedia": True}
-    origin = source.get("origin") or source
     if "mediaProof" in origin:
         fields["mediaProof"] = origin["mediaProof"]
     return fields
@@ -723,6 +726,8 @@ class Bridge:
         if cid not in t["revoked"]:
             t["revoked"].append(cid)
         self.s.put("direct:" + cid, None)
+        if t["chats"].get(cid, {}).get("group"):
+            self.s.put("group-turn:" + cid, None)
         self.team.save(t)
         self.d.stop(cid)
         c = t["chats"].get(cid)
@@ -911,6 +916,8 @@ class Bridge:
         k = "media-rejected:" + key(mid, version, event["message"])
         self.s.put(k, dict(reason=reason, created=time.time()))
         self.status.setdefault(mid, dict(state="已连接"))["mediaWarning"] = tr(
+            "有群消息未通过核验，未提交。", "A group message failed verification and was not submitted."
+        ) if event.get("group") else tr(
             "有附件未通过核验，未提交。", "An attachment could not be verified and was not submitted."
         )
         discard_duplicates(self.s.root / "接收" / version, event["files"])
@@ -937,7 +944,7 @@ class Bridge:
                     dict(mid=mid, event=x, version=a["version"]),
                 )
                 self.status[mid] = dict(state="消息待核验，请检查飞书连接")
-            if x.get("files"):
+            if x.get("files") or x.get("group"):
                 k = "media-pending:" + key(mid, a["version"], x["message"])
                 if k not in self._media_due and (self.s.get(k) or {}).get("event") == x:
                     self.s.put(k, None)
@@ -959,6 +966,7 @@ class Bridge:
                 a and held and held["mid"] == mid and held["version"] == a["version"]
             )
             x = held["event"]
+            ensure(not x.get("group") and "groupProof" not in x)
             ensure(x["type"] == "in" and handle == "hold:" + key(mid, x["message"]))
             uid = identify(a, x)
             cid = uid + ":" + mid
@@ -994,12 +1002,91 @@ class Bridge:
                 self.status[mid] = dict(state="已连接")
             return dict(status=existing["status"])
 
+    def _receive_group(self, mid, a, x):
+        # A group is a separate guest workspace, even when the sender scanned
+        # the pairing code. Never derive a DM, an owner or a contact from it.
+        version, room = a["version"], x["chat"]
+        stage = self.s.root / "接收" / version
+        ensure(x.get("group") is True and isinstance(room, str)
+               and re.fullmatch(r"oc_[\w-]{1,128}", room))
+        uid = group_uid(mid, version, room)
+        cid = uid + ":" + mid
+        origin = dict(group_fields(x), version=version, person=uid)
+        rid = "msg:" + key(cid, "飞书", x["message"])
+        token = key(mid, version, x["message"])
+        slot = "media-pending:" + token
+        retry = self.s.get(slot)
+        if retry and retry["event"] != x:
+            discard_duplicates(stage, [f for f in x["files"] if f not in retry["event"]["files"]])
+            return
+
+        def blocked(t):
+            return (not is_guest_enabled() or not permitted_sender(a, x["from"])
+                    or uid in t["owners"] or cid in t["revoked"]
+                    or t["apps"].get(mid) != a or self.s.get(rid)
+                    or self.s.get("media-rejected:" + token))
+
+        if blocked(self.team.get()):
+            discard_duplicates(stage, x["files"])
+            return
+        pipe = self.pipes.get(mid)
+        try:
+            result = (pipe.call("access", timeout=12, includeName=True, **group_fields(origin))
+                      if pipe else {})
+        except (Unknown, Rejected, OSError):
+            result = {}
+        with self.s.lock:
+            t = self.team.get()
+            if blocked(t):
+                discard_duplicates(stage, x["files"])
+                return
+            if pipe is not self.pipes.get(mid) or result.get("ok") is None:
+                now = time.time()
+                retry = retry or dict(mid=mid, version=version, event=x, attempts=0, expires=now + 180)
+                if retry["attempts"] < 3 and now < retry["expires"]:
+                    retry["attempts"] += 1
+                    retry["due"] = now + 4 ** retry["attempts"]
+                    self.s.put(slot, retry)
+                    self._media_due[slot] = retry["due"]
+                    return
+                self._reject_media(mid, version, x, "unavailable")
+                return
+            if result.get("ok") is not True or result.get("group") is not True:
+                self._reject_media(mid, version, x, "unverified")
+                return
+            m = self.team.member(t, mid)
+            room_info = t["people"].setdefault(uid, dict(
+                group=True, name="", member=mid, binding=version, room=room))
+            ensure(group_record(t, uid) and group_origin(t, dict(
+                uid=uid, member=mid, group=True), origin))
+            title = sender_name(x.get("groupName"))
+            if title and title != room_info["name"]:
+                room_info["name"] = title
+                if cid in t["chats"] and settings.desktop():
+                    self.s.put("sidebar:pending", True)
+            speakers = room_info.setdefault("speakers", {})
+            number = speakers.setdefault(key(x["from"]), len(speakers) + 1)
+            name = sender_name(result.get("name")) if result.get("from") == x["from"] else ""
+            origin["speaker"] = name or tr(f"班友 {number:02d}", f"Teammate {number:02d}")
+            self.team.save(t)
+            c = self.team.chat(t, m, uid)
+            ensure(group_origin(t, c, origin))
+            if c.get("verifiedProfile"):
+                from extensions import enabled, sync_access
+
+                if enabled(self.team):
+                    sync_access(self.team, c)
+            paths = receive_files(c, stage, x["files"], x.get("fileNames"))
+            self.d.accept(c, x["message"], x["text"], paths, "飞书", origin)
+
     def receive(self, mid, a, x):
         # Directory requests and direct-message verification can block. Do not
         # hold the store lock across them. Revalidate the app, identity and
         # conversation after returning from the network.
         t = self.team.get()
         ensure(t["apps"].get(mid) == a)
+        if "group" in x or "groupProof" in x or "groupName" in x:
+            return self._receive_group(mid, a, x)
         if not permitted_sender(a, x["from"]):
             return
         pid = identify(a, x)
@@ -1148,6 +1235,10 @@ class Bridge:
                 return
             if not self.d.valid(t, b):
                 return
+            if c.get("group"):
+                if group_origin(t, c, b["origin"]):
+                    return mid, p
+                return
             expected = (
                 a["app"]["user_info"]["open_id"]
                 if c["uid"] == "owner"
@@ -1189,6 +1280,18 @@ class Bridge:
         if not target:
             return False
         mid, p = target
+        if b["origin"].get("group"):
+            # Revoking or editing one post must not revoke the entire group.
+            try:
+                result = p.call("access", timeout=12, **group_fields(b["origin"]))
+            except (Unknown, Rejected, OSError):
+                return False
+            with self.s.lock:
+                if self.pipes.get(mid) is not p or not self.destination(b):
+                    return False
+                if result.get("ok") is False and self.s.get(b["id"]) == b:
+                    self.d.change(b, "已停止", ack="已停止" if b.get("ack") == "待发送" else b.get("ack"))
+                return result.get("ok") is True and result.get("group") is True
         pending_text = (
             b.get("status") == "排队" and b.get("via") == "飞书"
             and b["origin"].get("person") != "owner" and b["origin"].get("at")

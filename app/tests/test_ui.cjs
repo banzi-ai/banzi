@@ -1329,24 +1329,57 @@ test('separate web dialogs isolate drafts, file uploads, post targets and read-o
     ['Main unsent',undefined,['demo/first.txt'],undefined],['Other unsent',key,['demo/second.txt'],undefined]
   ])
 });
-test('an automatic dialog follows only this web request and never replaces a newer draft or manual selection',async()=>{
-  for(const scenario of ['route','draft','elsewhere','manual']){
-    const key='a'.repeat(32),dialogs=[{key:'',title:'Main'}];
-    const menu={items:[{key:'',mine:true,name:'Owner',dialogs}]};
-    const {nodes:n,tick,calls}=await fixture({conversations:()=>menu});
-    await n['#sign'].click();
-    const work=n['#work'],text=work.all().find(x=>x.tag==='textarea');
-    text.value='new topic';text.oninput();await work.button('发送  ↑').click();
-    const sent=calls.find(([url])=>url==='/api/post')[1];
-    assert.equal(sent.auto,true);
-    if(scenario==='draft'){text.value='Keep this draft';text.oninput()}
-    if(scenario==='manual')work.querySelector('.dialog-list').onchange();
-    menu.webDialog=key;menu.webRequest=scenario==='elsewhere'?'another-id':sent.id;
-    dialogs.unshift({key,title:'Second'});
-    await tick(scenario==='manual'?15000:2800);await flush();
-    assert.equal(work.querySelector('.dialog-list').value,scenario==='route'?key:'');
-    if(scenario==='draft')assert.equal(work.all().find(x=>x.tag==='textarea').value,'Keep this draft')
-  }
+test('web posts stay on the selected dialog, even with a stale auto-route response',async()=>{
+  const key='a'.repeat(32),dialogs=[{key:'',title:'Main'}];
+  const menu={items:[{key:'',mine:true,name:'Owner',dialogs}]};
+  const {nodes:n,tick,calls}=await fixture({conversations:()=>menu});
+  await n['#sign'].click();
+  const work=n['#work'],text=work.all().find(x=>x.tag==='textarea');
+  text.value='new topic';text.oninput();await work.button('发送  ↑').click();
+  const sent=calls.find(([url])=>url==='/api/post')[1];
+  assert.equal(sent.auto,undefined);
+  menu.webDialog=key;menu.webRequest=sent.id;
+  dialogs.unshift({key,title:'Second'});
+  await tick(15000);await flush();
+  assert.equal(work.querySelector('.dialog-list').value,'');
+});
+test('group selector and summaries preserve the group label, separate aliases and keep a single read-only thread',async()=>{
+  const dialogs=[{key:'',title:'Main'},{key:'a'.repeat(32),title:'Second'}];
+  const conversations=[{key:'',mine:true,name:'班长',dialogs},
+    {key:'person',name:'QA',alias:'QA',dialogs},
+    {key:'room',name:'群聊 · QA',alias:'QA',group:true,dialogs},
+    {key:'other',name:'群聊 · QA 02',group:true}];
+  const users=[{key:'room',name:'群聊 · QA',group:true,custom:true}];
+  const {nodes:n,calls}=await fixture({conversations,history:()=>[],summary:()=>({
+    users,items:[{user:'room',userName:users[0].name,text:'Example',member:'deputy',kind:'任务',date:'2026-01-01'}]
+  })});
+  await n['#sign'].click();
+  const work=n['#work'],text=work.all().find(x=>x.tag==='textarea');
+  text.value='Private draft';text.oninput();
+  await work.button('群聊 · QA').click();
+  assert.equal(work.querySelector('.composer').hidden,true);
+  assert.ok(work.querySelector('.reading').all().some(x=>x.textContent.includes('请在飞书群里 @')));
+  assert.ok(work.all().some(x=>x.textContent==='这个群还没有聊天记录'));
+  assert.equal(work.querySelector('.dialog-bar').hidden,true);
+  assert.equal(work.querySelector('.dialog-list'),undefined);
+  assert.equal(work.querySelector('.new-dialog'),undefined);
+  await work.button('发送  ↑').click();
+  assert.ok(!calls.some(([url])=>url==='/api/post'));
+  await work.button('群聊 · QA 02').click();
+  await work.button('QA').click();
+  assert.equal(work.querySelector('.dialog-bar').hidden,false);
+  assert.deepEqual(calls.filter(([url,args])=>url==='/api/history'&&args.conversation)
+    .map(([,args])=>[args.conversation,args.dialog]),[['room',undefined],['other',undefined],['person',undefined]]);
+  await work.button('回到我的会话').click();
+  assert.equal(text.value,'Private draft');
+  await n['#language'].click();
+  assert.ok(work.button('Group · QA'));
+  assert.ok(work.button('Group · QA 02'));
+  await n.nav.children[2].click();
+  assert.equal(work.querySelector('.summary-user').textContent,'Group · QA');
+  assert.equal(work.querySelector('.filter').children[2].children.at(-1).textContent,'Group · QA');
+  await n['#language'].click();
+  assert.equal(work.querySelector('.summary-user').textContent,'群聊 · QA');
 });
 test('delayed image previews stay in the owner draft even across a read-only conversation switch',async()=>{
   const conversations=[{key:'',mine:true,name:'Owner'},{key:'friend',name:'Alex'}];

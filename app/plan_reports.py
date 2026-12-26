@@ -187,7 +187,7 @@ def _set(s, t, base, b, mode, name):
         matches = [
             uid
             for uid, person in t["people"].items()
-            if wanted
+            if not person.get("group") and wanted
             and wanted
             in {
                 sender_name(t.get("viewNames", {}).get(uid)).casefold(),

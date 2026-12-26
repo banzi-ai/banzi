@@ -46,6 +46,8 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 网页使用无需飞书账号或绑定。独立安装会安装飞书 SDK 和二维码组件。若启用中国版飞书，飞书会处理扫码、账号与应用标识、消息、联系人显示名和文件。发起应用绑定时请检查注册页上的权限。测试接入时请使用独立的测试应用。同一应用只运行一个接收实例。新建应用时班子会传入所选内置头像的公开图片链接，默认由 images.weserv.nl 转发 imgdb.io 的图片。可改用自有 HTTPS 目录。班子不会把本地图片上传到图床。关闭本地服务不能撤销飞书授权或删除云端数据。
 
+群聊只处理明确点名当前机器人的消息，群内共用对话。只有可信群适合邀请牛马。群成员能看到回复与交付文件，并可在分配给这位牛马的班友权限内使用工具。不同群、不同绑定与私聊隔离，群里不能执行班长管理命令。
+
 班友单聊默认开启，所有者可查看会话记录及摘要。首次启动和升级前请确认应用可见范围，只向可信班友开放，并告知记录的使用范围。**仅在独立安装中**，可在启动前设置 `BANZI_ALLOW_GUESTS=0` 限制为本人使用。原桌面安装沿用原有访问规则。两种模式都应在飞书撤销不再需要的访问。隔离检查失败时班友对话无法启动。共享的技能目录和指定的浏览器网页区域对该成员的班友可见。请勿将凭据写进技能。此版本不适用于互不信任的租户。
 
 ## Reporting
@@ -95,6 +97,8 @@ Banzi waits for about 30 seconds of idle time and for Feishu messages to finish 
 - Check the provider, billing account and teammate access before sharing. Teammate requests also use the selected endpoint and can incur charges. The launcher reads the key in memory and passes it in the Codex process environment. It keeps the key out of Banzi credential files and command arguments. Keep keys out of chats, logs and support requests.
 
 ## Optional Feishu integration
+
+Invite bots only to trusted groups. Everyone in the group can see replies and files, share context, and use assigned teammate tools through explicit mentions. Each bot and group pair has its own chat, separate from DMs and previous app bindings. Group messages never authorize owner management actions.
 
 You can use the web interface without a Feishu account or a linked app. Standalone setup installs the Feishu SDK and QR code library. If you connect Feishu in China, it handles app registration, identity checks, contacts, messages and files. Review the requested permissions when connecting. Use a separate app for testing and keep only one receiver active per app. New apps receive a public preset image URL from images.weserv.nl backed by imgdb.io. You can override this with your own HTTPS directory. Banzi does not upload local images to a host. Stopping Banzi does not revoke remote permissions or delete remote data.
 

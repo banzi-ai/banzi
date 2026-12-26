@@ -1,7 +1,7 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
-test('first scan includes media and sender name reads, no group events or user grants', async()=>{
+test('first scan allows mentions and group names without group history or user grants', async()=>{
  const src=fs.readFileSync(path.join(__dirname,'..','register.cjs'),'utf8');
  const register=vm.compileFunction(src+'\nreturn register;', ['require','__dirname','module'])(require,path.dirname(__dirname),{});
  const events=[];
@@ -12,7 +12,7 @@ test('first scan includes media and sender name reads, no group events or user g
    assert.equal(options.addons.preset,false);
    assert.deepEqual(options.addons.scopes,{tenant:['im:message:send_as_bot','im:message.p2p_msg:readonly',
      'application:application:self_manage','im:resource','im:message:readonly',
-     'contact:contact.base:readonly','contact:user.base:readonly']});
+     'contact:contact.base:readonly','contact:user.base:readonly','im:message.group_at_msg:readonly','im:chat:read']});
    assert.deepEqual(options.addons.events,{items:{tenant:['im.message.receive_v1']}});
    options.onQRCodeReady({url:'https://open.feishu.cn/mock',expireIn:120});
    return {};

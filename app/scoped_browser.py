@@ -19,7 +19,7 @@ import browser_tool
 import settings
 from browser_tool import ACTIONS
 from native import Rejected
-from team import BASE, allowed, key, ensure, sender_context
+from team import BASE, allowed, key, recipient_id, ensure, sender_context
 
 HELP = settings.tr(
     (
@@ -218,7 +218,7 @@ def binding(t, c, *, legacy=False):
         cid=c["cid"],
         thread=c["thread"],
         version=t["apps"][mid]["version"],
-        recipient=key(t["people"][uid][mid]),
+        recipient=key(recipient_id(t, c)),
         space=m["space"],
         name=m["spaceName"],
     )
@@ -270,7 +270,7 @@ def eligible(t, c, g):
                 if k != mid and not z.get("retired")
             )
             and t["apps"][mid]["version"]
-            and t["people"][uid][mid]
+            and recipient_id(t, c)
             and re.fullmatch("[0-9a-f]{64}", g["nonce"])
             and g == dict(binding(t, c, legacy="policy" not in g), nonce=g["nonce"])
         )

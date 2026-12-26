@@ -109,6 +109,7 @@ class DispatcherTest(TestCase):
                 "from": params["from"],
                 "ok": True,
                 "name": "Guest " + params["from"][-1],
+                **({"group": True} if params.get("group") else {}),
             }
         self.assertEqual(op, "send")
         self.log.append((op, params))
@@ -146,6 +147,120 @@ class DispatcherTest(TestCase):
 
     def sent(self):
         return [params for op, params in self.log if op == "send"]
+
+    def group_message(self, n=1, room="room", who="A", text="First", **changes):
+        from team import group_uid
+
+        x = dict(type="in", union="on_" + who, message="om_group" + str(n),
+                 chat="oc_" + room, at=3000 + n, files=[], text=text,
+                 group=True, groupProof=f"{n:064x}", groupName="Workshop")
+        x["from"] = "ou_" + who
+        x.update(changes)
+        self.b.receive("deputy", self.binding, x)
+        uid = group_uid("deputy", self.binding["version"], x["chat"])
+        return self.team.get()["chats"].get(uid + ":deputy")
+
+    def test_room_isolation_owner_mentions_never_authorize_management(self):
+        from team import teammate_name
+
+        dm = self.receive(1, "Private note", "owner")
+        room = self.group_message(1, who="owner", text="计划汇报给班长")
+        other = self.group_message(2, room="next", who="owner")
+        self.assertTrue(room["group"])
+        for field in ("cwd", "thread", "uid"):
+            self.assertEqual(len({dm[field], room[field], other[field]}), 3)
+        t = self.team.get()
+        self.assertEqual(teammate_name(t, room["uid"]), "群聊 · Workshop")
+        self.assertEqual(teammate_name(t, other["uid"]), "群聊 · Workshop 02")
+        self.assertNotIn("deputy", t["people"][room["uid"]])
+        self.assertEqual(len(self.b.dialogues("deputy", self.binding)), 1)
+        self.assertFalse(self.team.s.get("direct:" + room["cid"]))
+        self.pump(room)
+        self.assertNotIn("plan", self.d.batch(room["cid"])[0])
+        note = self.current(room)["items"][0]["content"][0]["text"]
+        self.assertIn("全群", note)
+        self.assertNotIn("Private note", note)
+        self.assertNotIn("ou_owner", note)
+        self.finish(room)
+        self.assertEqual([p["text"] for p in self.sent()], ["收到", "Done"])
+        for p in self.sent():
+            self.assertEqual((p["chat"], p["message"], p["to"]), ("oc_room", "om_group1", "ou_owner"))
+            self.assertTrue(p["group"])
+            self.assertEqual(p["groupProof"], f"{1:064x}")
+
+    def test_group_duplicate_restart_and_two_people_keep_correct_parent(self):
+        from team import sender_context
+
+        c = self.group_message(1)
+        self.group_message(1)
+        self.assertEqual(len(self.d.batch(c["cid"])), 1)
+        self.pump(c)
+        second = self.group_message(2, who="B", text="New chat, summarize")
+        self.assertEqual(c["thread"], second["thread"])
+        self.start_dispatcher()
+        self.pump(c)
+        self.assertEqual(sender_context(self.team.s, self.team.get(), c)["from"], "ou_A")
+        self.assertEqual(len(self.current(c)["items"]), 1)
+        self.finish(c, "One")
+        self.assertEqual(sender_context(self.team.s, self.team.get(), c)["from"], "ou_B")
+        self.finish(c, "Two")
+        with self.assertRaises(Rejected):
+            sender_context(self.team.s, self.team.get(), c)
+        self.assertEqual([(p["to"], p["message"], p["text"]) for p in self.sent()], [
+            ("ou_A", "om_group1", "收到"), ("ou_B", "om_group2", "收到"),
+            ("ou_A", "om_group1", "One"), ("ou_B", "om_group2", "Two")])
+
+    def test_group_proof_never_falls_back_to_dm(self):
+        c = self.group_message(1)
+        job = self.d.batch(c["cid"])[0]
+        for changes in ({"chat": "oc_other"}, {"group": False}, {"groupProof": ""},
+                        {"message": "om_other"}, {"person": "owner"}):
+            tampered = dict(job, origin={**job["origin"], **changes})
+            self.assertFalse(self.b.destination(tampered))
+            self.assertFalse(self.d.valid(self.team.get(), tampered))
+        self.assertFalse(self.d.valid(self.team.get(), dict(job, via="web")))
+        self.pump(c)
+        t = self.team.get()
+        t["apps"]["deputy"]["version"] = "replaced"
+        self.team.save(t)
+        self.finish(c, "Never sent")
+        self.assertEqual([p["text"] for p in self.sent()], ["收到"])
+        self.binding = t["apps"]["deputy"]
+        self.assertNotEqual(self.group_message(2)["thread"], c["thread"])
+
+    def test_group_rejects_direct_only_access_and_retries_transient(self):
+        with patch.object(self.b.pipes["deputy"], "call", return_value={"ok": True}):
+            self.assertIsNone(self.group_message(1))
+        with patch.object(self.b.pipes["deputy"], "call", return_value={"ok": None}):
+            self.assertIsNone(self.group_message(2))
+        self.assertEqual(len(self.b._media_due), 1)
+        for slot in self.b._media_due:
+            self.b._media_due[slot] = 0
+        self.b._retry_media()
+        self.b._consume()
+        self.assertEqual(len(self.b._media_due), 0)
+        self.assertFalse(self.team.s.get(slot))
+        c = self.group_message(2)
+        self.assertEqual(len(self.d.batch(c["cid"])), 1)
+        with patch.object(self.b.pipes["deputy"], "call", return_value={"ok": False}):
+            self.pump(c)
+        self.assertEqual(self.d.batch(c["cid"])[0]["status"], "已停止")
+        self.assertNotIn(c["cid"], self.team.get()["revoked"])
+        self.assertFalse(self.sent())
+
+    def test_group_file_reply_stays_in_room_and_requires_mention_proof(self):
+        stage = self.team.s.root / "接收" / self.binding["version"]
+        stage.mkdir(parents=True, exist_ok=True)
+        f = "a" * 32 + ".png"
+        (stage / f).write_bytes(b"sample")
+        c = self.group_message(3, files=[f], text="Please review")
+        self.pump(c)
+        self.assertEqual(len(self.d.batch(c["cid"])[0]["files"]), 1)
+        out = Path(c["cwd"]) / "交付" / "sample.png"
+        out.write_bytes(b"sample output")
+        self.finish(c, "Here\n交付文件：sample.png")
+        self.assertEqual(self.sent()[-1]["file"], str(out))
+        self.assertTrue(all(p["group"] and p["message"] == "om_group3" for p in self.sent()))
 
     def helper(self, name="Finch"):
         return self.team.hire(dict(name=name, role="Tester", duty="Synthetic checks",

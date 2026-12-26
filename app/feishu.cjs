@@ -12,10 +12,10 @@ const english=process.env?.BANZI_LANG==='en';
 const check=ok=>{if(!ok)throw Error('unverified')};
 function start(b){
  app=minimal(b);
- // The channel's name resolver lists group members. These are direct messages.
+ // Do not enumerate the roster. Only read names for a verified message.
  ch=createLarkChannel({appId:app.client_id,appSecret:app.client_secret,logger,resolveSenderNames:false,includeRawEvent:true,
   policy:{...(allowGuests?{dmMode:'open'}:{dmMode:'allowlist',dmAllowlist:[app.user_info.open_id]}),
-    groupAllowlist:['oc_!disabled']},
+    requireMention:true,respondToMentionAll:false},
   safety:{chatQueue:{enabled:true,mergeWhileBusy:false},batch:{text:{maxMessages:1,delayMs:0,longDelayMs:0}}}});
 }
 async function proof(){
@@ -28,11 +28,90 @@ async function proof(){
 // An SDK event verified by parse() binds the entire message, including the
 // resource keys, file names, captions, locale variants and attachment order.
 // Object key order and JSON whitespace can differ in the subsequent GET.
-function mediaProof(who,dm,type,body){
- const canonical=JSON.stringify(['banzi-media-v1',app.client_id,'p2p',who,dm.chat,dm.message,dm.at,type,body],
+function signMessage(fields){
+ const canonical=JSON.stringify(fields,
   (_,v)=>v&&typeof v==='object'&&!Array.isArray(v)
    ?Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])):v);
  return crypto.createHmac('sha256',app.client_secret).update(canonical).digest('hex');
+}
+function mediaProof(who,dm,type,body){
+ return signMessage(['banzi-media-v1',app.client_id,'p2p',who,dm.chat,dm.message,dm.at,type,body]);
+}
+function botId(){
+ const id=ch.getBotIdentity().openId;
+ check(typeof id==='string'&&/^ou_[\w-]+$/.test(id));
+ return id;
+}
+function groupProof(who,row,type,body){
+ return signMessage(['banzi-mention-v1',app.client_id,botId(),who,row.chat,row.message,row.at,type,body]);
+}
+const groupCommand=j=>Object.hasOwn(j,'group')||Object.hasOwn(j,'groupProof');
+async function originalPost(j){
+ const get=async params=>{
+  try{return await ch.rawClient.im.v1.message.get({path:{message_id:j.message},params})}
+  catch(err){return {code:err?.response?.data?.code??err?.code}}
+ };
+ const params={user_id_type:'open_id'};
+ if(j.includeName===true){
+  const withName=await get({...params,with_sender_name:true});
+  if(![230027,99991672].includes(withName?.code))return withName;
+ }
+ return get(params);
+}
+// Only a signed human mention may create a group reply. Recheck just that
+// message before dispatch and every send, including after a restart or upload.
+// No DM grants, directory names, chat history or other messages prove a mention.
+async function groupAccess(who,j){
+ const denied={ok:false},unknown={ok:null};
+ if(!allowGuests||j.group!==true||typeof j.groupProof!=='string'||!/^[a-f0-9]{64}$/.test(j.groupProof)
+    ||typeof who!=='string'||!/^ou_[\w-]+$/.test(who)||typeof j.chat!=='string'||!/^oc_[\w-]+$/.test(j.chat)
+    ||typeof j.message!=='string'||!/^om_[\w-]+$/.test(j.message)||!Number.isSafeInteger(j.at)||j.at<=0
+    ||['boundDirect','confirmedRevision','readRevision','referralAvatar','mediaProof','planGuest','planOwner']
+      .some(k=>Object.hasOwn(j,k)))return denied;
+ if(who===app.user_info.open_id){
+  if(await proof()!==principal)return denied;
+ }else{
+  const res=await ch.rawClient.application.v6.applicationVisibility.checkWhiteBlackList({
+   data:{user_ids:[who]},params:{user_id_type:'open_id'},path:{app_id:app.client_id}});
+  const list=res?.data?.user_visibility_list;
+  if(res?.code!==0||!Array.isArray(list)||list.length!==1||list[0]?.user_id!==who
+     ||typeof list[0].in_black_list!=='boolean')return unknown;
+  if(list[0].in_black_list)return denied;
+ }
+ const result=await originalPost(j);
+ if([230002,230013,230050,230110].includes(result?.code))return denied;
+ if(result?.code!==0)return unknown;
+ const rows=result.data?.items;
+ if(!Array.isArray(rows)||rows.length!==1)return denied;
+ const item=rows[0],s=item?.sender;
+ if(item?.message_id!==j.message||item.chat_id!==j.chat||Number(item.create_time)!==j.at
+    ||(item.chat_type!=null&&item.chat_type!=='group')||item.deleted!==false||item.updated!==false
+    ||s?.sender_type!=='user'||s.id_type!=='open_id'||s.id!==who
+    ||typeof item.body?.content!=='string')return denied;
+ // GET may omit chat_type and mentions. The event signature also binds the
+ // current bot and the original body; reject any contradictory GET metadata.
+ if(item.mentions!=null&&!Array.isArray(item.mentions))return denied;
+ if(item.mentions?.length){
+  try{mentionList(item.mentions)}catch{return denied}
+ }
+ let body;
+ try{body=JSON.parse(item.body.content)}catch{return denied}
+ if(groupProof(who,j,item.msg_type,body)!==j.groupProof)return denied;
+ const status={ok:true,group:true};
+ if(j.includeName===true&&typeof s.sender_name==='string'&&s.sender_name.trim()){
+  status.from=who;status.name=s.sender_name.trim();
+ }
+ return status;
+}
+async function groupName(chat){
+ let timer;
+ try{
+  const result=await Promise.race([ch.rawClient.im.v1.chat.get({path:{chat_id:chat}}),
+   new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1200)})]);
+  const data=result?.data;
+  if(result?.code===0&&(!data?.chat_id||data.chat_id===chat)&&data?.chat_mode!=='p2p'
+     &&typeof data?.name==='string'&&data.name.trim())return data.name.trim();
+ }catch{}finally{clearTimeout(timer)}
 }
 function hasMedia(dm){return dm?.hasMedia===true||dm?.mediaProof!==undefined}
 async function readMedia(dm){
@@ -164,13 +243,61 @@ async function displayName(from,dm){
 const MB=1024*1024;
 const imageName=/\.(png|jpe?g|gif|webp|bmp|ico|tiff?|heic)$/i,videoName=/\.(mp4|mov|m4v)$/i;
 const documentName=/\.(?:xlsx?|xlsm|xlsb|docx?|docm|pptx?|pptm|ppsx?|pdf|csv|tsv|txt|md|rtf|odt|ods|odp|wps|et|dps|json|xml|html?|srt|vtt|zip|7z|rar|tar|gz)$/i;
+// Event mentions use nested IDs. GET normally returns a flat ID and id_type.
+// Neither a display name nor a typed placeholder can establish bot identity.
+function mentionList(rows,normalized){
+ const self=botId(),keys=new Map(),ids=new Map();
+ check(Array.isArray(rows)&&rows.length>0);
+ if(normalized!==undefined)check(Array.isArray(normalized)&&normalized.length===rows.length);
+ for(const [index,r] of rows.entries()){
+  const id=typeof r.id==='string'?r.id:r.id?.open_id,key=r.key;
+  check(typeof id==='string'&&/^ou_[\w-]+$/.test(id)&&(!r.id_type||r.id_type==='open_id')
+     &&typeof key==='string'&&/^@_user_\d+$/.test(key)&&(!keys.has(key)||keys.get(key).id===id)
+     &&!(id===self&&r.mentioned_type==='user'));
+  if(normalized!==undefined){
+   const sdk=normalized[index];
+   check(r.id?.open_id===id&&sdk?.openId===id&&sdk.key===key&&sdk.isBot===(id===self));
+  }
+  const name=typeof r.name==='string'?r.name.trim().replace(/^@+/,''):'';
+  const label=name&&name.length<=128&&!/[\x00-\x1f\x7f<>\u202a-\u202e\u2066-\u2069]|(?:ou|on|om|oc|cli|_user)_[\w-]+/.test(name)
+   ?name:english?'Member':'群成员';
+  const entry={id,label:id===self?'':'@'+label};
+  keys.set(key,entry);ids.set(id,entry);
+ }
+ check(ids.has(self));
+ return {self,keys,ids};
+}
+// Require a real mention of this bot anywhere in the list. The message
+// produces one row even if the author explicitly addresses it several times.
+function groupMention(m,p){
+ const id=botId();
+ check(m.raw.app_id===app.client_id&&m.chatId===p.chat_id&&m.senderId!==id
+    &&m.mentionedBot===true&&m.mentionAll===false&&p.updated!==true
+    &&Number.isSafeInteger(Number(p.create_time))&&Number(p.create_time)>0
+    &&['text','post'].includes(p.message_type)&&!/@_all\b/.test(p.content));
+ check(Array.isArray(m.mentions));
+ const {self,keys,ids}=mentionList(p.mentions,m.mentions);
+ let addressed=false;
+ function render(ref){
+  const entry=keys.get(ref)||ids.get(ref);
+  check(entry);
+  if(entry.id===self)addressed=true;
+  return entry.label;
+ }
+ return {render,finish:text=>{
+  const result=text.replace(/@_user_\d+/g,render).trim();
+  check(addressed);
+  return result;
+ }};
+}
 function parse(m){
  const raw=m?.raw,s=raw?.sender?.sender_id,p=raw?.message;
- check(m.chatType==='p2p'&&m.senderType==='user'&&!m.senderIsBot&&raw?.sender?.sender_type==='user');
- check((!raw.app_id||raw.app_id===app.client_id)&&p?.chat_type==='p2p'&&s?.open_id===m.senderId&&m.messageId===p.message_id);
+ check((m.chatType==='p2p'||m.chatType==='group')&&m.senderType==='user'&&!m.senderIsBot&&raw?.sender?.sender_type==='user');
+ check((!raw.app_id||raw.app_id===app.client_id)&&p?.chat_type===m.chatType&&s?.open_id===m.senderId&&m.messageId===p.message_id);
  check(!p.deleted);
  check(/^om_[\w-]+$/.test(m.messageId)&&/^ou_[\w-]+$/.test(m.senderId)&&/^oc_[\w-]+$/.test(p.chat_id));
  check(!m.chatId||m.chatId===p.chat_id);
+ const mention=m.chatType==='group'?groupMention(m,p):null;
  let text='',media=[];
  function attachment(f){
   // Keep only a display name. Staging always uses a generated filename.
@@ -202,7 +329,9 @@ function parse(m){
    const byKey=new Map(files.map(f=>[f?.file_key,f]));
    for(const line of lines){
     for(const i of line){
-     if(i.tag==='img')media.push(['image',i.image_key]);
+     if(mention&&i.tag==='at'){
+      text+=mention.render(i.user_id);
+     }else if(i.tag==='img')media.push(['image',i.image_key]);
      else if(i.tag==='media'||i.tag==='video')media.push(['file',i.file_key]);
      else if(i.tag==='file')attachment(i.file_name?i:byKey.get(i.file_key));
      else {
@@ -214,6 +343,12 @@ function parse(m){
        text+=' '+i.href+' ';
       }else if(i.tag==='a'&&i.href&&/^https:\/\/(?:github\.com|raw\.githubusercontent\.com)\//i.test(i.text||'')){
        text+='[link]';
+      }else if(mention&&i.tag==='md'&&typeof i.text==='string'){
+       // Feishu content_v2 embeds a real bot ID rather than a numbered
+       // placeholder inside Markdown. Still require the event's mention.
+       text+=i.text.replace(/<at\s+user_id\s*=\s*"([^"]+)">[^<]*<\/at>/g,(_,id)=>{
+        return mention.render(id);
+       });
       }else text+=i.text||'';
       if(i.tag==='md'&&typeof i.text==='string'){
        for(const match of i.text.matchAll(/!\[[^\]\r\n]*\]\((img_[\w-]+)\)/g))media.push(['image',match[1]]);
@@ -227,12 +362,15 @@ function parse(m){
   }
   default:throw Error('unsupported');
  }
+ if(mention)text=mention.finish(text);
  check(typeof text==='string'&&(text.trim()||media.length));
  const row={type:'in',message:m.messageId,chat:p.chat_id,from:m.senderId,union:s.union_id||'',at:Number(p.create_time||m.createTime||0),name:m.senderName||'',text,media};
  for(const k of ['parent_id','root_id']){
   if(typeof p[k]==='string'&&/^om_[\w-]{1,128}$/.test(p[k]))row[k]=p[k];
  }
- if(media.length)row.mediaProof=mediaProof(row.from,row,p.message_type,data);
+ if(mention){
+  row.group=true;row.groupProof=groupProof(row.from,row,p.message_type,data);
+ }else if(media.length)row.mediaProof=mediaProof(row.from,row,p.message_type,data);
  return row;
 }
 function mediaExtension(fd,image){
@@ -341,9 +479,12 @@ async function download(message,type,key,image=type==='image',doc){
 }
 async function incoming(m){
  // Check before parsing content or fetching any attachment, including replay.
- if(!allowGuests&&m?.senderId!==app.user_info.open_id)return;
+ if(!allowGuests&&(m?.chatType==='group'||m?.senderId!==app.user_info.open_id))return;
+ if(m?.chatType==='group'&&m.raw?.message?.chat_type==='group'
+    &&(!m.mentionedBot||m.mentionAll||m.senderType!=='user'||m.senderIsBot||!m.mentions?.length))return;
  const r=parse(m);r.files=[];
  try{
+  if(r.group)r.groupName=await groupName(r.chat);
   const seen=new Set();
   for(const [type,key,image,doc] of r.media){
    if(seen.has(key))continue;
@@ -360,6 +501,7 @@ async function incoming(m){
  }
 }
 async function catchup(d){
+ check(!groupCommand(d));
  check(await visible(d.from,d)===true);
  const seen=new Set(d.seen),pages=new Set();
  let cursor;
@@ -473,9 +615,10 @@ async function send(j){
  // Historical DM fields are evidence only. The new post always targets
  // the pinned open_id, never the message used to prove the recipient.
  if(planChannel&&(ch!==planChannel||!planMatches(j,guest)))return stopped();
- const allowed=()=>guest?visible(j.to,j.planGuest,planChannel):visible(j.to,j);
+ const group=groupCommand(j);
+ const allowed=async()=>group?(await groupAccess(j.to,j)).ok:guest?visible(j.to,j.planGuest,planChannel):visible(j.to,j);
  if(await allowed()!==true){
-  if(guest)return stopped();
+  if(guest||group)return stopped();
   if(hasMedia(j))return stopped();
   throw Error('unverified');
  }
@@ -504,7 +647,7 @@ async function send(j){
    return {state:'明确失败',reason:e instanceof MediaError?e.message:denied?'mediaDenied':'uploadFailed'};
   }
   // Sharing may have changed while a large upload was in flight.
-  if(await visible(j.to,j)!==true)return stopped();
+  if(await allowed()!==true)return stopped();
  }
  const reply=!!j.message;
  let receipt;
@@ -518,7 +661,7 @@ async function send(j){
   }catch{return {state:'回执不明'}}
   if(typeof r?.code==='number'&&r.code!==0)return {state:'明确失败'};
   const id=r?.data?.message_id;
-  if(r?.code!==0||!id||reply&&r.data.chat_id&&r.data.chat_id!==j.chat
+  if(r?.code!==0||!id||group&&r.data.chat_id!==j.chat||reply&&r.data.chat_id&&r.data.chat_id!==j.chat
       ||guest&&r.data.chat_id&&r.data.chat_id!==j.planGuest.chat)return {state:'回执不明'};
   receipt=id;
  }
@@ -599,6 +742,7 @@ async function run(j){
   return {principal:owner};
  }
  if(j.cmd==='access'){
+  if(groupCommand(j))return groupAccess(j.from,j);
   const from=j.from,ok=await visible(from,j);
   const status=ok===true&&j.verifiedDirect?{ok,direct:true}:{ok};
   if(ok===null&&j.mediaIssue)status.mediaIssue=j.mediaIssue;

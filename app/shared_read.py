@@ -12,7 +12,7 @@ import metric_tool
 import settings
 import skill_clients
 from metric_tool import servers
-from team import ensure, key, sender_context
+from team import ensure, key, recipient_id, sender_context
 
 LOCK = threading.BoundedSemaphore(6)
 _DEFAULT = object()
@@ -50,7 +50,7 @@ def grant_for(t, c):
         cid=c["cid"],
         thread=c["thread"],
         version=t["apps"][mid]["version"],
-        recipient=key(t["people"][c["uid"]][mid]),
+        recipient=key(recipient_id(t, c)),
         nonce=secrets.token_hex(32),
         hashes=_reader().fingerprints(),
     )
@@ -77,7 +77,7 @@ def _eligible(t, c, g):
     cid = c["cid"]
     m = t["members"].get(mid) or {}
     a = t["apps"].get(mid) or {}
-    recipient = t.get("people", {}).get(uid, {}).get(mid)
+    recipient = recipient_id(t, c)
     return bool(
         re.fullmatch("[a-f0-9]{64}", uid)
         and uid not in t.get("owners", ())

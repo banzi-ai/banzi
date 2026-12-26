@@ -1,4 +1,4 @@
-"""Run installed business operations for the sender of one verified Feishu DM."""
+"""Run installed business operations for a verified Feishu DM or active group mention."""
 
 import hmac
 import json

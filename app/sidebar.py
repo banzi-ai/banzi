@@ -152,7 +152,7 @@ def restore(db,backup):
 
 def sync_label(team,project,uid,guard,write,*,dry=False):
     """Keep deliberate custom project titles. Retry a partial rename safely."""
-    from team import sender_name,teammate_label
+    from team import group_record,sender_name,teammate_label,teammate_name
     marker='sidebar:label:'+project['id']
     previous=team.s.get(marker,{})
     require(not previous or previous['uid']==uid)
@@ -160,11 +160,14 @@ def sync_label(team,project,uid,guard,write,*,dry=False):
     require(guard(t))
     alias=t.get('viewNames',{}).get(uid,'')
     nickname=sender_name(t['people'][uid].get('name'))
-    name=alias.strip() or nickname or teammate_label(t,uid,project=True)
+    group=group_record(t,uid)
+    name=(teammate_name(t,uid,project=True) if group
+          else alias.strip() or nickname or teammate_label(t,uid,project=True))
     def unchanged():
         latest=team.get()
         return (guard(latest) and latest.get('viewNames',{}).get(uid,'')==alias
-                and sender_name(latest['people'][uid].get('name'))==nickname)
+                and sender_name(latest['people'][uid].get('name'))==nickname
+                and (not group or teammate_name(latest,uid,project=True)==name))
     old=project['name']
     number=f"{list(t['people']).index(uid)+1:02d}"
     placeholders=('同事','班友 '+number,'Teammate '+number)
@@ -174,7 +177,12 @@ def sync_label(team,project,uid,guard,write,*,dry=False):
         known=sender_name(previous.get('name'))
     if known in placeholders:known=''
     defaults=placeholders+tuple(x for x in (nickname,known) if x)
-    if not alias.strip() and not nickname:
+    if group:
+        # A group is never named after its sender. Only a title actually
+        # assigned to this project is eligible for a later automatic rename.
+        placeholders=defaults=()
+        known=''
+    elif not alias.strip() and not nickname:
         name=known or name
     retired=previous.get('retired',[])
     require(isinstance(retired,list) and all(isinstance(x,str) and len(x)==64 for x in retired))
@@ -212,6 +220,7 @@ def sync_label(team,project,uid,guard,write,*,dry=False):
 
 def repair_saved_labels(team,channels):
     """Return one channel per project requiring ordinary link sync before repair."""
+    from team import recipient_id
     t=team.get()
     seen=set();pending={}
     for cid in channels:
@@ -221,7 +230,7 @@ def repair_saved_labels(team,channels):
         uid,mid,project=c['uid'],c['member'],c['project']
         person=t.get('people',{}).get(uid,{})
         version=t.get('apps',{}).get(mid,{}).get('version')
-        if not version or not person.get(mid) or project in seen:
+        if not version or not recipient_id(t,c) or project in seen:
             continue
         def bound(current):
             return (cid not in current['revoked'] and uid not in current['owners']
@@ -254,6 +263,7 @@ def _desktop_db():
 def verified(team,channels,*,dry=False,name_guard=None,repair=None,stop=None):
     require(settings.desktop())
     from protect import _WindowsUserCodec
+    from team import group_record
     t=team.get();api=team.api
     if name_guard:require(len(channels)==1 and name_guard(t))
     if repair is not None:
@@ -274,6 +284,8 @@ def verified(team,channels,*,dry=False,name_guard=None,repair=None,stop=None):
         c=t['chats'][cid]
         m=team.member(t,c['member'])
         uid=c['uid'];owner=uid=='owner'
+        if c.get('group') or t.get('people',{}).get(uid,{}).get('group'):
+            require(not owner and c.get('group') is True and group_record(t,uid))
         if name_guard:require(not owner and uid not in t['owners'])
         require(cid==uid+':'+m['id'] and cid not in t['revoked'] and (owner or c.get('verifiedProfile')))
         root=team.root/'项目'/('班长' if owner else uid)

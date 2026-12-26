@@ -103,19 +103,21 @@ When you use your local Codex login, Banzi checks your owner chats on startup an
 
 If Codex says the chat is open in another app, check whether Banzi is still working on that turn. Send follow-ups in the original web or Feishu chat. Once Banzi confirms the turn has ended and releases the chat, select **Retry** in Codex to continue in the same thread without creating a branch.
 
-### Chat about several things at once
+### One group per project
 
-Pick an agent and use the title at the top to switch chats. Select **＋** beside the title to start a new chat. Each chat has its own history and can run independently. Your preferences and the agent’s skills still apply. Selecting a chat manually keeps your web messages in that chat.
+Invite the same agent to two Feishu groups. In Spring Campaign, @mention the agent and ask for a launch checklist. In Weekly Meeting, @mention it to prepare an agenda. Each group has its own conversation with the agent. Both can run at the same time. Replies and files go back to the original post.
 
-In Feishu, you can ask an agent to revise a winter poster, then share a new brief and say “Another project, draft a spring campaign plan.” Banzi can start a separate chat for the new project even if the first one has finished. The two chats can run in parallel and each answer comes back as soon as it is ready.
+- **Mention the agents you need.** Select one or more bots from Feishu's @ list, including on follow-ups. Ordinary conversation and @everyone do not trigger replies. Include a picture and the mention in the same rich-text message.
+- **Share context within a group.** People in the same group can continue the conversation. DMs and other groups have separate histories. The owner can review group conversations in the web app. Manage your team in an owner DM or in the web app.
+- **DMs stay in the current chat.** Banzi no longer guesses when to create a chat. Quote a previous message to follow up. You can still switch chats manually or use **＋** in the web app.
 
-Reply to a specific message to follow up or add a file. You can also say “New chat, draft a weekly report”, “List chats” or “Switch to” followed by the exact title.
-
-Automatic routing and referral summaries may use your configured Codex model and quota to process short text excerpts. If routing fails, Banzi continues the current chat or asks which one you meant. Chats share the same browser space. Avoid changing the same draft or publishing the same thing in two chats at once.
+The agent's browser space is shared. Avoid editing the same draft or publishing the same thing twice. Creating a referral summary may use your configured Codex quota.
 
 ### Optional messaging with Feishu in China
 
 Skip this section if you only use the web interface. To connect an agent, open its profile in **My team** and select **Connect Feishu**. Scan the QR code with your Feishu account to create an app. Check its avatar and permissions, then wait for the connected status. You can reopen a valid code or request a new one after expiry. Each agent you choose to connect needs its own app. Your organization may require approval.
+
+**Existing apps.** Enable `im:message.group_at_msg:readonly` for mentions and `im:chat:read` for group names in the Feishu Developer Console. Check that the receive-message event is active. New bindings request both scopes. Reading all group messages is unnecessary. Test with a fresh @mention after upgrading.
 
 Send a direct message without sensitive information. Check the acknowledgment, the full answer in Feishu and the conversation history on the web. Keep Banzi running to receive messages. Chats, the work log and the original desktop installation’s Codex sidebar use the teammate alias you set. Without an alias, they use the Feishu name or nickname, or a label such as “Teammate 01” until the name syncs.
 
@@ -126,7 +128,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.51/Banzi-Community-0.2.0-alpha.51.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.52/Banzi-Community-0.2.0-alpha.52.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

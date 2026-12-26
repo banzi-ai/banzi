@@ -109,7 +109,7 @@ test('desktop cannot pause the channel for an update',async t=>{
  await assert.rejects(f.run({cmd:'pauseInbound'}));
  assert.equal(f.channel.getConnectionStatus().state,'connected');
 });
-test('the default channel accepts human DMs and ignores group or mismatched events', async t=>{
+test('the default channel accepts human DMs and rejects mismatched events', async t=>{
  const f=await fixture(t);
  assert.equal(f.policy.dmMode,'open');
  const m=event('om_coworker','text',{text:'Hello'});
@@ -119,6 +119,200 @@ test('the default channel accepts human DMs and ignores group or mismatched even
  assert.equal(f.events[0].name,'');
  await f.push({...m,chatType:'group'});
  assert.equal(f.events[1].type,'failure');
+});
+function groupMessage(body={text:'@_user_1 sample'},from='ou_test'){
+ const m=event('om_mention',body.text?'text':'post',body,'oc_room');
+ m.senderId=m.raw.sender.sender_id.open_id=from;
+ m.chatType=m.raw.message.chat_type='group';
+ m.mentionedBot=true;m.mentionAll=false;m.senderIsBot=false;
+ m.mentions=[{key:'@_user_1',openId:'ou_bot',isBot:true}];
+ m.raw.message.mentions=[{key:'@_user_1',id:{open_id:'ou_bot'},mentioned_type:'bot'}];
+ m.raw.message.create_time='12345';
+ return m;
+}
+async function groupFixture(t,m,opts={}){
+ const sent=[],creates=[],lookups=[];
+ const f=await fixture(t,{...opts,rawClient:{application:{v6:{applicationVisibility:{
+  checkWhiteBlackList:async()=>({code:0,data:{user_visibility_list:[
+   {user_id:'ou_guest',in_white_list:false,in_black_list:!!opts.block}]}})
+ }}}}});
+ const p=m.raw.message,im=f.channel.rawClient.im.v1;
+ f.channel.getBotIdentity=()=>({openId:'ou_bot'});
+ im.chat={get:async q=>{lookups.push(q);return {code:0,data:{name:'Room A',chat_mode:'group'}}}};
+ const item={message_id:p.message_id,chat_id:p.chat_id,create_time:p.create_time,
+  msg_type:p.message_type,body:{content:p.content},deleted:false,updated:false,
+  sender:{sender_type:'user',id_type:'open_id',id:m.senderId,sender_name:'Sample user'}};
+ im.message.get=async q=>{
+  assert.deepEqual(q.path,{message_id:'om_mention'});
+  return {code:0,data:{items:[item]}};
+ };
+ im.message.reply=async q=>{sent.push(q);return {code:0,data:{message_id:'om_ok',chat_id:'oc_room'}}};
+ im.message.create=async q=>creates.push(q);
+ const scope=()=>({group:true,groupProof:f.events[0].groupProof,chat:'oc_room',message:'om_mention',at:12345});
+ return {...f,sent,creates,lookups,item,scope};
+}
+test('a group mention is bound to its bot, original message, author and room after reconnect',async t=>{
+ const m=groupMessage(undefined,'ou_guest'),f=await groupFixture(t,m);
+ assert.equal(f.policy.requireMention,true);
+ assert.equal(f.policy.respondToMentionAll,false);
+ assert.equal(f.policy.groupAllowlist,undefined);
+ await f.push(m);
+ const [row]=f.events;
+ assert.equal(row.group,true);assert.equal(row.groupName,'Room A');
+ assert.deepEqual(f.lookups,[{path:{chat_id:'oc_room'}}]);
+ assert.equal(row.text,'sample');assert.match(row.groupProof,/^[0-9a-f]{64}$/);
+ assert.equal(row.mediaProof,undefined);
+ const other=await groupFixture(t,m);
+ const read={cmd:'access',from:m.senderId,...f.scope()};
+ const send={cmd:'send',to:m.senderId,text:'收到',token:'ack',...f.scope()};
+ assert.deepEqual(await other.run(read),{ok:true,group:true});
+ assert.deepEqual(await other.run({...read,includeName:true}),{ok:true,group:true,from:'ou_guest',name:'Sample user'});
+ assert.equal((await other.run(send)).state,'飞书已接受');
+ assert.equal((await other.run({...send,text:'**Ready**',token:'answer'})).state,'飞书已接受');
+ assert.deepEqual(other.sent.map(q=>[q.path.message_id,q.data.msg_type,q.data.receive_id]),
+  [['om_mention','text',undefined],['om_mention','post',undefined]]);
+ for(const change of [{groupProof:'a'.repeat(64)},{groupProof:undefined},{chat:'oc_different'},
+    {at:54321},{message:undefined},{group:undefined},{boundDirect:true},{referralAvatar:'01'}]){
+  assert.equal((await other.run({...send,...change})).state,'已停止');
+ }
+ assert.equal((await other.run({...send,to:'ou_test'})).state,'已停止');
+ for(const change of [{deleted:true},{updated:true},{chat_type:'p2p'},{chat_id:'oc_else'},
+   {sender:{...other.item.sender,id:'ou_test'}},{body:{content:'{"text":"changed"}'}},
+   {mentions:[{key:'@_user_1',id:'ou_another',id_type:'open_id'}]}]){
+  const prev={...other.item};Object.assign(other.item,change);
+  assert.equal((await other.run(read)).ok,false);
+  for(const k of Object.keys(change))delete other.item[k];
+  Object.assign(other.item,prev);
+ }
+ other.channel.getBotIdentity=()=>({openId:'ou_other_bot'});
+ assert.equal((await other.run(read)).ok,false);
+ assert.equal((await (await groupFixture(t,m,{block:true})).run(read)).ok,false);
+ assert.deepEqual(other.creates,[]);assert.equal(other.sent.length,2);
+});
+function mentionMany(m){
+ const rows=[
+  ['ou_agent','Helper','bot'],['ou_bot','Here','bot'],
+  ['ou_person','Alex','user'],['ou_bot','Here','bot']
+ ];
+ m.raw.message.mentions=rows.map(([open_id,name,mentioned_type],i)=>
+  ({key:'@_user_'+(i+1),id:{open_id},name,mentioned_type}));
+ m.mentions=m.raw.message.mentions.map(({key,id,name})=>
+  ({key,name,openId:id.open_id,isBot:id.open_id==='ou_bot'}));
+ return m;
+}
+test('a group post addressed to several bots and a person runs once per named bot',async t=>{
+ for(const body of [
+  {text:'@_user_1 @_user_2 @_user_3 @_user_4 sample'},
+  {content:[[{tag:'at',user_id:'@_user_1'},{tag:'at',user_id:'ou_bot'},
+             {tag:'at',user_id:'ou_person'},{tag:'at',user_id:'@_user_4'},{tag:'text',text:' sample'}]]},
+  {content_v2:[[{tag:'md',text:'<at user_id="ou_agent">x</at><at user_id="ou_bot"></at><at user_id="ou_person"></at><at user_id="ou_bot"></at> sample'}]]}
+ ]){
+  const m=mentionMany(groupMessage(body)),f=await groupFixture(t,m);
+  await f.push(m);
+  assert.equal(f.events.length,1);
+  assert.equal(f.events[0].text.replace(/\s+/g,''),'@Helper@Alexsample');
+  const read={cmd:'access',from:m.senderId,...f.scope()},mentions=m.raw.message.mentions;
+  f.item.mentions=mentions;
+  assert.equal((await f.run(read)).ok,true);
+  f.item.mentions=mentions.map(({key,id})=>({key,id:id.open_id,id_type:'open_id'})).reverse();
+  assert.equal((await f.run(read)).ok,true);
+  f.item.mentions=f.item.mentions.filter(r=>r.id!=='ou_bot');
+  assert.equal((await f.run(read)).ok,false);
+  f.item.mentions=[...mentions,{key:'@_all'}];
+  assert.equal((await f.run(read)).ok,false);
+  f.item.mentions=[...mentions,{key:'@_user_1',id:'ou_else',id_type:'open_id'}];
+  assert.equal((await f.run(read)).ok,false);
+ }
+});
+test('group mentions require matching bot identity and never print other open IDs',async t=>{
+ const m=mentionMany(groupMessage({text:'@_user_1 @_user_2 @_user_3 @_user_4 hello'}));
+ const f=await groupFixture(t,m);
+ for(const edit of [
+  x=>{x.raw.message.mentions[1].id.open_id='ou_else'},
+  x=>{x.raw.message.mentions[1].key=x.mentions[1].key='@_user_1'},
+  x=>{x.raw.message.mentions[1].key=x.mentions[1].key='@_all'},
+  x=>{x.raw.message.content='{"text":"@_user_3 hello"}'},
+  x=>{x.raw.message.content='{"text":"@_user_2 @_all hello"}'},
+  x=>{x.raw.message.content='{"text":"@_user_2 @_user_9 hello"}'},
+  x=>{x.mentions[2].isBot=true}
+ ]){
+  const bad=structuredClone(m);edit(bad);await f.push(bad);
+ }
+ assert.equal(f.events.some(e=>e.type==='in'),false);
+ assert.equal(f.lookups.length,0);
+ m.raw.message.mentions[0].name='ou_private';
+ delete m.raw.message.mentions[2].name;
+ await f.push(m);
+ const row=f.events.at(-1);
+ assert.equal(row.type,'in');
+ assert.equal(row.text.replace(/\s+/g,''),'@群成员@群成员hello');
+});
+test('only real explicit mentions are routed before any group lookup or media download',async t=>{
+ const m=groupMessage({content:[[{tag:'at',user_id:'ou_bot'},picture]]});
+ const f=await groupFixture(t,m);
+ for(const edit of [
+  x=>{x.mentionedBot=false},x=>{x.mentionAll=true},x=>{x.senderIsBot=true},
+  x=>{x.raw.sender.sender_type='bot'},x=>{x.raw.sender.sender_id.open_id='ou_else'},
+  x=>{x.raw.message.mentions=[]},x=>{x.raw.message.mentions[0].id.open_id='ou_else'},
+  x=>{x.mentions[0].openId='ou_else'},x=>{x.raw.app_id='cli_another'},
+  x=>{x.raw.message.mentions.push({key:'@_user_2',id:{open_id:'ou_else'}})},
+  x=>{x.raw.message.content=JSON.stringify({content:[[picture]]})},
+  x=>{x.raw.message.content=JSON.stringify({content:[[{tag:'at',user_id:'all'},picture]]})},
+  x=>{x.chatId='oc_mismatch'},x=>{x.raw.message.create_time='0'}
+ ]){
+  const copy=structuredClone(m);edit(copy);await f.push(copy);
+ }
+ await f.push(groupMessage({text:'@Demo bot manual mention'}));
+ assert.equal(f.events.some(e=>e.type==='in'),false);
+ assert.deepEqual(f.requests,[]);assert.deepEqual(f.lookups,[]);
+ const only=await groupFixture(t,m,{env:{BANZI_ALLOW_GUESTS:'0'}});
+ await only.push(groupMessage(undefined,'ou_guest'));
+ await only.push(m);
+ assert.deepEqual(only.events,[]);
+});
+test('group checks handle Markdown and real GET fields without broad access or sender-name permission',async t=>{
+ for(const body of [
+  {content:[[{tag:'at',user_id:'@_user_1'},{tag:'text',text:'sample'}]]},
+  {zh_cn:{content_v2:[[{tag:'md',text:'<at user_id="ou_bot"></at> sample'}]]}}
+ ]){
+  const m=groupMessage(body),f=await groupFixture(t,m);
+  await f.push(m);
+  assert.equal(f.events[0].text,'sample');
+  const read={cmd:'access',from:m.senderId,...f.scope(),includeName:true};
+  const im=f.channel.rawClient.im.v1;
+  f.item.mentions=[{key:'@_user_1',id:'ou_bot',id_type:'open_id'}];
+  delete f.item.sender.sender_name;
+  im.message.get=async q=>q.params.with_sender_name?{code:99991672}:{code:0,data:{items:[f.item]}};
+  assert.deepEqual(await f.run(read),{ok:true,group:true});
+  im.message.get=async()=>{throw Error('offline')};
+  assert.deepEqual(await f.run(read),{ok:null});
+  im.message.get=async()=>{throw {response:{data:{code:230110}}}};
+  assert.deepEqual(await f.run(read),{ok:false});
+  im.message.get=async()=>({code:230002});
+  assert.deepEqual(await f.run(read),{ok:false});
+ }
+});
+test('group post retains inline images, tolerates no chat name and verifies before replying',async t=>{
+ const m=groupMessage({content:[[{tag:'at',user_id:'ou_bot'},{tag:'text',text:' inspect '},picture]]});
+ const f=await groupFixture(t,m);
+ const im=f.channel.rawClient.im.v1;
+ im.chat.get=async()=>{throw Error('scope not granted')};
+ await f.push(m);
+ const [row]=f.events;
+ assert.equal(row.group,true);assert.equal(row.groupName,undefined);
+ assert.equal(row.text,'inspect');assert.equal(row.files.length,1);
+ assert.equal((await f.run({cmd:'access',from:m.senderId,...f.scope()})).ok,true);
+ im.image={create:async({data})=>{
+  for await(const bytes of data.image)assert.ok(bytes.length);
+  return {image_key:'img_reply'};
+ }};
+ const send={cmd:'send',to:m.senderId,file:path.join(f.stage,row.files[0]),token:'reply',...f.scope()};
+ assert.equal((await f.run(send)).state,'飞书已接受');
+ assert.equal(f.sent[0].path.message_id,'om_mention');
+ assert.equal(f.sent[0].data.msg_type,'image');
+ im.message.get=async()=>({code:99991672});
+ assert.equal((await f.run(send)).state,'已停止');
+ assert.equal(f.sent.length,1);assert.deepEqual(f.creates,[]);
 });
 test('explicit owner-only mode and invalid flags reject guests before downloading media',async t=>{
  for(const value of ['0','true','yes','']){

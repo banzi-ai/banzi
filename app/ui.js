@@ -612,7 +612,7 @@ async function previewImage(f,item,draw){
 function chat(m,v){
  const id=m.id,log=box('log'),list=box('uploads'),area=el('textarea'),file=el('input');
  const ownerDialog=ownerDialogs.get(id)||'',dialogs=box('dialog-bar');
- let topic=ownerDialog,webPending='',webUntil=0;
+ let topic=ownerDialog;
  dialogs.hidden=true;
  const target=()=>topic?{dialog:topic}:{};
  // Only the owner composer has a draft. Do not persist private text to storage.
@@ -674,7 +674,7 @@ function chat(m,v){
  }
  const addDialog=button('＋',async()=>{
   if(v!==version||selected||creatingDialogs.has(id)||data.role!=='owner')return;
-  const start=generation;webPending='';
+  const start=generation;
   creatingDialogs.add(id);addDialog.disabled=true;
   addDialog.setAttribute('aria-busy','true');
   display(addDialog,msg('正在新建…'),'aria-label');
@@ -691,7 +691,7 @@ function chat(m,v){
  display(addDialog,msg('新建对话'),'aria-label');
  display(addDialog,msg('新建对话'),'title');
  function renderDialogs(row){
-  const options=row?.dialogs;
+  const options=row?.group?null:row?.dialogs;
   dialogs.hidden=!options?.length;
   dialogs.replaceChildren();
   if(dialogs.hidden)return;
@@ -743,7 +743,9 @@ function chat(m,v){
   selector.classList.toggle('solo',options.length===1&&selectedRow?.mine===true);
   selector.classList.toggle('many',options.length>4||options.some(x=>valueOfLabel(x[1]).length>12));
   selector.replaceChildren(el('small',msg('会话对象')),tabs,dropdown);
-  display(note,selectedRow?msg('只读查看 · {0} 与 {1} 的会话',selectedRow.label,m.name):msg('当前会话已变更，请重新选择'));
+  display(note,!selectedRow?msg('当前会话已变更，请重新选择'):selectedRow.group?
+   msg('只读查看 · 请在飞书群里 @{0} 继续对话',m.name):
+   msg('只读查看 · {0} 与 {1} 的会话',selectedRow.label,m.name));
   editName.hidden=!selectedRow||selectedRow.mine;
  }
  async function users(force=false){
@@ -751,24 +753,18 @@ function chat(m,v){
   menuRequest?.abort();menuRequest=controller();loadingMenu=true;
   const epoch=++menuTime,startedOn=ownerKey;
   try{
-   const {items,webRequest,webDialog}=await api('conversations',{mid:id},menuRequest?.signal);
+   const {items}=await api('conversations',{mid:id},menuRequest?.signal);
    if(v!==version||epoch!==menuTime)return;
-   // Follow only this tab's most recent automatic web post. Never switch
-   // on an unrelated Feishu reply, a read-only view, or over a new draft.
-   if(webPending&&webRequest===webPending&&typeof webDialog==='string'){
-    webPending='';
-    if(webDialog&&!selected&&!ownerDialogs.has(id)&&items.find(x=>x.mine)?.dialogs?.some(x=>x.key===webDialog)){
-     if(!area.value&&!files.length&&!draft.sending&&!dialog.open)return openOwnerDialog(webDialog);
-     toast(msg('已在另一段对话中处理，可点标题查看。'))
-    }
-   }
    if(JSON.stringify(items)===menuVersion)return;
    menuVersion=JSON.stringify(items);
    const counts=new Map(),shown=new Map();
-   for(let x of items)counts.set(x.alias||x.name,(counts.get(x.alias||x.name)||0)+1);
+   // Group names include a verified group label, even for local aliases.
+   const title=x=>x.group?x.name:x.alias||x.name;
+   for(const x of items)counts.set(title(x),(counts.get(title(x))||0)+1);
    entries=items.map(x=>{
-    const name=x.alias||x.name,n=(shown.get(name)||0)+1;shown.set(name,n);
-    return {...x,label:()=>(x.alias||valueOfLabel(userLabel(x.name)))+(counts.get(name)>1?' · '+n:'')}
+    const name=title(x),n=(shown.get(name)||0)+1;shown.set(name,n);
+    const displayName=x.group?userLabel(x.name,true):x.alias||userLabel(x.name);
+    return {...x,label:()=>valueOfLabel(displayName)+(counts.get(name)>1?' · '+n:'')}
    });
    const mine=entries.find(x=>x.mine);
    if(mine?.ownerChatKey&&startedOn===ownerKey)ownerChanged(mine.ownerChatKey);
@@ -787,7 +783,7 @@ function chat(m,v){
  }
  function choose(k){
   if(v!==version||selected===k||!entries.some(x=>x.key===k))return;
-  selected=k;topic=k?'':ownerDialog;webPending='';
+  selected=k;topic=k?'':ownerDialog;
   toggleComposer();
   menu();openFeed()
  }
@@ -800,7 +796,8 @@ function chat(m,v){
   let a=el('a');a.href=URL.createObjectURL(b);a.download=path.split('/').pop();a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
  }
  function welcome(){
-  const empty=box('empty',avatar(m.avatar),el('b',m.name),el('p',selected?msg('这位班友还没有聊天记录'):m.duty));
+  const emptyLabel=entries.find(x=>x.key===selected)?.group?msg('这个群还没有聊天记录'):msg('这位班友还没有聊天记录');
+  const empty=box('empty',avatar(m.avatar),el('b',m.name),el('p',selected?emptyLabel:m.duty));
   if(id==='deputy'&&!selected&&!composer.hidden){
    const sample=msg('我是做跨境电商的，帮我组建一个运营团队');
    const ask=button(sample,()=>{
@@ -1052,14 +1049,12 @@ function chat(m,v){
   if(files.some(item=>!item.path)){toast(msg('附件还在上传'));return}
   const text=area.value,submitted=[...files],f=submitted.map(item=>item.path),signature=JSON.stringify([text,f]);
   if(draft.previous!==signature){draft.req=crypto.randomUUID();draft.previous=signature}
-  const auto=!ownerDialogs.has(id)&&!f.length;
-  webPending='';
   draft.sending=true;area.value=draft.text='';
   for(const item of submitted)item.sending=true;
   draw();
   try{
    const epoch=generation;
-   try{await api('post',{id:draft.req,mid:id,...target(),text,files:f,...(auto?{auto:true}:{})})}
+   try{await api('post',{id:draft.req,mid:id,...target(),text,files:f})}
    catch(e){
     draft.text=text+(text&&draft.text?'\n':'')+draft.text;
     if(draft.area)draft.area.value=draft.text;
@@ -1067,10 +1062,7 @@ function chat(m,v){
    }
    draft.previous=null;
    for(const item of submitted)drop(item);
-   if(auto&&epoch===generation&&v===version){
-    webPending=draft.req;webUntil=Date.now()+60000
-   }
-   if(!auto&&v===version&&epoch===generation&&dialogs.querySelector('.open-codex'))users(true);
+   if(v===version&&epoch===generation&&dialogs.querySelector('.open-codex'))users(true);
    draw();await update(true)
   }finally{
    draft.sending=false;
@@ -1130,7 +1122,7 @@ function chat(m,v){
  function loop(){
   if(v!==version)return;
   update();
-  if((webPending&&Date.now()<webUntil)||dialogs.querySelector('.open-codex')?.disabled)users();
+  if(dialogs.querySelector('.open-codex')?.disabled)users();
   setTimeout(loop,2800)
  }
  setTimeout(loop,2800);
@@ -1282,7 +1274,7 @@ function card(m,v){
   }
   if(!data.demo&&JSON.stringify(m.feishu)!==JSON.stringify(member.feishu))show(member.feishu)
  };
- const sharing=el('p',msg('应用可见范围内通过飞书核验的班友可通过单聊发起任务，班长可查看这些会话。请确认应用的可见范围。'),'sharing-note');
+ const sharing=el('p',msg('班友可在飞书私聊，或在群里 @ 这位牛马。每个群有独立对话，班长可查看记录。请确认应用的可见范围。'),'sharing-note');
  if(data.guests&&!data.demo&&data.role==='owner')conn.append(sharing);
  const warning=el('p',null,'form-error');
  warning.setAttribute('role','status');warning.hidden=true;
@@ -1444,10 +1436,11 @@ function summary(v){
   pages=Math.max(1,Math.ceil(total/size));
   const current=Math.max(1,Math.min(paged?result.page:target,pages));
   const items=paged?result.items:result.items.slice((current-1)*size,current*size);
-  const customNames=new Set((users||[]).filter(p=>p.custom).map(p=>p.key));
+  const identities=new Map((users||[]).map(p=>[p.key,p]));
+  const labelFor=(p,name)=>p?.group?userLabel(name,true):p?.custom?name:userLabel(name);
   if(owner&&users&&lastUsers!==JSON.stringify(users)){
    lastUsers=JSON.stringify(users);
-   user.replaceChildren(option('',msg('所有人')),...users.map(p=>option(p.key,p.custom?p.name:userLabel(p.name))));
+   user.replaceChildren(option('',msg('所有人')),...users.map(p=>option(p.key,labelFor(p,p.name))));
    user.value=chosen;
   }
   const signature=JSON.stringify([filters,current,total,items,lastUsers,data.rows.map(m=>[m.id,m.name])]);
@@ -1460,7 +1453,7 @@ function summary(v){
   if(!items.length)rows.append(el('p',msg(chosen?'当前筛选条件下，这位委托人没有工作摘要。':'这个范围内还没有摘要。'),'empty'));
   for(const x of items){
    const row=box('entry',timestamp(x),el('b',data.rows.find(p=>p.id===x.member)?.name||msg('已离开')));
-   if(owner)row.append(el('span',customNames.has(x.user)?x.userName:x.userName?userLabel(x.userName):msg('姓名未同步'),'summary-user'));
+   if(owner)row.append(el('span',x.userName?labelFor(identities.get(x.user),x.userName):msg('姓名未同步'),'summary-user'));
    row.append(el('span',msg(x.kind),'tag '+(x.kind==='复盘'?'review':'')),el('span',x.text,x.hidden?'summary-hidden':'summary-content'));
    rows.append(row)
   }

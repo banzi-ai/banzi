@@ -190,6 +190,53 @@ def sender_name(value):
     return name
 
 
+def group_uid(mid, version, room):
+    # The same sender, display name or owner must never join two rooms.
+    return key("feishu-group-v1", mid, version, room)
+
+
+def group_record(t, uid):
+    p = t.get("people", {}).get(uid)
+    if not isinstance(p, dict) or p.get("group") is not True:
+        return None
+    mid, version, room = p.get("member"), p.get("binding"), p.get("room")
+    if (isinstance(mid, str) and mid and isinstance(version, str) and version
+            and isinstance(room, str) and re.fullmatch(r"oc_[\w-]{1,128}", room)
+            and uid == group_uid(mid, version, room)):
+        return p
+    return None
+
+
+def recipient_id(t, c):
+    """An isolated room can never borrow a direct user's grant."""
+    mid, uid = c["member"], c["uid"]
+    p = t.get("people", {}).get(uid, {})
+    if c.get("group") or p.get("group"):
+        if (c.get("group") is True and group_record(t, uid)
+                and p["member"] == mid and p["binding"] == t.get("apps", {}).get(mid, {}).get("version")):
+            return uid
+        return None
+    return p.get(mid)
+
+
+def group_origin(t, c, o):
+    if not isinstance(o, dict) or o.get("group") is not True or c.get("group") is not True:
+        return False
+    p = group_record(t, c["uid"])
+    return bool(
+        p and recipient_id(t, c) == c["uid"] == o.get("person")
+        and p["room"] == o.get("chat") and p["binding"] == o.get("version")
+        and isinstance(o.get("from"), str) and re.fullmatch(r"ou_[\w-]{1,128}", o["from"])
+        and isinstance(o.get("message"), str) and re.fullmatch(r"om_[\w-]{1,128}", o["message"])
+        and isinstance(o.get("groupProof"), str) and re.fullmatch("[0-9a-f]{64}", o["groupProof"])
+        and type(o.get("at")) is int and o["at"] > 0
+    )
+
+
+def group_fields(o):
+    return {k: o[k] for k in ("group", "groupProof", "from", "chat", "message", "at")}
+
+
 def teammate_label(t, uid, *, project=False):
     """Reuse the original order of people across all agents, even after a name sync."""
     people = t.get("people", {})
@@ -201,6 +248,16 @@ def teammate_label(t, uid, *, project=False):
 
 def teammate_name(t, uid, *, project=False):
     """Owner-facing display only. Never change the verified sender or chat key."""
+    if p := group_record(t, uid):
+        def title(k, person):
+            return (sender_name(t.get("viewNames", {}).get(k))
+                    or sender_name(person.get("name")) or tr("未命名", "Untitled"))
+
+        label = title(uid, p)
+        peers = [k for k, row in t["people"].items() if row.get("group") is True
+                 and title(k, row).casefold() == label.casefold()]
+        index = peers.index(uid) + 1
+        return tr("群聊 · ", "Group · ") + label + (f" {index:02d}" if index > 1 else "")
     return (
         t.get("viewNames", {}).get(uid)
         or sender_name(t.get("people", {}).get(uid, {}).get("name"))
@@ -289,6 +346,17 @@ def sender_context(store, t, c):
     # Only the receiver can store this evidence. Neither MCP nor a web caller
     # supplies a sender, chat ID or message ID.
     mid = c["member"]
+    if c.get("group"):
+        # Never use the last person to speak or a queued message as authority.
+        # Only the currently running group job can authorize its own tools.
+        rid = store.get("group-turn:" + c["cid"])
+        job = store.get(rid) if rid else None
+        ensure(job and job.get("via") == "飞书" and job.get("id") == rid
+               and job.get("cid") == c["cid"] and job.get("thread") == c["thread"]
+               and job.get("status") in ("提交中", "已提交", "插话", "核实中")
+               and c["cid"] not in t["revoked"] and t["chats"].get(c["cid"]) == c
+               and group_origin(t, c, job.get("origin")))
+        return group_fields(job["origin"])
     sender = t["people"][c["uid"]][mid]
     result = {"from": sender}
     source = store.get("direct:" + c["cid"])
@@ -1604,6 +1672,9 @@ class Team:
         c = t["chats"].get(cid) or dict(
             cid=cid, uid=uid, member=mid, cwd=str(cwd), since=date.today().isoformat()
         )
+        if not owner and t["people"][uid].get("group"):
+            ensure(group_record(t, uid))
+            c["group"] = True
         if not owner:
             self.isolate(m, c)
         api = self.client(c)
@@ -1885,6 +1956,14 @@ class Team:
                     )
         else:
             body.append(tr(*GUEST_SCOPE))
+            if c.get("group"):
+                body.append(tr(
+                    "这里是独立群聊，群成员共享本群上下文。仅接收点名本机器人的消息。"
+                    "结果和标记的交付文件对全群可见，不能引用私聊或其他群内容。群昵称不代表管理权限。",
+                    "This group shares one conversation. Only direct mentions reach you. "
+                    "Replies and marked outputs are visible to the whole group. Keep DMs and other groups separate. "
+                    "Display names confer no permissions.",
+                ))
             body.append(tr(*GUEST_HELP))
             if c.get("pages"):
                 body.append(

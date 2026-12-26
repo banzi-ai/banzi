@@ -394,6 +394,57 @@ class InstalledRuntime(unittest.TestCase):
             db.close()
         self.assertEqual(sidebar.reconcile_owner(team), (1, 0))
 
+    def test_group_project_label_requires_room_proof_and_keeps_the_group_prefix(self):
+        from team import group_uid
+
+        self.enterContext(patch.dict(os.environ, BANZI_LANG="zh"))
+        mid, binding, room = "agent", "v1", "oc_example"
+        uid = group_uid(mid, binding, room)
+        cid = uid + ":" + mid
+        project = dict(id="server", name="群聊 · QA", root=self.guest.parent)
+        person = dict(group=True, member=mid, binding=binding, room=room, name="QA")
+        c = dict(uid=uid, group=True, member=mid, verifiedProfile="verified", project="server")
+        state = dict(people={uid:person}, owners=[], revoked=[], viewNames={},
+                     members={mid:{}}, apps={mid:dict(version=binding)}, chats={cid:c})
+        data = {}
+        def rpc(method, projectId, **changes):
+            self.assertEqual(projectId, project["id"])
+            if method == "project/update":
+                project.update(changes)
+            return {"project": dict(project, roots=[{"path": str(project["root"])}])}
+
+        team = SimpleNamespace(get=lambda:state, api=SimpleNamespace(call=rpc),
+                               s=SimpleNamespace(get=data.get, put=data.__setitem__))
+        write = Mock(return_value={"changes": 0})
+        def verify(team, channels, name_guard):
+            self.assertEqual(channels, [cid])
+            self.assertFalse(name_guard(dict(state, apps={mid:dict(version="other")})))
+            return sidebar.sync_label(team, dict(project), uid, name_guard, write)
+
+        with patch("sidebar.verified", side_effect=verify) as checked:
+            def repair():
+                sidebar.repair_saved_labels(team, [cid])
+                return project["name"]
+
+            self.assertEqual(repair(), "群聊 · QA")
+            state["viewNames"][uid] = "Review"
+            self.assertEqual(repair(), "群聊 · Review")
+            state["viewNames"].clear()
+            person["name"] = "New team"
+            self.assertEqual(repair(), "群聊 · New team")
+            project["name"] = "My own project"
+            self.assertEqual(repair(), "My own project")
+            checked.reset_mock()
+            c["group"] = False
+            repair()
+            c["group"] = True
+            person["room"] = "oc_different"
+            repair()
+            person["room"] = room
+            state["apps"][mid]["version"] = "replaced"
+            repair()
+            checked.assert_not_called()
+
     def test_saved_teammate_label_survives_a_stale_desktop_write(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
