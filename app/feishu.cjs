@@ -641,8 +641,18 @@ function parse(m){
  const mention=m.chatType==='group'?groupMention(m,p):null;
  const data=JSON.parse(p.content);
  let {text,media}=contentParts(p.message_type,data,mention);
- if(mention&&!text&&!media.length&&/^om_[\w-]{1,128}$/.test(p.parent_id))
-  text=english?'[Quoted group message]':'[引用群消息]';
+ // Only a verified mention can become empty after rendering. Keep the
+ // original body for groupProof and distinguish a ping from a direct quote.
+ let mentionOnly=false;
+ if(mention&&text===''&&!media.length){
+  if(p.parent_id){
+   check(typeof p.parent_id==='string'&&/^om_[\w-]{1,128}$/.test(p.parent_id));
+   text=english?'[Quoted group message]':'[引用群消息]';
+  }else{
+   mentionOnly=true;
+   text=english?'[Mentioned you without a question]':'[仅 @ 了你，未附问题]';
+  }
+ }
  check(typeof text==='string'&&(text.trim()||media.length));
  const row={type:'in',message:m.messageId,chat:p.chat_id,from:m.senderId,union:s.union_id||'',at:Number(p.create_time||m.createTime||0),name:m.senderName||'',text,media};
  for(const k of ['parent_id','root_id']){
@@ -650,6 +660,7 @@ function parse(m){
  }
  if(mention){
   row.group=true;row.groupProof=groupProof(row.from,row,p.message_type,data,mention.slots);
+  if(mentionOnly)row.mentionOnly=true;
   if(row.parent_id)row.groupQuote={message:row.parent_id,proof:quoteProof(row.groupProof,row.parent_id)};
  }else if(media.length)row.mediaProof=mediaProof(row.from,row,p.message_type,data);
  return row;

@@ -109,7 +109,7 @@ If Codex says the chat is open in another app, check whether Banzi is still work
 
 Invite the same agent to two Feishu groups. In Spring Campaign, @mention the agent and ask for a launch checklist. In Weekly Meeting, @mention it to prepare an agenda. Each group has its own conversation with the agent. Both can run at the same time. Replies and files go back to the original post.
 
-- **Mention the agents you need.** Select one or more bots from Feishu's @ list, including on follow-ups. Ordinary conversation and @everyone do not trigger replies. Include a picture and the mention in the same rich-text message.
+- **Mention the agents you need.** Select a bot from Feishu's @ list and send the mention on its own to get a response. To ask about an earlier question, reply to that message and @mention the bot. You can mention several agents at once. Mention them again on follow-ups. Ordinary conversation and @everyone do not trigger replies. Include a picture and the mention in the same rich-text message.
 - **Share a file.** Reply directly to the original file and @mention the agent, or send a file first and say “@Atlas, check the ZIP I just uploaded.” Without a quote, Banzi looks for matching files, images or videos in the last 30 minutes of this group. Quote the original when several files could match.
 - **Discuss first, then ask.** Once the group has agreed on dates and responsibilities, try “@Old Ox, turn our decisions into a checklist.” With permission to read group messages, the agent can use up to 12 ordinary text messages from the same group in the 30 minutes before the mention. Those messages provide context and never start work on their own.
 - **Share context within a group.** People in the same group can continue the conversation. DMs and other groups have separate histories. The owner can review group conversations in the web app. Manage your team in an owner DM or in the web app.
@@ -132,7 +132,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.63/Banzi-Community-0.2.0-alpha.63.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.64/Banzi-Community-0.2.0-alpha.64.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

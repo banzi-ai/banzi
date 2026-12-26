@@ -154,6 +154,55 @@ async function groupFixture(t,m,opts={}){
  const scope=()=>({group:true,groupProof:f.events[0].groupProof,chat:'oc_room',message:'om_mention',at:12345});
  return {...f,sent,creates,lookups,item,scope};
 }
+test('a verified mention alone reaches the original group once, even in a rich post',async t=>{
+ for(const [body,lang] of [
+  [{text:'@_user_1'},'zh'],
+  [{text:' @_user_1 \n\u3000'},'en'],
+  [{text:'@_user_1 @_user_1'},'zh'],
+  [{content:[[{tag:'at',user_id:'ou_bot'}]]},'zh'],
+  [{zh_cn:{content_v2:[[{tag:'md',text:'<at user_id="ou_bot"></at> '}]]}},'en']
+ ]){
+  const m=groupMessage(body,'ou_guest'),f=await groupFixture(t,m,{env:{BANZI_LANG:lang}});
+  await f.push(m);
+  assert.equal(f.events.length,1);
+  const [row]=f.events;
+  assert.equal(row.type,'in');
+  assert.equal(row.mentionOnly,true);
+  assert.equal(row.text,lang==='en'?'[Mentioned you without a question]':'[仅 @ 了你，未附问题]');
+  assert.deepEqual(row.files,[]);
+  assert.equal(row.groupQuote,undefined);
+  const read={cmd:'access',from:m.senderId,...f.scope()};
+  assert.equal((await f.run(read)).ok,true);
+  const reply={cmd:'send',to:m.senderId,...f.scope(),text:'Hello',token:'test'};
+  assert.equal((await f.run(reply)).state,'飞书已接受');
+  assert.deepEqual(f.sent.map(q=>q.path.message_id),['om_mention']);
+  f.item.body.content=JSON.stringify({text:'@_user_1 different'});
+  assert.equal((await f.run(read)).ok,false);
+ }
+});
+test('the mention-only fallback excludes empty DMs, invalid mentions, quotes and attachments',async t=>{
+ const ping=groupMessage({text:'@_user_1'}),f=await groupFixture(t,ping);
+ for(const edit of [
+  m=>{m.mentionedBot=false},m=>{m.mentionAll=true},m=>{m.senderIsBot=true},
+  m=>{m.raw.message.content='{"text":" "}'},m=>{m.raw.message.content='{"text":"@_all"}'},
+  m=>{m.raw.message.mentions[0].id.open_id='ou_else'},m=>{m.raw.message.parent_id='bad'}
+ ]){
+  const m=structuredClone(ping);edit(m);await f.push(m);
+ }
+ await f.push(event('om_empty','text',{text:'  '}));
+ assert.equal(f.events.some(r=>r.type==='in'),false);
+ assert.deepEqual(f.lookups,[]);
+ const quote=structuredClone(ping);quote.raw.message.parent_id='om_previous';
+ const quoted=await groupFixture(t,quote);await quoted.push(quote);
+ assert.equal(quoted.events[0].text,'[引用群消息]');
+ assert.equal(quoted.events[0].groupQuote.message,'om_previous');
+ assert.equal(quoted.events[0].mentionOnly,undefined);
+ const photo=groupMessage({content:[[{tag:'at',user_id:'ou_bot'},picture]]});
+ const media=await groupFixture(t,photo);await media.push(photo);
+ assert.equal(media.events[0].files.length,1);
+ assert.equal(media.events[0].text,'');
+ assert.equal(media.events[0].mentionOnly,undefined);
+});
 test('a verify-only group check resolves this bot without a websocket, including current app-id mentions',async t=>{
  const m=groupMessage(undefined,'ou_guest'),live=await groupFixture(t,m),calls=[];
  await live.push(m);

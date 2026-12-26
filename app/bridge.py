@@ -1193,8 +1193,9 @@ class Bridge:
                 paths = receive_files(c, stage, x["files"], x.get("fileNames"))
             # Only the reply from this verified pipe can supply background.
             # Do not take it from the event, a direct chat or a later send.
+            # A bare ping should not consume the background for the next question.
             self.d.accept(c, x["message"], x["text"], paths, "飞书", origin,
-                          group_context=result.get("groupContext"),
+                          group_context=None if x.get("mentionOnly") is True else result.get("groupContext"),
                           group_quote=result.get("groupQuoteIssue") or result.get("groupQuoteText"),
                           group_source=source if extras else None,
                           group_issue=result.get("groupFileIssue"))

@@ -219,6 +219,23 @@ class DispatcherTest(TestCase):
             return result
         return patch.object(self.b.pipes["deputy"], "call", side_effect=pipe)
 
+    def test_bare_ping_replies_once_without_consuming_the_next_questions_background(self):
+        rows = [dict(at=2990, speaker="Sam", text="Earlier discussion")]
+        with self.with_background(rows):
+            for _ in range(2):
+                c = self.group_message(1, text="[仅 @ 了你，未附问题]", mentionOnly=True)
+            self.assertEqual(len(self.d.batch(c["cid"])), 1)
+            self.pump(c)
+            note = self.current(c)["items"][0]["content"][0]["text"]
+            self.assertIn("[仅 @ 了你，未附问题]", note)
+            self.assertNotIn("Earlier discussion", note)
+            self.finish(c, "Hello")
+            self.assertEqual([(p["message"], p["text"]) for p in self.sent()],
+                             [("om_group1", "收到"), ("om_group1", "Hello")])
+            self.group_message(2, text="Summarize")
+            self.pump(c)
+            self.assertIn("Earlier discussion", self.current(c)["items"][0]["content"][0]["text"])
+
     def test_room_background_only_enriches_the_verified_mention(self):
         from messages import without_channel_hint
 
