@@ -1129,7 +1129,7 @@ class Upgrade(TestCase):
                 ]
                 path.write_bytes("\r\n".join([*prefix, *suffix]).encode())
                 expected[path] = "\r\n".join([
-                    *prefix, team.HELP_FOLLOW_UP[i], team.HELP_FOLLOW_REPLY[i],
+                    *prefix, team.HELP_PARALLEL[i], team.HELP_FOLLOW_UP[i], team.HELP_FOLLOW_REPLY[i],
                     team.HELP_CHECK_UPDATES[i], *suffix,
                 ]).encode()
             with patch.dict(os.environ, BANZI_LANG="en" if lang == "zh" else "zh"):
