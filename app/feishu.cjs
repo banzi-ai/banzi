@@ -42,8 +42,9 @@ function botId(){
  check(typeof id==='string'&&/^ou_[\w-]+$/.test(id));
  return id;
 }
-function groupProof(who,row,type,body){
- return signMessage(['banzi-mention-v1',app.client_id,botId(),who,row.chat,row.message,row.at,type,body]);
+function groupProof(who,row,type,body,slots){
+ const fields=[app.client_id,botId(),who,row.chat,row.message,row.at,type,body];
+ return slots?signMessage(['banzi-mention-v2',...fields,slots]):signMessage(['banzi-mention-v1',...fields]);
 }
 const groupCommand=j=>Object.hasOwn(j,'group')||Object.hasOwn(j,'groupProof');
 async function originalPost(j){
@@ -85,18 +86,25 @@ async function groupAccess(who,j){
  if(!Array.isArray(rows)||rows.length!==1)return denied;
  const item=rows[0],s=item?.sender;
  if(item?.message_id!==j.message||item.chat_id!==j.chat||Number(item.create_time)!==j.at
-    ||(item.chat_type!=null&&item.chat_type!=='group')||item.deleted!==false||item.updated!==false
+    ||(item.chat_type!=null&&item.chat_type!=='group')||item.deleted!==false||typeof item.updated!=='boolean'
     ||s?.sender_type!=='user'||s.id_type!=='open_id'||s.id!==who
     ||typeof item.body?.content!=='string')return denied;
  // GET may omit chat_type and mentions. The event signature also binds the
  // current bot and the original body; reject any contradictory GET metadata.
  if(item.mentions!=null&&!Array.isArray(item.mentions))return denied;
+ let slots;
  if(item.mentions?.length){
-  try{mentionList(item.mentions)}catch{return denied}
- }
+  try{slots=mentionList(item.mentions).slots}catch{return denied}
+ }else if(item.updated)return denied;
  let body;
  try{body=JSON.parse(item.body.content)}catch{return denied}
- if(groupProof(who,j,item.msg_type,body)!==j.groupProof)return denied;
+ // Feishu can set updated even when the body still matches the original
+ // event. Require a positive mention check and the exact signed slots then.
+ // If GET omits mentions on an unmodified post, only a signed single
+ // first mention can match this fallback. Legacy proofs also require no edit.
+ const expected=slots??[['@_user_1',true]];
+ if(groupProof(who,j,item.msg_type,body,expected)!==j.groupProof
+    &&(item.updated||groupProof(who,j,item.msg_type,body)!==j.groupProof))return denied;
  const status={ok:true,group:true};
  if(j.includeName===true&&typeof s.sender_name==='string'&&s.sender_name.trim()){
   status.from=who;status.name=s.sender_name.trim();
@@ -243,16 +251,19 @@ async function displayName(from,dm){
 const MB=1024*1024;
 const imageName=/\.(png|jpe?g|gif|webp|bmp|ico|tiff?|heic)$/i,videoName=/\.(mp4|mov|m4v)$/i;
 const documentName=/\.(?:xlsx?|xlsm|xlsb|docx?|docm|pptx?|pptm|ppsx?|pdf|csv|tsv|txt|md|rtf|odt|ods|odp|wps|et|dps|json|xml|html?|srt|vtt|zip|7z|rar|tar|gz)$/i;
-// Event mentions use nested IDs. GET normally returns a flat ID and id_type.
+// Event mentions use nested open IDs. GET can identify bots by app ID.
 // Neither a display name nor a typed placeholder can establish bot identity.
 function mentionList(rows,normalized){
  const self=botId(),keys=new Map(),ids=new Map();
  check(Array.isArray(rows)&&rows.length>0);
  if(normalized!==undefined)check(Array.isArray(normalized)&&normalized.length===rows.length);
  for(const [index,r] of rows.entries()){
-  const id=typeof r.id==='string'?r.id:r.id?.open_id,key=r.key;
-  check(typeof id==='string'&&/^ou_[\w-]+$/.test(id)&&(!r.id_type||r.id_type==='open_id')
-     &&typeof key==='string'&&/^@_user_\d+$/.test(key)&&(!keys.has(key)||keys.get(key).id===id)
+  const byApp=normalized===undefined&&r.id_type==='app_id';
+  const raw=typeof r.id==='string'?r.id:r.id?.open_id,key=r.key;
+  check(typeof raw==='string'&&(byApp?typeof r.id==='string'&&/^cli_[\w-]+$/.test(raw)
+     :/^ou_[\w-]+$/.test(raw)&&(!r.id_type||r.id_type==='open_id')));
+  const id=byApp&&raw===app.client_id?self:raw;
+  check(typeof key==='string'&&/^@_user_\d+$/.test(key)&&(!keys.has(key)||keys.get(key).id===id)
      &&!(id===self&&r.mentioned_type==='user'));
   if(normalized!==undefined){
    const sdk=normalized[index];
@@ -265,7 +276,8 @@ function mentionList(rows,normalized){
   keys.set(key,entry);ids.set(id,entry);
  }
  check(ids.has(self));
- return {self,keys,ids};
+ const slots=[...keys.keys()].sort().map(key=>[key,keys.get(key).id===self]);
+ return {self,keys,ids,slots};
 }
 // Require a real mention of this bot anywhere in the list. The message
 // produces one row even if the author explicitly addresses it several times.
@@ -276,7 +288,7 @@ function groupMention(m,p){
     &&Number.isSafeInteger(Number(p.create_time))&&Number(p.create_time)>0
     &&['text','post'].includes(p.message_type)&&!/@_all\b/.test(p.content));
  check(Array.isArray(m.mentions));
- const {self,keys,ids}=mentionList(p.mentions,m.mentions);
+ const {self,keys,ids,slots}=mentionList(p.mentions,m.mentions);
  let addressed=false;
  function render(ref){
   const entry=keys.get(ref)||ids.get(ref);
@@ -284,7 +296,7 @@ function groupMention(m,p){
   if(entry.id===self)addressed=true;
   return entry.label;
  }
- return {render,finish:text=>{
+ return {render,slots,finish:text=>{
   const result=text.replace(/@_user_\d+/g,render).trim();
   check(addressed);
   return result;
@@ -369,7 +381,7 @@ function parse(m){
   if(typeof p[k]==='string'&&/^om_[\w-]{1,128}$/.test(p[k]))row[k]=p[k];
  }
  if(mention){
-  row.group=true;row.groupProof=groupProof(row.from,row,p.message_type,data);
+  row.group=true;row.groupProof=groupProof(row.from,row,p.message_type,data,mention.slots);
  }else if(media.length)row.mediaProof=mediaProof(row.from,row,p.message_type,data);
  return row;
 }

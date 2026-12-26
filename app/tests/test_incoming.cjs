@@ -292,6 +292,56 @@ test('group checks handle Markdown and real GET fields without broad access or s
   assert.deepEqual(await f.run(read),{ok:false});
  }
 });
+test('a group GET may identify the bot by app ID and mark unchanged content updated',async t=>{
+ const m=groupMessage(),f=await groupFixture(t,m);
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,...f.scope()};
+ const send={cmd:'send',to:m.senderId,text:'OK',token:'ack',...f.scope()};
+ const self={key:'@_user_1',id_type:'app_id',id:'cli_test'};
+ f.item.mentions=[self];
+ for(const updated of [false,true]){
+  f.item.updated=updated;
+  assert.equal((await f.run(read)).ok,true);
+ }
+ assert.equal((await f.run(send)).state,'飞书已接受');
+ const original=structuredClone(f.item);
+ for(const change of [{deleted:true},{updated:'true'},{mentions:[]},
+  {mentions:[{...self,id:'cli_other',name:'Same name'}]},
+  {mentions:[{...self,id_type:'open_id'}]},{mentions:[{...self,key:'@_user_2'}]},
+  {mentions:[self,{...self,id:'cli_else'}]},
+  {body:{content:'{"text":"@_user_1 different"}'}},{chat_id:'oc_other'},
+  {sender:{...original.sender,id:'ou_else'}},{create_time:'12346'}]){
+  Object.assign(f.item,original,change);
+  assert.equal((await f.run(read)).ok,false);
+  assert.equal((await f.run(send)).state,'已停止');
+ }
+ assert.equal(f.sent.length,1);
+});
+test('group GET binds this app to the original mention slots even with another bot',async t=>{
+ const m=mentionMany(groupMessage({text:'@_user_1 @_user_2 @_user_3 @_user_4 sample'}));
+ const f=await groupFixture(t,m);
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,...f.scope()};
+ const mentions=['cli_other','cli_test','ou_person','cli_test'].map((id,i)=>({
+  key:'@_user_'+(i+1),id,id_type:i===2?'open_id':'app_id'
+ }));
+ f.item.updated=true;f.item.mentions=mentions.reverse();
+ assert.equal((await f.run(read)).ok,true);
+ [mentions[2].id,mentions[3].id]=[mentions[3].id,mentions[2].id];
+ assert.equal((await f.run(read)).ok,false);
+});
+test('existing group jobs still verify on a matching unedited post only',async t=>{
+ const m=groupMessage(),f=await groupFixture(t,m);
+ await f.push(m);
+ const payload=['banzi-mention-v1','cli_test','ou_bot',m.senderId,m.chatId,m.messageId,12345,
+  'text',JSON.parse(m.raw.message.content)];
+ const groupProof=require('node:crypto').createHmac('sha256','test').update(JSON.stringify(payload)).digest('hex');
+ const read={cmd:'access',from:m.senderId,...f.scope(),groupProof};
+ assert.equal((await f.run(read)).ok,true);
+ f.item.updated=true;
+ f.item.mentions=[{key:'@_user_1',id:'cli_test',id_type:'app_id'}];
+ assert.equal((await f.run(read)).ok,false);
+});
 test('group post retains inline images, tolerates no chat name and verifies before replying',async t=>{
  const m=groupMessage({content:[[{tag:'at',user_id:'ou_bot'},{tag:'text',text:' inspect '},picture]]});
  const f=await groupFixture(t,m);
