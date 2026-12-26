@@ -16,6 +16,7 @@ import deputy
 import dialogs
 import help_updates
 import horse_plans
+import plan_reports
 from native import Busy, GuidePending, Rejected, Unknown, find_turn, in_progress, key
 from settings import tr
 from team import Team as Team, allowed, atomic, ensure
@@ -1011,6 +1012,8 @@ class Dispatcher:
                     pending.append(b)
         for b in pending:
             if not self.valid(self.team.get(), b) or self.s.get(b["id"]) != b:
+                continue
+            if plan_reports.control(self,base,b):
                 continue
             self.dialogs.route(base,b,active)
             if b.get("routed") and b["status"] == "排队":

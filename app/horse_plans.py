@@ -10,6 +10,7 @@ import re
 from datetime import datetime, timedelta
 
 import settings
+import plan_reports
 from native import Rejected, key
 from team import ensure
 
@@ -221,7 +222,12 @@ def finish(dispatcher, c, b, answer, now=None, *, interrupted=False):
         if result != "failed" and not interrupted:
             state["week"] = b["week"]
         b["status"] = "完成" if result != "failed" else "明确失败"
-        s.put_many({slot(c): state, b["id"]: b})
+        changes = {slot(c): state, b["id"]: b}
+        if result != "failed" and not interrupted and b.get("planRoute"):
+            changes.update(
+                plan_reports.stage(s, dispatcher.team.get(), c, b, state, display(body))
+            )
+        s.put_many(changes)
 
 
 def _queue(d, t, c, now):
@@ -298,6 +304,13 @@ def _queue(d, t, c, now):
         created=now.timestamp(),
         routed=True,
     )
+    route = plan_reports.selection(d.s, t)
+    if route:
+        b["planRoute"] = route
+        b["text"] += settings.tr(
+            "\n本轮最终答复由班子自动向班长私聊汇报，无需另发。用简洁的 Markdown 说明目标差距、已核实的进展、今天的计划、验收时间、明天的重点和待确认事项。日内复查优先说明变更和原因。不要带路径、凭据或附件，保留最后的调度标记。",
+            "\nBanzi will report your final answer privately to the owner. Do not send it yourself. Use concise Markdown covering the gap, verified progress, today's actions and checks, tomorrow's focus and blockers. Highlight changes on follow-up. Omit paths, credentials and files. Keep the final scheduling marker.",
+        )
     state.setdefault("since", day)
     state.update(job=ident, day=day, seq=seq)
     state.pop("nextAt", None)
@@ -327,6 +340,9 @@ def serve(dispatcher, stop, gate=None):
             return
         try:
             tick(dispatcher)
+            bridge = getattr(dispatcher, "report_bridge", None)
+            if bridge is not None:
+                plan_reports.flush(bridge, datetime.now())
         except Exception:
             LOG.warning("Goal scheduler unavailable.")
         finally:

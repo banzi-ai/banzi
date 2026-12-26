@@ -441,10 +441,22 @@ function* messageParts(j,msg_type,value,avatarKey){
  }
  yield {...base,msg_type,content:JSON.stringify(value)};
 }
+function ownerPlanMatches(j){
+ const owner=j.planOwner;
+ return owner&&typeof owner==='object'&&!Array.isArray(owner)&&Object.keys(owner).length===2
+  &&owner.clientId===app.client_id&&owner.principal===principal&&j.to===app.user_info.open_id
+  &&Object.keys(j).every(k=>['id','cmd','to','planOwner','text','token'].includes(k))
+  &&typeof j.token==='string'&&j.token.trim()&&typeof j.text==='string'&&j.text.trim()
+  &&j.text!=='收到'&&j.text!=='Received';
+}
 async function send(j){
+ const planChannel=Object.hasOwn(j,'planOwner')?ch:null;
  check(await proof()===principal);
  check(/^ou_[\w-]+$/.test(j.to));
  const stopped=()=>({state:'已停止',...(j.mediaIssue?{mediaIssue:j.mediaIssue}:{})});
+ // A plan is a new Markdown DM to the verified scanner. Guest visibility
+ // and the most recent conversation must never determine the recipient.
+ if(planChannel&&(ch!==planChannel||!ownerPlanMatches(j)))return stopped();
  if(await visible(j.to,j)!==true){
   if(hasMedia(j))return stopped();
   throw Error('unverified');
@@ -480,6 +492,7 @@ async function send(j){
  let receipt;
  for(const data of messageParts(j,msg_type,value,avatarKey)){
   if(receipt&&((await proof())!==principal||await visible(j.to,j)!==true))return stopped();
+  if(planChannel&&ch!==planChannel)return stopped();
   let r;
   try{
    r=reply?await im.message.reply({path:{message_id:j.message},data}):

@@ -360,6 +360,7 @@ class Bridge:
         self.name_due = {}
         self.list_due = {}
         self.d.sender = self.send
+        self.d.report_bridge = self
         self.d.check = self.access
         self.d.ack = self.ack
         self._paused = None

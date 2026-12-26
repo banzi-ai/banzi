@@ -6,7 +6,7 @@ const channelPath=require.resolve('../feishu.cjs');
 const source=fs.readFileSync(channelPath,'utf8');
 const channelRequire=require('node:module').createRequire(channelPath);
 const MB=1024*1024;
-async function fixture(t,{upload,reply}={}){
+async function fixture(t,{upload,reply,owner={open:'ou_test',union:'on_test'}}={}){
  const root=fs.mkdtempSync(path.join(os.tmpdir(),'banzi-doc-'));
  const dir=path.join(root,'交付');
  fs.mkdirSync(dir);
@@ -28,19 +28,55 @@ async function fixture(t,{upload,reply}={}){
    uploads.push({kind:data.file_type,name:data.file_name,bytes:Buffer.concat(chunks)});
    return upload?upload():{code:0,data:{file_key:'file_document'}};
   }},
-  message:{reply:async q=>{
+  message:{create:async q=>{
+   sent.push(q);
+   return {code:0,data:{message_id:'om_plan'}};
+  },reply:async q=>{
    sent.push(q);
    return reply?reply():{code:0,data:{message_id:'om_receipt',chat_id:'oc_dm'}};
   }}
  };
  const channel={connect:async()=>{},on:()=>{},rawClient:{im:{v1:im}},
-  getAppInfo:async({userIdType})=>({ownerId:userIdType==='open_id'?'ou_test':'on_test'})};
+  getAppInfo:async({userIdType})=>({ownerId:userIdType==='open_id'?owner.open:owner.union})};
  const mocks={'@larksuite/channel':{createLarkChannel:()=>channel},'node:readline':{createInterface:()=>({on(){}})}};
  const run=vm.compileFunction(source+'\nreturn run;',['require','process'])(n=>mocks[n]||channelRequire(n),{stdin:null});
  await run({cmd:'connect',app:{client_id:'cli_test',client_secret:'test',user_info:{open_id:'ou_test'}},principal:'on_test'});
  const send=(file,token='stable')=>run({cmd:'send',to:'ou_test',message:'om_source',chat:'oc_dm',file,token});
- return {dir,write,send,uploads,sent};
+ const plan=changes=>run({cmd:'send',id:'test',to:'ou_test',text:'**今日计划**',token:'stable',
+  planOwner:{clientId:'cli_test',principal:'on_test'},...changes});
+ return {dir,write,send,uploads,sent,plan};
 }
+test('owner plans create a Markdown DM only to the verified application owner',async t=>{
+ const f=await fixture(t);
+ assert.deepEqual(await f.plan(),{state:'飞书已接受',receipt:'om_plan'});
+ assert.deepEqual(f.sent,[{params:{receive_id_type:'open_id'},data:{
+  receive_id:'ou_test',uuid:'stable',msg_type:'post',
+  content:JSON.stringify({zh_cn:{content:[[{tag:'md',text:'**今日计划**'}]]}})
+ }}]);
+ assert.equal(f.uploads.length,0);
+});
+test('owner plans refuse mismatches, extra fields, reply targets and attachments before sending',async t=>{
+ const f=await fixture(t);
+ for(const change of [
+  {to:'ou_guest'}, {planOwner:null}, {planOwner:[]}, {planOwner:{}},
+  {planOwner:{clientId:'cli_other',principal:'on_test'}},
+  {planOwner:{clientId:'cli_test',principal:'on_other'}},
+  {planOwner:{clientId:'cli_test',principal:'on_test',extra:true}},
+  {chat:'oc_dm'}, {message:'om_source'}, {file:f.write('plan.md','test')},
+  {referralAvatar:'01'}, {hasMedia:true}, {readRevision:true}, {toOverride:'ou_guest'},
+  {text:'收到'}, {text:'Received'}, {text:''}, {text:[]}, {token:''}
+ ])assert.equal((await f.plan(change)).state,'已停止');
+ assert.equal(f.uploads.length,0);assert.equal(f.sent.length,0);
+});
+test('owner proof runs again at delivery even for a previously connected plan channel',async t=>{
+ const owner={open:'ou_test',union:'on_test'};
+ const f=await fixture(t,{owner});
+ owner.union='on_changed';
+ await assert.rejects(f.plan(),/unverified/);
+ owner.union='on_test';owner.open='ou_changed';
+ await assert.rejects(f.plan(),/unverified/);
+ assert.equal(f.sent.length,0);
+});
 test('documents preserve Unicode names, all file bytes and the exact reply target and UUID',async t=>{
  const {write,send,uploads,sent}=await fixture(t);
  for(const ext of ['xlsx','XLS','docx','doc','pdf','csv','pptx','ppt','zip','txt','md','tsv']){
