@@ -1039,3 +1039,206 @@ class InstalledRuntime(unittest.TestCase):
         self.assertEqual(first, again)
         self.assertIn("added", first)
         hire.assert_called_once()
+
+
+class OwnerSteering(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch("settings.desktop", return_value=True))
+        self.api = Mock()
+        self.team = Team(root, api=self.api, codec=SimpleNamespace(protect=bytes, unprotect=bytes))
+        self.addCleanup(self.team.s.db.close)
+        self.d = messages.Dispatcher(self.team)
+        path = root / "项目" / "班长" / "worker"
+        path.mkdir(parents=True)
+        self.folder = path / ".banzi-help"
+        self.c = dict(uid="owner", cid="owner:worker", member="worker", cwd=str(path),
+                      project="p", thread="base")
+        t = self.team.get()
+        t["members"]["worker"] = dict(id="worker", ready=True, name="Example", role="Tester")
+        t["chats"]["owner:worker"] = self.c
+        t["apps"]["worker"] = dict(version="v")
+        self.team.save(t)
+        self.d.accept(self.c, "original", "check")
+        self.b, = self.d.batch()
+        self.b.update(client="client", status="已提交", routed=True, turn="live")
+        self.team.s.put(self.b["id"], self.b)
+        self.writer = SimpleNamespace(resumed="base", turn="live", started="live", completed=None,
+                                      collaboration=None, proc=SimpleNamespace(poll=lambda: None))
+        self.api.writers = {"base": self.writer}
+        self.api.steer_channel.return_value = ("live", "插话")
+
+    def scan(self):
+        self.d.help.scan()
+        for _ in range(300):
+            if not self.d.help.steering:
+                break
+            time.sleep(.01)
+        self.assertFalse(self.d.help.steering)
+        return json.loads((self.folder / "directory.json").read_text("utf8"))
+
+    def message(self, tag, delta=None):
+        data = dict(scope=self.directory["scope"], turn=self.directory["steerTurn"], text="pause here")
+        data.update(delta or {})
+        (self.folder / f"steer-{tag}.json").write_text(json.dumps(data), encoding="utf8")
+        self.scan()
+        return json.loads((self.folder / f"receipt-{tag}.json").read_text("utf8"))["status"]
+
+    def test_one_owner_turn_across_clients_and_restart(self):
+        self.team.s.put("msg:extra", dict(self.b, id="msg:extra", status="插话", client="another"))
+        self.directory = self.scan()
+        self.assertEqual(self.message("owner_note_001"), "received")
+        self.api.steer_channel.assert_called_once()
+        m, c, payload, client, turn = self.api.steer_channel.call_args.args
+        self.assertEqual((m["id"], c, turn), ("worker", self.c, "live"))
+        self.assertEqual(payload, [dict(type="text", text="【Codex补充】pause here", text_elements=[])])
+        self.assertTrue(client)
+        (self.folder / "receipt-owner_note_001.json").unlink()
+        self.d = messages.Dispatcher(self.team)
+        self.scan()
+        self.assertEqual(self.message("owner_note_001", dict(text="replace")), "failed")
+        self.api.steer_channel.assert_called_once()
+        self.assertEqual(len(self.d.batch()), 2)
+        self.api.send.assert_not_called()
+
+    def test_no_ambiguous_stale_or_privileged_update(self):
+        self.directory = self.scan()
+        for change in (dict(turn="other"), dict(plan={"request": "test"}), dict(via="复盘"),
+                       dict(baseThread="other"), dict(dialog="other"), dict(executionThread="other"),
+                       dict(status="核实中"), dict(origin={"group": True})):
+            self.team.s.put(self.b["id"], dict(self.b, **change))
+            self.assertNotIn("steerTurn", self.scan())
+        self.team.s.put(self.b["id"], self.b)
+        self.team.s.put("msg:extra", dict(self.b, id="msg:extra", turn="other"))
+        self.assertNotIn("steerTurn", self.scan())
+        self.assertEqual(self.message("owner_note_002"), "failed")
+        self.team.s.put("msg:extra", dict(self.b, id="msg:extra", status="完成"))
+        for idx, fields in enumerate((dict(to="other"), dict(scope="wrong"), dict(turn="wrong"),
+                                      dict(text="<banzi-plan>{}</banzi-plan>"), dict(text=" "))):
+            self.assertEqual(self.message(f"invalid_note_{idx}", fields), "failed")
+        self.writer.completed = "live"
+        self.assertNotIn("steerTurn", self.scan())
+        self.assertEqual(self.message("owner_note_003"), "failed")
+        self.api.steer_channel.assert_not_called()
+
+    def test_dm_uses_verified_owner_and_physical_writer(self):
+        class Channel:
+            destination = Mock(return_value=("worker", object()))
+
+            def access(self, b):
+                raise AssertionError("Unexpected remote call")
+
+        self.d.check = Channel().access
+        self.b.update(via="飞书", origin={"person": "owner", "version": "v", "from": "alice", "chat": "dm"},
+                      executionThread="continued")
+        self.team.s.put(self.b["id"], self.b)
+        slot, _ = messages.dialogs._continuations(self.team, self.c)
+        self.team.s.put(slot, ["continued"])
+        self.writer.resumed = "continued"
+        self.api.writers = {"continued": self.writer}
+        self.directory = self.scan()
+        self.assertEqual(self.message("owner_note_004"), "received")
+        self.assertEqual(self.api.steer_channel.call_args.args[1]["thread"], "continued")
+        Channel.destination.return_value = None
+        self.assertNotIn("steerTurn", self.scan())
+        self.assertEqual(self.message("owner_note_005"), "failed")
+        self.api.steer_channel.assert_called_once()
+
+    def test_uncertain_receipt_does_not_retry_or_block_other_members(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def wait(*args):
+            entered.set()
+            release.wait(3)
+            raise native.Unknown()
+
+        self.api.steer_channel.side_effect = wait
+        self.directory = self.scan()
+        request = dict(scope=self.directory["scope"], turn=self.directory["steerTurn"], text="stop")
+        (self.folder / "steer-active_note_01.json").write_text(json.dumps(request), encoding="utf8")
+        self.d.help.scan()
+        try:
+            self.assertTrue(entered.wait(2))
+            self.assertTrue(self.team.s.lock.acquire(timeout=.2))
+            self.team.s.lock.release()
+            self.d.help.scan()
+        finally:
+            release.set()
+        self.scan()
+        self.d = messages.Dispatcher(self.team)
+        self.scan()
+        receipt = json.loads((self.folder / "receipt-active_note_01.json").read_text("utf8"))
+        self.assertEqual(receipt, {"status": "uncertain"})
+        self.api.steer_channel.assert_called_once()
+
+    def test_live_switch_refreshes_old_guide_and_uses_original_writer(self):
+        from tests.test_live_units import InFlightHandoff
+        import team
+
+        fixture = InFlightHandoff()
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        case = fixture.case
+        c = case.receive(1, who="owner")
+        case.pump(c)
+        original = case.current(c)["id"]
+        folder = Path(c["cwd"])
+        guide = folder / "AGENTS.md"
+        old = team.TEAM_HELP[0].replace(team.OWNER_STEER[0] + "\n", "")
+        guide.write_text("Keep this note.\n" + old + "\n", encoding="utf8")
+        self.writer.resumed = c["thread"]
+        self.writer.turn = self.writer.started = original
+        api = case.team.mockapi
+        api.writers = {c["thread"]: self.writer}
+        api.steer_channel = Mock(return_value=(original, "插话"))
+        old_helper = case.d._current_task().help
+        fixture.switch()
+        self.d = case.d._current_task()
+        self.assertIsNot(self.d.help, old_helper)
+        self.folder = folder / ".banzi-help"
+        self.directory = self.scan()
+        self.assertEqual(guide.read_text("utf8"), "Keep this note.\n" + team.TEAM_HELP[0] + "\n")
+        with patch.object(self.d.help.team, "_refresh_help_guide", side_effect=AssertionError):
+            self.assertEqual(self.message("live_steer_001"), "received")
+        api.steer_channel.assert_called_once()
+        self.assertEqual(api.steer_channel.call_args.args[-1], original)
+
+    def test_guest_group_other_member_and_old_turn_cannot_use_owner_marker(self):
+        self.directory = self.scan()
+        t = self.team.get()
+        for i, group in enumerate((False, True)):
+            uid = str(i + 1) * 64
+            path = self.team.root / "项目" / uid / "worker"
+            path.mkdir(parents=True)
+            t["people"][uid] = dict(name="Guest", group=group)
+            cid = uid + ":worker"
+            t["chats"][cid] = dict(self.c, uid=uid, cid=cid, cwd=str(path), thread=f"guest-{i}",
+                                   group=group, verifiedProfile="test")
+        self.team.save(t)
+        self.scan()
+        for c in t["chats"].values():
+            if c["uid"] != "owner":
+                folder = Path(c["cwd"]) / ".banzi-help"
+                self.assertNotIn("steerTurn", json.loads((folder / "directory.json").read_text("utf8")))
+                (folder / "steer-owner_note_006.json").write_text(json.dumps(dict(
+                    scope=self.directory["scope"], turn=self.directory["steerTurn"], text="test"
+                )), encoding="utf8")
+        self.writer.turn = self.writer.started = "new-turn"
+        self.team.s.put(self.b["id"], dict(self.b, turn="new-turn"))
+        self.assertEqual(self.message("owner_note_007"), "failed")
+        self.directory = self.scan()
+        self.assertEqual(self.message("owner_note_008", dict(member="other")), "failed")
+        self.writer.collaboration = ("prior", "other", "new-turn")
+        self.assertNotIn("steerTurn", self.scan())
+        self.api.steer_channel.assert_not_called()
+
+    def test_busy_and_mismatched_ack_never_enqueue_or_redirect(self):
+        self.directory = self.scan()
+        self.api.steer_channel.side_effect = [native.Busy(), ("wrong", "插话")]
+        self.assertEqual(self.message("owner_note_009"), "failed")
+        self.assertEqual(self.message("owner_note_010"), "uncertain")
+        self.d = messages.Dispatcher(self.team)
+        self.scan()
+        self.assertEqual(self.api.steer_channel.call_count, 2)
+        self.assertEqual(self.d.batch(), [self.b])
+        self.api.send.assert_not_called()

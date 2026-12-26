@@ -18,6 +18,7 @@ import browser_tool as pages
 import extensions
 import guest_config
 import isolation
+import messages
 import native
 import provider_config
 import settings
@@ -318,6 +319,113 @@ class Isolation(Fixture):
             client.send(self.member, self.chat, [], "reply")
         call.assert_not_called()
         writer.close.assert_called_once()
+
+
+class QueueConflict(Fixture):
+    """An isolated standalone owner and mock app-server. No real desktop calls."""
+
+    def setUp(self):
+        self.enterContext(patch.object(settings, "_standalone", True))
+        super().setUp()
+        cwd = self.root / "项目" / "班长" / "helper"
+        cwd.mkdir(parents=True)
+        self.api = native.Native(self.root)
+        self.owner = dict(uid="owner", cid="owner:helper", member="helper", thread="t",
+                          cwd=str(cwd), project=self.api.project(cwd.parent, "Owner"))
+        self.turn = dict(id="active", status="inProgress")
+        self.payload = [dict(type="text", text="【飞书】test", text_elements=[])]
+        self.item = dict(id="q", clientUserMessageId="client", input=self.payload)
+        self.api.reader.read = Mock(return_value=dict(name="Helper", turns=[self.turn]))
+        self.api.reader.rows = Mock(return_value=[self.item])
+        self.api.reader.call = Mock(return_value=dict(queuedSubmission=self.item))
+        self.writer = Mock(resumed=None)
+        self.api._connect = Mock(return_value=self.writer)
+        self.run = self.enterContext(patch.object(
+            subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=b"invoked")
+        ))
+
+    def test_queue_unknown_response_never_tries_a_second_add(self):
+        for result in (native.Busy(), native.OtherWriter("thread/resume"), OSError(),
+                       native.Unknown(), None, {}, dict(queuedSubmission=None),
+                       *(dict(queuedSubmission=dict(self.item, **bad)) for bad in (
+                           dict(id=" "), dict(id=1), dict(clientUserMessageId="other"),
+                           dict(input=None), dict(input=[]),
+                           dict(input=[dict(self.payload[0], text="【飞书】different")]),
+                       ))):
+            with self.subTest(result=result):
+                self.writer.send.side_effect = native.OtherWriter("thread/resume")
+                self.api.reader.call = Mock(side_effect=[result])
+                with self.assertRaises(native.Unknown):
+                    self.api.send(self.member, self.owner, self.payload, "client")
+                self.api.reader.call.assert_called_once_with(
+                    "thread/queue/add", threadId="t", input=self.payload, clientUserMessageId="client"
+                )
+        self.api.reader.call.reset_mock()
+        with self.assertRaises(native.Rejected):
+            self.api._enqueue(self.owner, self.payload, " ")
+        self.api.reader.call.assert_not_called()
+
+    def test_resume_conflict_callback_precedes_the_single_queue_attempt(self):
+        events = []
+        pin = Mock(side_effect=lambda turn: events.append(turn))
+        pin.on_conflict.side_effect = lambda: events.append("conflict")
+        self.writer.send.side_effect = native.OtherWriter("thread/resume")
+
+        def rpc(method, **params):
+            events.append(method)
+            if method == "thread/turns/list":
+                return dict(data=[self.turn])
+            return dict(queuedSubmission=self.item)
+
+        self.api.reader.call.side_effect = rpc
+        self.assertEqual(self.api.send_channel(self.member, self.owner, self.payload, "client", pin),
+                         ("q", "已入原队列"))
+        self.assertEqual(events, ["conflict", "thread/turns/list", "active", "thread/queue/add"])
+        self.writer.close.assert_called_once()
+
+    def test_handoff_preempts_queue_only_on_proven_pre_resume_conflict(self):
+        class Handoff(Exception):
+            pass
+
+        pin = Mock()
+        pin.on_conflict.side_effect = Handoff()
+        self.writer.send.side_effect = native.OtherWriter("thread/resume")
+        with self.assertRaises(Handoff):
+            self.api.send_channel(self.member, self.owner, self.payload, "client", pin)
+        self.writer.close.assert_called_once()
+        self.writer.send.side_effect = native.OtherWriter("turn/start")
+        with self.assertRaises(native.OtherWriter):
+            self.api.send_channel(self.member, self.owner, self.payload, "client", pin)
+        self.writer.send.side_effect = native.OtherWriter("thread/resume")
+        self.writer.resumed = "t"
+        with patch.object(native, "threading", wraps=threading, Thread=Mock()), self.assertRaises(native.Unknown):
+            self.api.send_channel(self.member, self.owner, self.payload, "client", pin)
+        pin.on_conflict.assert_called_once_with()
+        pin.assert_not_called()
+        self.api.reader.call.assert_not_called()
+
+    def test_standalone_guide_checks_owner_workspace_and_exact_turn(self):
+        dispatcher = Mock()
+        dispatcher.note.return_value = self.payload[0]["text"]
+        dispatcher.valid.return_value = dispatcher.check_access.return_value = True
+        job = dict(client="client", queue_id="q", via="飞书", status="核实中",
+                   targetTurn="active", thread="t", cid="owner:helper")
+
+        def guide(chat, item):
+            messages.Dispatcher.guide(dispatcher, self.api, chat, self.member, item, [item], [self.turn])
+
+        with (patch.object(native.os, "name", "nt"), patch.object(native, "Path", type(self.root)),
+              patch.object(messages.dialogs, "codex_name", return_value="Helper")):
+            guide(self.chat, dict(job, cid=self.chat["cid"], thread=self.chat["thread"]))
+            guide(self.owner, dict(job, targetTurn="earlier"))
+            dispatcher.change.assert_not_called()
+            guide(dict(self.owner, project="elsewhere"), job)
+            guide(self.owner, dict(job, queue_id="other"))
+            self.run.assert_not_called()
+            guide(self.owner, job)
+        self.run.assert_called_once()
+        self.assertTrue(dispatcher.change.call_args.kwargs["guideRequested"])
+        self.api.reader.call.assert_not_called()
 
 
 class Insertion(Fixture):
@@ -1778,6 +1886,266 @@ class WriterLifecycleTests(unittest.TestCase):
         self.assertFalse(self.client._finished(api, snapshot))
         turn["completedAt"] = 123
         self.assertTrue(self.client._finished(api, snapshot))
+
+
+class ChannelContinuation(Fixture):
+    """Exercise the real workspace, sandbox and history checks with an offline RPC."""
+
+    def setUp(self):
+        self.enterContext(patch.object(settings, "_standalone", True))
+        super().setUp()
+        self.member["ready"] = True
+        self.enterContext(patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected launch")))
+        self.target()
+
+    def target(self, guest=False):
+        self.client = native.Native(self.cwd, True, self.p) if guest else native.Native(self.root)
+        if guest:
+            self.c = dict(self.chat)
+        else:
+            path = self.root / "项目" / "班长" / "helper"
+            path.mkdir(parents=True, exist_ok=True)
+            self.c = dict(uid="owner", cid="owner:helper", member="helper", thread="thread",
+                          cwd=str(path), project=self.client.project(path.parent, "Owner"))
+        self.writer = self.client._connect()
+        self.writer.close = Mock()
+        self.writer.call = Mock(side_effect=self.rpc)
+        self.client._connect = Mock(return_value=self.writer)
+        self.client.reader.call = Mock(side_effect=AssertionError("unexpected shared reader"))
+        self.client._enqueue = Mock(side_effect=AssertionError("unexpected enqueue"))
+        self.step = None
+        self.calls = []
+        self.old = dict(
+            id="thread", status={"type": "notLoaded"}, cwd=self.c["cwd"], projectId="visible",
+            updatedAt=10, turns=[dict(id="previous", status="completed", completedAt=9, items=[
+                dict(type="userMessage", clientId="first", content=[dict(type="text", text="Question")]),
+                dict(type="agentMessage", id="answer", text="Answer"),
+            ])],
+        )
+        self.child = dict(self.old, id="child", forkedFromId="thread")
+        policy = native.thread_permissions(self.c, guest)
+        self.receipt = dict(
+            thread=self.child, cwd=self.c["cwd"], approvalPolicy=policy["approvalPolicy"],
+            approvalsReviewer="auto_review", activePermissionProfile={"id": policy["permissions"]},
+            runtimeWorkspaceRoots=[self.c["cwd"]],
+            sandbox=dict(type="workspaceWrite", networkAccess=False, writableRoots=[self.c["cwd"]],
+                         excludeTmpdirEnvVar=True, excludeSlashTmp=True),
+        )
+
+    def rpc(self, method, **params):
+        from copy import deepcopy
+
+        tid = params["threadId"]
+        self.calls.append((method, tid))
+        if method == "thread/read":
+            self.assertIn(tid, ("thread", "child"))
+            result = dict(thread=self.old if tid == "thread" else self.child)
+        elif method == "thread/queue/list":
+            result = dict(data=[], nextCursor=None)
+        elif method == "thread/fork":
+            self.assertEqual(tid, "thread")
+            self.assertTrue(params["deferGoalContinuation"])
+            self.assertFalse(params["ephemeral"])
+            self.assertNotIn("input", params)
+            self.assertEqual(params["lastTurnId"], "previous")
+            self.assertEqual(params["permissions"], self.receipt["activePermissionProfile"]["id"])
+            result = self.receipt
+        elif method == "thread/name/set":
+            self.assertEqual(tid, "child")
+            result = {}
+        elif method == "turn/steer":
+            self.assertIs(self.writer._history.process, self.writer.proc)
+            result = dict(turnId="running", threadId=tid, clientUserMessageId=params["clientUserMessageId"])
+        else:
+            self.fail(method)
+        result = deepcopy(result)
+        if self.step:
+            self.step(method, tid, result)
+        return result
+
+    def fork(self):
+        return self.client.fork_idle(self.member, self.c, "fresh")
+
+    def test_idle_owner_group_and_dm_keep_history_and_permissions(self):
+        for kind in ("owner", "group", "dm"):
+            with self.subTest(kind=kind):
+                self.target(guest=kind != "owner")
+                self.c["group"] = kind == "group"
+                self.assertEqual(self.fork(), "child")
+                self.assertEqual(self.calls.count(("thread/fork", "thread")), 1)
+                self.assertEqual([tid for op, tid in self.calls if op == "thread/queue/list"],
+                                 ["thread", "child", "thread"])
+                self.assertEqual(self.c["thread"], "thread")
+                self.writer.close.assert_called_once()
+
+    def test_busy_history_incomplete_projection_and_existing_queue_never_fork(self):
+        for case in ("active", "interrupted", "queued", "cursor", "duplicate", "wrong-cwd"):
+            with self.subTest(case=case):
+                self.target()
+                if case == "active":
+                    self.old["status"] = dict(type="active")
+                elif case == "interrupted":
+                    self.old["turns"][0].update(status="interrupted", completedAt=None, error=None)
+                elif case == "duplicate":
+                    self.old["turns"][0]["items"][0]["clientId"] = "fresh"
+                elif case == "wrong-cwd":
+                    self.old["cwd"] = str(self.cwd)
+                else:
+                    def queue(op, tid, result):
+                        if op == "thread/queue/list":
+                            result.update(dict(data=[{"id": "q"}]) if case == "queued" else dict(nextCursor="more"))
+                    self.step = queue
+                with self.assertRaises(native.Unknown if case == "duplicate" else native.Rejected):
+                    self.fork()
+                self.assertNotIn(("thread/fork", "thread"), self.calls)
+
+    def test_unverified_fork_or_changed_history_does_not_return_a_target(self):
+        for case in ("same-id", "parent", "cwd", "profile", "project", "user", "answer", "source", "updated"):
+            with self.subTest(case=case):
+                self.target()
+
+                def change(op, tid, result):
+                    if op == "thread/fork":
+                        if case == "same-id":
+                            result["thread"]["id"] = "thread"
+                        if case == "parent":
+                            result["thread"]["forkedFromId"] = "other"
+                        if case == "cwd":
+                            result["thread"]["cwd"] = str(self.cwd)
+                        if case == "profile":
+                            result["activePermissionProfile"]["id"] = ":danger-full-access"
+                    if op != "thread/read":
+                        return
+                    row = result["thread"]
+                    if tid == "child":
+                        if case == "project":
+                            row["projectId"] = "other"
+                        if case == "user":
+                            row["turns"][0]["items"][0]["content"][0]["text"] = "Changed"
+                        if case == "answer":
+                            row["turns"][0]["items"][1]["text"] = "Changed"
+                    elif self.calls.count((op, tid)) == 2:
+                        if case == "source":
+                            row["turns"][0]["id"] = "different"
+                        if case == "updated":
+                            row["updatedAt"] += 1
+
+                self.step = change
+                with self.assertRaises(native.Rejected):
+                    self.fork()
+                self.assertEqual(self.calls.count(("thread/fork", "thread")), 1)
+                self.writer.close.assert_called_once()
+
+    def test_busy_after_fork_never_becomes_a_retryable_conflict(self):
+        for operation in ("thread/fork", "thread/queue/list", "thread/name/set", "thread/read"):
+            with self.subTest(operation=operation):
+                self.target()
+
+                def busy(op, tid, result):
+                    if (op == operation and ("thread/fork", "thread") in self.calls
+                            and (op != "thread/read" or tid == "thread")):
+                        raise native.Busy()
+
+                self.step = busy
+                with self.assertRaises(native.Rejected) as caught:
+                    self.fork()
+                self.assertNotIsInstance(caught.exception, native.Busy)
+                self.assertEqual(self.calls.count(("thread/fork", "thread")), 1)
+
+    def active(self):
+        self.writer.proc = Mock()
+        self.writer.proc.poll.return_value = None
+        self.writer.resumed = "thread"
+        self.writer.turn = "running"
+        self.client.writers["thread"] = self.writer
+        self.old["status"] = dict(type="active")
+        self.payload = [dict(type="text", text="【Codex补充】Add detail", text_elements=[])]
+
+    def steer(self, turn="running"):
+        return self.client.steer_channel(self.member, self.c, self.payload, "fresh", turn)
+
+    def test_only_current_owner_turn_can_accept_the_note_once(self):
+        self.active()
+        with self.assertRaises(native.Busy):
+            self.steer("earlier")
+        with self.assertRaises(native.Rejected):
+            self.client.steer_channel(self.member, self.c, [dict(type="text", text="other")], "fresh", "running")
+        self.assertEqual(self.steer(), ("running", "插话"))
+        self.writer.call.assert_called_with("turn/steer", threadId="thread", expectedTurnId="running",
+                                            clientUserMessageId="fresh", input=self.payload)
+        with self.assertRaises(native.Unknown):
+            self.steer()
+        self.assertEqual(self.calls.count(("turn/steer", "thread")), 1)
+        self.client._connect.assert_not_called()
+
+    def test_steer_refuses_guest_closed_wrong_or_expired_writer(self):
+        for case in ("guest", "closed", "resumed", "completed", "idle", "during-read", "help"):
+            with self.subTest(case=case):
+                self.target(guest=case == "guest")
+                self.active()
+                if case == "closed":
+                    self.writer.proc.poll.return_value = 1
+                elif case == "resumed":
+                    self.writer.resumed = "other"
+                elif case == "completed":
+                    self.writer.completed = "running"
+                elif case == "idle":
+                    self.old["status"]["type"] = "idle"
+                elif case == "during-read":
+                    self.step = lambda *_: setattr(self.writer, "turn", "later")
+                elif case == "help":
+                    self.writer.collaboration = (self.writer.proc, "other", "running")
+                with self.assertRaises(native.Rejected):
+                    self.steer()
+                self.assertNotIn(("turn/steer", "thread"), self.calls)
+                self.client._connect.assert_not_called()
+
+    def test_queue_recovery_only_resumes_one_exact_item(self):
+        data = [dict(type="text", text="【web】hello", text_elements=[])]
+        item = dict(id="id", clientUserMessageId="client", input=data)
+        args = self.member, self.c, "id", "client", data
+        reader = self.client.reader
+        reader.read = Mock(return_value=self.old)
+        reader.rows = Mock()
+        self.writer.resume = Mock()
+        for items in ([], [item, item], [dict(item, id="wrong")], [dict(item, input=[])],
+                      [dict(item, clientUserMessageId="another")]):
+            reader.rows.return_value = items
+            self.client.resume_queued(*args)
+        reader.rows.return_value = [item]
+        self.old["turns"][0].update(status="interrupted", completedAt=None)
+        self.client.resume_queued(*args)
+        self.client._connect.assert_not_called()
+        self.old["turns"][0].update(status="completed", completedAt=8)
+        self.writer.resume.side_effect = native.OtherWriter("thread/resume")
+        with self.assertRaises(native.OtherWriter):
+            self.client.resume_queued(*args)
+        self.assertFalse(self.client.writers)
+        self.writer.resume.side_effect = None
+        with patch("native.threading.Thread") as watcher:
+            self.client.resume_queued(*args)
+            self.client.resume_queued(*args)
+        watcher.return_value.start.assert_called_once()
+        self.assertEqual(self.writer.pending_client, "client")
+        self.assertEqual(self.writer.resume.call_count, 2)
+        self.writer.call.assert_not_called()
+        self.client._enqueue.assert_not_called()
+
+    def test_steer_receipt_mismatch_is_never_replayed(self):
+        for field in ("turnId", "threadId", "clientUserMessageId"):
+            with self.subTest(field=field):
+                self.target()
+                self.active()
+
+                def mismatch(op, tid, result):
+                    if op == "turn/steer":
+                        result[field] = "other"
+
+                self.step = mismatch
+                for _ in range(2):
+                    with self.assertRaises(native.Unknown):
+                        self.steer()
+                self.assertEqual(self.calls.count(("turn/steer", "thread")), 1)
 
 
 if __name__ == "__main__":

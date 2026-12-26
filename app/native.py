@@ -1553,7 +1553,8 @@ class Native:
         jobs = list(jobs)
         if not jobs or any(
             not isinstance(j.get("turn"), str) or not j["turn"]
-            or j.get("thread", tid) != tid for j in jobs
+            or j.get("thread", c.get("continuedFrom", tid)) != c.get("continuedFrom", tid)
+            or j.get("executionThread", j.get("thread", tid)) != tid for j in jobs
         ):
             return self.read(c)["turns"]
         ids = {j["turn"] for j in jobs}
@@ -1723,11 +1724,53 @@ class Native:
             return matches[0]
         return None
 
+    def resume_queued(self, m, c, queue_id, client, expected):
+        """Let Codex drain its own pending item when the desktop releases it.
+
+        Never re-add, delete, or submit the payload. A successful resume can
+        start the item immediately, before the reply arrives on this pipe.
+        """
+        tid = self._collaboration_target(m, c, client)
+        if self.guest or not queue_id or not expected:
+            raise Rejected()
+        with self._gate(tid):
+            if self._live_writer(tid):
+                return
+            self._owner_queue(c)
+            queue = list(self.reader.rows("thread/queue/list", threadId=tid))
+            if (len(queue) != 1 or queue[0].get("id") != queue_id
+                    or queue[0].get("clientUserMessageId") != client
+                    or queue[0].get("input") != expected):
+                return
+            thread = self.reader.read(c)
+            if ((thread["status"] or {}).get("type") not in ("idle", "notLoaded")
+                    or any(in_progress(row) for row in thread["turns"])
+                    or find_turn(thread["turns"], dict(client=client))):
+                return
+            api = self._connect()
+            keep = False
+            try:
+                api.resume(m, c)
+                api.pending_client = client
+                keep = True
+            finally:
+                if keep:
+                    self.writers[tid] = api
+                    threading.Thread(target=self._watch, args=(dict(c), api), daemon=True).start()
+                else:
+                    api.close()
+
     def desktop_steer(self, c, title, queue_id, client_id, turn_id, expected):
         # An independent app-server cannot turn/steer a desktop-owned turn.
         # Use the desktop's own Steer action, scoped to this exact queue entry.
         # Never resume a second writer, activate a window or delete a queue item.
-        if not settings.desktop() or os.name != "nt" or not title:
+        if os.name != "nt" or not title or not expected:
+            return False
+        # Standalone projects are local bindings. A title and a thread id
+        # without the original workspace cannot identify a steer target.
+        try:
+            self.reader._scope(c)
+        except (Rejected, KeyError, TypeError, ValueError, OSError):
             return False
         self._owner_queue(c)
         t = self.reader.read(c)
@@ -1805,6 +1848,8 @@ class Native:
 
     def _enqueue(self, c, payload, client_id, *, pin_target=None):
         self._queue_target(c)
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise Rejected(tr("消息标识无效", "Invalid message id."))
         if self.guest and (
             not payload
             or any(
@@ -1817,18 +1862,25 @@ class Native:
             pin_target(self._desktop_turn(c))
         # Only an explicit writer conflict on resume gets here. Never queue after
         # an uncertain turn/start or steer, which could already have succeeded.
-        result = self.reader.call(
-            "thread/queue/add",
-            threadId=c["thread"],
-            input=payload,
-            clientUserMessageId=client_id,
-        )
-        q = result.get("queuedSubmission") or {}
-        if not q.get("id") or q.get("clientUserMessageId") != client_id:
+        try:
+            result = self.reader.call(
+                "thread/queue/add",
+                threadId=c["thread"],
+                input=payload,
+                clientUserMessageId=client_id,
+            )
+            q = result["queuedSubmission"]
+            if (not isinstance(q["id"], str) or not q["id"].strip()
+                    or q["clientUserMessageId"] != client_id
+                    or ("input" in q and q["input"] != payload)):
+                raise ValueError("Unexpected Codex queue receipt")
+            return q["id"], "已入原队列"
+        except Exception as error:
+            # Even Busy after queue/add may mean the item was accepted. Only
+            # reconcile by the original client id, never enqueue it again.
             raise Unknown(
                 tr("Codex 排队回执待核实", "Unconfirmed Codex queue receipt.")
-            )
-        return q["id"], "已入原队列"
+            ) from error
 
     def _submission_writer(self, c, *, collaboration=False):
         """Under the thread gate, close a superseded writer only on proven completion."""
@@ -1855,6 +1907,87 @@ class Native:
 
     def send(self, m, c, payload, client_id):
         return self.send_channel(m, c, payload, client_id, None)
+
+    def steer_channel(self, m, c, payload, client_id, turn_id):
+        """Steer only the exact owner turn. A stale shortcut can never start work."""
+        tid = self._collaboration_target(m, c, client_id)
+        if (self.guest or not isinstance(turn_id, str) or not turn_id or c.get("group")
+                or len(payload) != 1 or payload[0].get("type") != "text"
+                or not payload[0].get("text", "").startswith("【Codex补充】")):
+            raise Rejected()
+        with self._gate(tid):
+            writer = self._live_writer(tid)
+            if (not writer or writer.resumed != tid or writer.turn != turn_id
+                    or writer.completed == turn_id or writer.collaboration
+                    or not writer.proc or writer.proc.poll() is not None):
+                raise Busy()
+            if client_id in writer.steer_clients:
+                raise Unknown()
+            with writer.history_process(writer.proc):
+                if (writer.read(c, False)["status"]["type"] != "active"
+                        or writer.completed == turn_id or writer.turn != turn_id):
+                    raise Busy()
+                writer.steer_clients.add(client_id)
+                result = writer.call("turn/steer", threadId=tid, expectedTurnId=turn_id,
+                                     clientUserMessageId=client_id, input=payload)
+                if (not isinstance(result, dict) or result.get("turnId") != turn_id
+                        or result.get("threadId", tid) != tid
+                        or result.get("clientUserMessageId", client_id) != client_id):
+                    raise Unknown()
+                return turn_id, "插话"
+
+    def fork_idle(self, m, c, client_id):
+        """Continue a verified idle desktop lock. No business input is sent here."""
+        from dialogs import continued_name
+
+        tid = self._collaboration_target(m, c, client_id)
+        def snapshot(api, chat):
+            thread = api.read(chat)
+            api._require_idle(chat, thread)
+            turns = thread["turns"]
+            if (not isinstance(turns, list) or any(
+                    not row.get("id") or row["status"] not in ("completed", "interrupted", "failed")
+                    or in_progress(row) or not row.get("completedAt") for row in turns)):
+                raise Busy()
+            if find_turn(turns, {"client": client_id}):
+                raise Unknown()
+            return thread, [(row["id"], row["status"], row["completedAt"],
+                             [key(i["type"], i.get("clientId") or i.get("id"), i.get("content"),
+                                  i.get("text"), i.get("phase")) for i in row["items"]
+                              if i["type"] in ("userMessage", "agentMessage")]) for row in turns]
+
+        with self._gate(tid):
+            if self._live_writer(tid):
+                raise Busy()
+            with closing(self._connect()) as api:
+                args = api.config(m, c)
+                original, before = snapshot(api, c)
+                opts = dict(threadId=tid, ephemeral=False, deferGoalContinuation=True, **args)
+                if before:
+                    opts["lastTurnId"] = before[-1][0]
+                # Do not blindly retry a lost fork receipt. It cannot be used
+                # to send the user's request to an unidentified conversation.
+                try:
+                    reply = api.call("thread/fork", **opts)
+                    api.verify(reply, c)
+                    child = reply["thread"]
+                    new = child["id"]
+                    if (not isinstance(new, str) or not new.strip() or new == tid
+                            or child.get("forkedFromId") != tid or child.get("attachedToThreadId")
+                            or not same(child.get("cwd"), c["cwd"])):
+                        raise Rejected()
+                    target = dict(c, thread=new)
+                    copy, history = snapshot(api, target)
+                    if (copy.get("forkedFromId") != tid or copy.get("attachedToThreadId")
+                            or copy.get("projectId") != original.get("projectId") or history != before):
+                        raise Rejected()
+                    api.call("thread/name/set", threadId=new, name=continued_name(m["name"], new))
+                    after, latest = snapshot(api, c)
+                    if latest != before or after.get("updatedAt") != original.get("updatedAt"):
+                        raise Rejected()
+                    return new
+                except Busy as exc:
+                    raise Rejected("Continuation interrupted") from exc
 
     def send_channel(self, m, c, payload, client_id, pin_target):
         tid = c["thread"]
@@ -1976,6 +2109,15 @@ class Native:
                     raise
                 with api.history_process():
                     return self._idle_handoff(api, m, c, payload, client_id)
+            if api.resumed == tid:
+                keep = True
+                raise Unknown("Unconfirmed Codex submission") from error
+            if str(error) and str(error) != "thread/resume":
+                raise
+            if str(error) == "thread/resume":
+                on_conflict = getattr(pin_target, "on_conflict", None)
+                if callable(on_conflict):
+                    on_conflict()
             return self._enqueue(c, payload, client_id, pin_target=pin_target)
         except Rejected:
             # A post-resume check may have observed new activity. Let the

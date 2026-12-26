@@ -172,6 +172,21 @@ OWNER_FALLBACK = (
     "Only if Banzi is offline and no request has been sent, the owner chat may use available, "
     "authorized desktop thread tools with the contacts below to request and verify help.",
 )
+OWNER_STEER = (
+    "仅当班长在本成员工作目录的另一个 Codex 对话中明确说“给当前任务插话 …”时，"
+    "重新读取上述 directory.json 最新的 scope 和 steerTurn。若无 steerTurn，请说明当前没有唯一可插话的任务并停止。"
+    '用工作区编辑工具一次性新建 .banzi-help/steer-<id>.json，使用全新编号 [A-Za-z0-9_-]{12,48}，仅写 '
+    '{"scope":"原scope","turn":"原steerTurn","text":"班长的补充原文"}。仅限本人的当前任务，不转派、不发新任务、不执行管理计划、不增加授权。'
+    "等候 .banzi-help/receipt-<id>.json，仅 status=received 表示已插入。failed 表示未插入，uncertain 或无回执表示待核实，都不要重发。",
+    "Only when the owner explicitly says “Steer the current task …” in a separate Codex chat in this member’s "
+    "workspace, read the latest scope and steerTurn from the same directory.json. If steerTurn is absent, "
+    "report that no unique active task is available and stop. Use the workspace editor to create "
+    ".banzi-help/steer-<id>.json once with a fresh ID matching [A-Za-z0-9_-]{12,48}. Use only "
+    '{"scope":"original scope","turn":"original steerTurn","text":"verbatim owner update"}. '
+    "Only update the owner’s current turn. Never delegate, start a task, run a management plan or grant access. "
+    "Wait for .banzi-help/receipt-<id>.json. Only status=received confirms insertion. A failed update was not "
+    "inserted. An uncertain or missing receipt needs verification. Never resend.",
+)
 
 
 def _help_text(policy, *extra):
@@ -180,7 +195,7 @@ def _help_text(policy, *extra):
     return tuple("\n".join(lines) for lines in zip(*sections, strict=True))
 
 
-TEAM_HELP = _help_text(OWNER_POLICY, OWNER_FALLBACK)
+TEAM_HELP = _help_text(OWNER_POLICY, OWNER_STEER, OWNER_FALLBACK)
 GUEST_HELP = _help_text(GUEST_POLICY)
 
 

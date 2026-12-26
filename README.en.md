@@ -133,7 +133,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.67/Banzi-Community-0.2.0-alpha.67.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.68/Banzi-Community-0.2.0-alpha.68.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -206,6 +206,14 @@ The official standalone launcher checks [GitHub releases](https://github.com/ban
 This covers compatible updates to the web app, Feishu message handling, collaboration, planning and business tools. Installing this update mechanism for the first time or changing the database, permission boundaries, connection protocols or runtime dependencies still requires a backup after all work has finished and the service has been idle for about 30 seconds.
 
 If the new version fails its startup checks, Banzi rolls back automatically. Once the new version accepts work, Banzi keeps the current data and skips restoring the old backup. Updates, failures and rollbacks are silent. Open Settings at the top right to see the running version and the automatic update switch.
+
+### Add a follow-up while work is underway
+
+Send a follow-up in the same web chat or Feishu DM. In a group, the original sender can mention the same agent again. Different groups and senders keep separate permissions.
+
+If an idle Codex window holds the conversation lock, Banzi checks the history, queue and permissions before continuing in a branch. Keep using the same web or Feishu chat. In Codex, use the conversation marked “Continued”. The original stays available, but later edits to it do not sync to the branch.
+
+If the owner's composer is locked, open another Codex chat in the same agent workspace and say “Steer the current task. Send me the first draft first.” This works only for one verified, active owner task. A turn running in a separate desktop process may still have to finish before it can accept input.
 
 ### After updating Codex
 

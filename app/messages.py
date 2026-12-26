@@ -24,6 +24,11 @@ from settings import tr
 from team import (Team as Team, allowed, atomic, connector_member, ensure, group_origin,
                   help_scope, parent_context, request_slot, sender_name)
 
+
+class _WriterConflict(Exception):
+    """The other process rejected resume before receiving any input."""
+
+
 LEGACY_HINTS = (
     "【渠道提示】业务提问请用本轮最终答复列出问题和编号选项，等待飞书回复，不用桌面提问卡。",
     "【渠道提示】请在最终回复中列出问题及编号选项，等待飞书回复，不用桌面提问卡。",
@@ -368,6 +373,7 @@ class Collaboration:
     """A chat-local inbox. Only the dispatcher selects identities and submits turns."""
 
     NAME = re.compile(r"ask-([A-Za-z0-9_-]{12,48})\.json")
+    STEER = re.compile(r"steer-([A-Za-z0-9_-]{12,48})\.json")
     VIA = "协作"
 
     def __init__(self, dispatcher):
@@ -376,6 +382,8 @@ class Collaboration:
         self.s = dispatcher.s
         self.finished = {}
         self.directories = {}
+        self.steering = set()
+        self.owner_guides = set()
         self.updates = help_updates.FollowUps(self)
 
     @staticmethod
@@ -497,12 +505,145 @@ class Collaboration:
                 if m["id"] != source["member"] and m.get("ready") and not m.get("retired")
                 and source["uid"] + ":" + m["id"] not in t["revoked"]]
 
+    def _steer_target(self, t, c, jobs):
+        """Advertise one live owner turn, never a thread supplied by a file."""
+        if (c["uid"] != "owner" or c.get("group") or c.get("dialog")
+                or not self.enabled(t, c) or not c.get("project")):
+            return
+        active = [b for b in jobs if b["cid"] == c["cid"]
+                  and b["status"] in ("提交中", "核实中", "已提交", "插话")]
+        if not active:
+            return
+        physical = dialogs.execution(self.team, c)
+        tid = physical["thread"]
+        turn = active[0].get("turn")
+        if not isinstance(turn, str) or not turn.strip():
+            return
+        for b in active:
+            if (b["status"] not in ("已提交", "插话") or b.get("turn") != turn
+                    or b["via"] not in ("web", "飞书") or b.get("plan") or b.get("help")
+                    or b.get("dialog") or b.get("routed") is False or not b.get("client")
+                    or b.get("thread") != c["thread"] or b.get("baseThread") != c["thread"]
+                    or b.get("executionThread", b["thread"]) != tid or not self.d.valid(t, b)):
+                return
+            if b["via"] == "飞书":
+                # destination checks the local application binding and the actual
+                # sender (including extra owner identities), without any network I/O.
+                channel = getattr(self.d.check, "__self__", None)
+                destination = getattr(channel, "destination", None)
+                if (not destination or not destination(b)
+                        or b["origin"].get("person") != "owner" or "group" in b["origin"]):
+                    return
+            elif b.get("origin") is not None:
+                return
+        api = self.team.client(c)
+        writers = getattr(api, "writers", None)
+        writer = writers.get(tid) if isinstance(writers, dict) else None
+        proc = getattr(writer, "proc", None)
+        # Snapshot only. Native rechecks the writer under its own thread gate.
+        if (not proc or writer.resumed != tid or writer.turn != turn
+                or writer.completed == turn or writer.started not in (None, turn)
+                or writer.collaboration or proc.poll() is not None
+                or not callable(getattr(api, "steer_channel", None))):
+            return
+        return key("steer-v1", self.scope(c), tid, turn), physical, turn
+
+    def _steer_request(self, c, folder, ask, rid, stamp):
+        # Reserve before submission. A lost receipt, in-process update or restart
+        # can never turn the same file into a retry, queue entry or fresh turn.
+        with self.s.lock:
+            ensure(self.directory(c) == folder)
+            with allowed(folder, ask).open("rb") as stream:
+                raw = stream.read(32769)
+            ensure(0 < len(raw) == stamp[2] <= 32768 and self._directory_stamp(ask) == stamp)
+            digest = key(raw.hex())
+            prior = self.s.get(rid)
+            if prior:
+                ensure(prior["digest"] == digest)
+                return prior["status"]
+            self.s.put(rid, dict(digest=digest, status="failed"))
+            data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=deputy.unique_keys)
+            ensure(isinstance(data, dict) and set(data) == {"scope", "turn", "text"}
+                   and data["scope"] == self.scope(c))
+            text = data["text"]
+            ensure(isinstance(text, str) and text.strip() and len(text) <= 8000
+                   and "\x00" not in text and deputy.OPEN not in text and deputy.CLOSE not in text
+                   and deputy.MARKER.strip() not in text and not deputy.intent(c, text, ()))
+            t = self.team.get()
+            current = self._steer_target(t, c, self.d.batch(c["cid"], states=self.d.IN_FLIGHT))
+            ensure(current and current[0] == data["turn"])
+            _, physical, turn = current
+            api, member = self.team.client(c), self.team.member(t, c["member"])
+            client = str(uuid.uuid5(uuid.NAMESPACE_URL, rid))
+            self.s.put(rid, dict(digest=digest, status="uncertain"))
+        payload = [dict(type="text", text="【Codex补充】" + text, text_elements=[])]
+        try:
+            result = api.steer_channel(member, physical, payload, client, turn)
+            status = "received" if result == (turn, "插话") else "uncertain"
+        except (Busy, Rejected):
+            status = "failed"
+        except Exception:
+            status = "uncertain"
+        self.s.put(rid, dict(digest=digest, status=status))
+        return status
+
+    def _steer_worker(self, c, folder, requests):
+        try:
+            for ask, tag, stamp, reply in requests:
+                rid = "codex-steer:" + key(c["cid"], tag.lower())
+                try:
+                    status = self._steer_request(c, folder, ask, rid, stamp)
+                except (OSError, Rejected, ValueError, KeyError, RuntimeError):
+                    status = "failed"
+                try:
+                    with self.s.lock:
+                        if not self.enabled(self.team.get(), c) or self.directory(c) != folder:
+                            return
+                        if self._directory_stamp(ask) != stamp:
+                            continue
+                        if status == "uncertain":
+                            # A previous generation may just have confirmed it.
+                            status = self.s.get(rid)["status"]
+                        self.publish(folder, reply.name, dict(status=status))
+                        self.finished[ask] = (self.scope(c), stamp, self._directory_stamp(reply))
+                except (OSError, Rejected, ValueError, RuntimeError):
+                    continue
+        finally:
+            with self.s.lock:
+                self.steering.discard(folder)
+
+    def _scan_steers(self, c, folder):
+        # The new generation owns this helper, even on a host originally
+        # started before the owner shortcut existed. Preserve custom lines.
+        if folder not in self.owner_guides:
+            self.owner_guides.add(folder)
+            try:
+                with self.s.lock:
+                    if self.enabled(self.team.get(), c):
+                        self.team._refresh_help_guide(c, True)
+            except (OSError, Rejected, UnicodeError, RuntimeError):
+                pass
+        if folder in self.steering:
+            return
+        requests = []
+        for ask in folder.glob("steer-*.json"):
+            if match := self.STEER.fullmatch(ask.name):
+                reply = folder / ("receipt-" + match[1] + ".json")
+                stamp = self._directory_stamp(ask)
+                if stamp and self.finished.get(ask) != (self.scope(c), stamp, self._directory_stamp(reply)):
+                    requests.append((ask, match[1], stamp, reply))
+        if requests:
+            self.steering.add(folder)
+            requests.sort(key=lambda row: row[2][1])
+            threading.Thread(target=self._steer_worker, args=(c, folder, requests), daemon=True).start()
+
     def scan(self):
         t = self.team.get()
         # A new turn may have only the directory, not the sending turn's
         # context. Advertise its own request IDs without copying task text.
         open_requests = defaultdict(list)
-        for job in self.d.batch(states=self.d.IN_FLIGHT):
+        jobs = self.d.batch(states=self.d.IN_FLIGHT)
+        for job in jobs:
             if job["via"] == self.VIA and self.valid(t, job):
                 ref = job["help"]
                 open_requests[ref["scope"]].append(dict(to=ref["to"], followUpTo=ref["tag"]))
@@ -514,6 +655,12 @@ class Collaboration:
                 directory = dict(scope=self.scope(c), members=[
                     dict(name=m["name"], role=m["role"]) for m in self.roster(t, c)
                 ])
+                try:
+                    if target := self._steer_target(t, c, jobs):
+                        directory["steerTurn"] = target[0]
+                except (OSError, Rejected, ValueError, KeyError, RuntimeError):
+                    # A stale target must never prevent normal collaboration.
+                    pass
                 if requests := open_requests.get(directory["scope"]):
                     directory.update(
                         openRequests=sorted(requests, key=lambda r: r["followUpTo"]),
@@ -537,6 +684,8 @@ class Collaboration:
                         self.handle(c, folder, ask, match[1], later)
                 for ask, tag in later:
                     self.handle(c, folder, ask, tag)
+                if c["uid"] == "owner" and not c.get("group"):
+                    self._scan_steers(c, folder)
             except (OSError, Rejected, ValueError, RuntimeError):
                 # A broken or replaced workspace cannot hold up other members.
                 continue
@@ -1026,26 +1175,39 @@ class Dispatcher:
 
     def guide(self, api, c, m, b, todo, turns):
         if (
-            not settings.desktop()
-            or not b.get("queue_id")
+            not b.get("queue_id")
             or c["uid"] != "owner"
             or b["via"] not in ("飞书", "web")
             or not b.get("client")
         ):
             return
-        if (
-            not turns
-            or not in_progress(turns[-1])
-            or b.get("guideAfter", 0) > time.time()
-        ):
+        if b.get("guideAfter", 0) > time.time():
             return
         group = [x for x in todo if x.get("client") == b.get("client")]
         if not group or group[0] is not b or any(
-            x["via"] not in ("飞书", "web") or x.get("thread") != c["thread"]
+            x["via"] not in ("飞书", "web")
+            or x.get("thread") != c.get("continuedFrom", c["thread"])
+            or x.get("executionThread", x.get("thread")) != c["thread"]
             or x.get("cid") != c["cid"] for x in group
         ):
             return
         if any(x.get("queue_id") != b["queue_id"] or x.get("turn") for x in group):
+            return
+        if not turns or not in_progress(turns[-1]):
+            # A queued receipt may outlive the process that held the write
+            # lock. Re-open only a recent, exact, unconsumed owner submission.
+            if (not getattr(type(api), "resume_queued", None)
+                    or not all(x.get("queue_text") and x["created"] > time.time() - 3600
+                               and self.valid(self.team.get(), x) and self.check_access(x)
+                               for x in group)):
+                return
+            self.change(b, b["status"], guideAfter=time.time() + 8)
+            try:
+                api.resume_queued(m, c, b["queue_id"], b["client"], [
+                    dict(type="text", text=x["queue_text"], text_elements=[]) for x in group
+                ])
+            except (Rejected, Unknown, OSError):
+                pass
             return
         target = turns[-1]["id"]
         if not target or any(x.get("targetTurn", target) != target for x in group):
@@ -1390,7 +1552,62 @@ class Dispatcher:
         api = self.team.client(base)
         return self._run_batch(cid, tid, t, c, base, m, api, todo)
 
+    def _submit_channel(self, api, base, c, target, m, pending, ongoing, payload, client):
+        active = None
+
+        def pin_target(turn):
+            if active and turn != active:
+                raise Busy()
+            for job in pending:
+                job["targetTurn"] = turn
+
+        def conflict():
+            nonlocal active
+            # A different process owns this turn. Use its native queue only
+            # for a verified active target; never hand guests to an unverified
+            # writer or start a new branch while an older receipt is pending.
+            if target["uid"] == "owner":
+                active = api._desktop_turn(target)
+            if active:
+                return
+            if ongoing or any(j.get("queue_id") or j.get("turn") for j in pending):
+                raise Busy()
+            raise _WriterConflict()
+
+        pin_target.on_conflict = conflict
+        try:
+            return api.send_channel(m, target, payload, client, pin_target)
+        except _WriterConflict:
+            pass
+        try:
+            name = dialogs.codex_name(self.team, m, c)
+            successor = api.fork_idle(dict(m, name=name), target, client)
+            # Network and subprocess calls must not hold the team lock.
+            if not all(self.check_access(j) for j in pending):
+                raise Rejected()
+            with self.s.lock:
+                fresh = self.team.get()
+                ensure(fresh["chats"].get(base["cid"]) == base
+                       and fresh["members"].get(m["id"]) == m
+                       and dialogs.matches(self.team, base, c)
+                       and all(self.valid(fresh, j) for j in pending))
+                next_chat = dialogs.continue_idle(self.team, c, target, successor, pending)
+        except Busy:
+            raise
+        except Exception as exc:
+            # No turn/start, turn/steer or queue/add happened. Don't claim
+            # delivery or blindly repeat a possibly successful thread/fork.
+            raise Rejected("Unable to verify continuation") from exc
+
+        # Only one continuation attempt per submission. A second conflict is
+        # definitive non-delivery, never permission to duplicate the input.
+        def stop():
+            raise Rejected("Continuation already in use")
+        pin_target.on_conflict = stop
+        return api.send_channel(m, next_chat, payload, client, pin_target)
+
     def _run_batch(self, cid, tid, t, c, base, m, api, todo):
+        target = dialogs.execution(self.team, c)
         turns = None
         for b in todo:
             if b["status"] not in ("提交中", "核实中", "已提交", "插话"):
@@ -1399,9 +1616,9 @@ class Dispatcher:
                 active_jobs = [j for j in todo if j["status"] in ("提交中", "核实中", "已提交", "插话")]
                 recent = getattr(type(api), "delivery_turns", None)
                 if recent and all(j.get("turn") for j in active_jobs):
-                    turns = recent(api, c, active_jobs)
+                    turns = recent(api, target, active_jobs)
                 else:
-                    turns = api.read(c)["turns"]
+                    turns = api.read(target)["turns"]
             turn = find_turn(turns, b)
             if b["via"] == horse_plans.VIA and not turn:
                 # Never replay an unacknowledged start or hold up user traffic.
@@ -1423,7 +1640,7 @@ class Dispatcher:
                 if (not b.get("queue_id") and b.get("client") and not b.get("turn")
                         and (b["via"] != Collaboration.VIA or self.help.desktop_queue(c))):
                     try:
-                        queued = api.queued(c, b["client"])
+                        queued = api.queued(target, b["client"])
                     except (Rejected, Unknown, OSError):
                         queued = None
                     if queued and (b["via"] != Collaboration.VIA
@@ -1432,7 +1649,7 @@ class Dispatcher:
                 if b["status"] != "核实中":
                     self.change(b, "核实中")
                 if b["via"] != Collaboration.VIA:
-                    self.guide(api, c, m, b, todo, turns)
+                    self.guide(api, target, m, b, todo, turns)
                 continue
             if not b.get("turn") or b["status"] in ("提交中", "核实中"):
                 self.change(
@@ -1444,18 +1661,19 @@ class Dispatcher:
             active = in_progress(turn)
             if b["via"] == Collaboration.VIA:
                 self.help.updates.progress(b, turn, api, c, m, active)
+            reply = None
             if b["via"] == "飞书" and (active or turn["status"] == "completed"):
-                item = next(
-                    (
-                        i
-                        for i in reversed(turn["items"])
-                        if i["type"] == "agentMessage"
-                        and i.get("phase") != "commentary"
-                    ),
-                    None,
-                )
-                if item and is_question(item):
-                    receipt = self.relay_question(c, b, turn, todo, item)
+                # A new input supersedes both earlier questions and earlier answers.
+                # Older servers can omit the input echo or the final message phase.
+                for item in reversed(turn["items"]):
+                    if item["type"] == "userMessage":
+                        break
+                    if (item["type"] == "agentMessage" and item.get("phase") in (None, "final_answer")
+                            and (is_question(item) or content(item))):
+                        reply = item
+                        break
+                if reply and is_question(reply):
+                    receipt = self.relay_question(c, b, turn, todo, reply)
                     if not active and receipt:
                         self.change(b, receipt["state"], receipts=receipt["receipts"])
                     continue
@@ -1497,14 +1715,7 @@ class Dispatcher:
             if related and b is not related[-1]:
                 self.change(b, "完成")
                 continue
-            answer = result or next(
-                (
-                    content(i)
-                    for i in reversed(turn["items"])
-                    if i["type"] == "agentMessage" and content(i)
-                ),
-                None,
-            )
+            answer = result or (content(reply) if reply else None)
             if not answer:
                 self.change(b, "明确失败")
                 continue
@@ -1638,6 +1849,8 @@ class Dispatcher:
                     self.change(b, "提交中", client=client, submittedText=note,
                                 includedUpdates=included)
                 else:
+                    if target["thread"] != tid:
+                        b["executionThread"] = target["thread"]
                     if b["via"] == "飞书" and c["uid"] != "owner":
                         self.change(b, "提交中", client=client, requestStartNs=time.time_ns())
                         self.s.put(request_slot(c), b["id"])
@@ -1647,7 +1860,7 @@ class Dispatcher:
             if planning:
                 # Reuse the native idle-only writer. It refuses desktop handoff
                 # for any payload other than a real collaboration request.
-                tid, action = api.send_collaboration(m,c,payload,client)
+                tid, action = api.send_collaboration(m,target,payload,client)
                 if action != "已提交" or not isinstance(tid,str) or not tid.strip():
                     raise Unknown("Unconfirmed owner wake")
             elif helping:
@@ -1661,17 +1874,12 @@ class Dispatcher:
                         raise Unknown("Unconfirmed collaboration queue receipt")
                 elif action != "已提交" or not isinstance(tid, str) or not tid.strip():
                     raise Unknown("Unconfirmed collaboration")
-            elif (settings.desktop() and c["uid"] == "owner"
-                  and getattr(type(api), "send_channel", None)):
-                # Capture before queue/add. Persist with the receipt (or the
-                # unknown state) after releasing the native thread gate.
-                def pin_target(target):
-                    for job in pending:
-                        job["targetTurn"] = target
-
-                tid, action = api.send_channel(m, c, payload, client, pin_target)
+            elif getattr(type(api), "send_channel", None):
+                tid, action = self._submit_channel(
+                    api, base, c, target, m, pending, ongoing, payload, client
+                )
             else:
-                tid, action = api.send(m, c, payload, client)
+                tid, action = api.send(m, target, payload, client)
         except Busy:
             for b in pending:
                 if planning:
@@ -1742,7 +1950,7 @@ class Dispatcher:
 
     def history(self, c, *, owner_view=False):
         cfg, reader = self._history_source(c, owner_view)
-        turns = reader.read(c)["turns"]
+        turns = reader.read(dialogs.execution(self.team, c))["turns"]
         jobs = [b for b in self.batch(c["cid"]) if b.get("thread") == c["thread"]]
         return self._render(c, cfg, owner_view, turns, jobs)
 
@@ -1773,7 +1981,8 @@ class Dispatcher:
             ensure(isinstance(token, str) and (not token or re.fullmatch("[0-9a-f]{64}", token)))
         cfg, reader = self._history_source(c, owner_view)
         ensure(owner_view or dialogs.matches(self.team, cfg["chats"].get(c["cid"]),c))
-        scope = key(c["cid"], c["thread"], owner_view)
+        target = dialogs.execution(self.team, c)
+        scope = key(c["cid"], target["thread"], owner_view)
         with self.s.lock:
             cursor, revision = self._anchors.get((scope, before), (None, ""))
         probe = getattr(reader, "history_revision", None)
@@ -1788,11 +1997,11 @@ class Dispatcher:
             if prefetched:
                 # Verify ownership and fetch the first chunk on one connection.
                 # The queue stamp predates the read so a racing edit is never lost.
-                page = head(reader, c, limit=limit)
+                page = head(reader, target, limit=limit)
                 if isinstance(page, dict):
                     stamp = page.get("revision")
             elif probe:
-                stamp = probe(c)
+                stamp = probe(target)
         if isinstance(stamp, str) and stamp:
             revision = key(
                 scope, page_size, stamp, jobs_stamp, c["cid"] in cfg["revoked"],
@@ -1811,7 +2020,7 @@ class Dispatcher:
                 break
             seen.add(cursor)
             if not prefetched:
-                page = fetch(c, cursor=cursor, limit=limit)
+                page = fetch(target, cursor=cursor, limit=limit)
             prefetched = False
             if not isinstance(page, dict):
                 break
@@ -1837,7 +2046,7 @@ class Dispatcher:
                 if outside:
                     contains = getattr(type(reader), "history_contains", None)
                     ids = {b.get("turn") for b in outside}
-                    if not all(ids) or not contains or contains(reader, c, ids) is not True:
+                    if not all(ids) or not contains or contains(reader, target, ids) is not True:
                         break
                     jobs = [b for b in jobs if b.get("turn") not in ids]
             items = self._render(c, cfg, owner_view, turns, jobs, paged=True, first=not cursor)
@@ -1854,7 +2063,7 @@ class Dispatcher:
             cursor = older
 
         # Legacy servers, changed cursors and cross-page maintenance receipts.
-        turns = reader.read(c)["turns"]
+        turns = reader.read(target)["turns"]
         jobs = [b for b in self.batch(c["cid"]) if b.get("thread") == c["thread"]]
         items = self._render(c, cfg, owner_view, turns, jobs, paged=True)
         end = len(items)

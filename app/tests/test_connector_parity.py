@@ -153,7 +153,8 @@ class ConnectorParity(unittest.TestCase):
         t, home = self._clean_install()
         self.enterContext(patch("isolation.test"))
         self.enterContext(patch.object(native.Native, "create", side_effect=["direct", "room"]))
-        self.enterContext(patch.object(native.Native, "send", return_value=("turn", "已提交")))
+        for method in ("send", "send_channel"):
+            self.enterContext(patch.object(native.Native, method, return_value=("turn", "已提交")))
         binding = dict(version="one", principal="on_owner",
                        app=dict(client_id="cli_sample", user_info=dict(open_id="ou_owner")))
         mid = "1" * 32
@@ -384,7 +385,8 @@ class ConnectorParity(unittest.TestCase):
             return dict(id=c["thread"], name=create.call_args.args[0]["name"], turns=[])
 
         self.enterContext(patch.object(native.Native, "read", side_effect=read_child))
-        self.enterContext(patch.object(native.Native, "send", return_value=("first", "已提交")))
+        for method in ("send", "send_channel"):
+            self.enterContext(patch.object(native.Native, method, return_value=("first", "已提交")))
         send = self.enterContext(
             patch.object(native.Native, "send_collaboration", return_value=("second", "已提交"))
         )
@@ -479,7 +481,8 @@ class ConnectorParity(unittest.TestCase):
             return dict(id=c["thread"], name=create.call_args.args[0]["name"], turns=[])
 
         self.enterContext(patch.object(native.Native, "read", side_effect=read_child))
-        self.enterContext(patch.object(native.Native, "send", return_value=("first", "已提交")))
+        for method in ("send", "send_channel"):
+            self.enterContext(patch.object(native.Native, method, return_value=("first", "已提交")))
         send = self.enterContext(
             patch.object(native.Native, "send_collaboration", return_value=("second", "已提交"))
         )
@@ -683,3 +686,94 @@ class ConnectorParity(unittest.TestCase):
         t.save(state)
         with self.assertRaises(native.Rejected):
             sites()
+
+    def test_idle_writer_conflict_keeps_dm_and_group_delivery_separate(self):
+        import dialogs
+
+        self.enterContext(patch.dict(os.environ, BANZI_LANG="zh"))
+        self.enterContext(patch.object(native._Connection, "call", side_effect=AssertionError("live RPC")))
+        t, _, bridge, receive = self._receive_fixture()
+        dm, room = receive(1), receive(2, room=True)
+        sent = []
+
+        def transport(op, **fields):
+            if op == "access":
+                group = fields["chat"] == "oc_room"
+                return dict(ok=True, direct=not group, group=group)
+            self.assertEqual(op, "send")
+            self.assertEqual(fields["to"], "ou_sample")
+            self.assertEqual(fields.get("groupProof"), "a" * 64 if fields["chat"] == "oc_room" else None)
+            sent.append((fields["chat"], fields["message"], fields["text"]))
+            return dict(state="飞书已接受", receipt=f"om_receipt{len(sent)}")
+
+        bridge.pipes[dm["member"]].call.side_effect = transport
+        for n, base in enumerate((dm, room), 1):
+            with self.subTest(thread=base["thread"]):
+                cid, original = base["cid"], base["thread"]
+                child = f"00000000-0000-4000-8000-{n:012d}"
+                api = t.client(base)
+                turn = dict(id="current", status="inProgress", items=[])
+                requests = []
+
+                def send(m, c, payload, client, pin_target):
+                    requests.append(c["thread"])
+                    for field in ("cid", "cwd", "verifiedProfile", "project"):
+                        self.assertEqual(c[field], base[field])
+                    if c["thread"] == original:
+                        pin_target.on_conflict()
+                        self.fail("An idle conflict must be handled before queue/add")
+                    self.assertEqual(c["thread"], child)
+                    turn["items"].append(dict(type="userMessage", clientId=client, content=payload))
+                    if len(turn["items"]) == 1:
+                        # The writer accepted the input but lost its response.
+                        raise native.Unknown("missing turn/start receipt")
+                    return turn["id"], "插话"
+
+                def read(c, full=True):
+                    self.assertEqual(c["thread"], child)
+                    return dict(id=child, turns=[turn])
+
+                def recent(sender, c, jobs):
+                    self.assertIs(sender, api)
+                    return read(c)["turns"]
+
+                with (
+                    patch.object(api, "fork_idle", create=True, return_value=child) as fork,
+                    patch.object(api, "send_channel", side_effect=send),
+                    patch.object(api, "read", side_effect=read),
+                    patch.object(native.Native, "delivery_turns", autospec=True, side_effect=recent),
+                ):
+                    d = bridge.d
+                    d.pump(cid)
+                    self.assertEqual(d.batch(cid)[0]["status"], "核实中")
+                    d.pump(cid)
+                    [first] = d.batch(cid)
+                    self.assertEqual((first["status"], first.get("turn")), ("已提交", turn["id"]))
+                    self.assertEqual(first["client"], turn["items"][0]["clientId"])
+                    self.assertEqual(dialogs.execution(t, base)["thread"], child)
+                    self.assertEqual(receive(n + 2, room=base is room)["thread"], original)
+                    d.pump(cid)
+                    self.assertEqual(requests, [original, child, child])
+                    fork.assert_called_once()
+                    self.assertEqual(fork.call_args.args[-1], first["client"])
+                    jobs = d.batch(cid)
+                    self.assertCountEqual([j["status"] for j in jobs], ["已提交", "插话"])
+                    for job in jobs:
+                        self.assertEqual((job["cid"], job["thread"], job["baseThread"]),
+                                         (cid, original, original))
+                        self.assertTrue(d.valid(t.get(), job))
+                    self.assertEqual(t.get()["chats"][cid]["thread"], original)
+                    self.assertEqual(team.sender_context(t.s, t.get(), base)["message"], f"om_post{n + 2}")
+                    turn["items"].append(dict(type="agentMessage", phase="final_answer",
+                                              text=f"Answer {original}"))
+                    turn.update(status="completed", completedAt=1000)
+                    d.pump(cid)
+                    d.pump(cid)
+                    self.assertEqual({j["status"] for j in d.batch(cid)}, {"完成", "飞书已接受"})
+
+        self.assertEqual(sent, [
+            ("oc_direct", "om_post1", "收到"), ("oc_direct", "om_post3", "收到"),
+            ("oc_direct", "om_post3", "Answer direct"),
+            ("oc_room", "om_post2", "收到"), ("oc_room", "om_post4", "收到"),
+            ("oc_room", "om_post4", "Answer room"),
+        ])

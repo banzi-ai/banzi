@@ -42,6 +42,46 @@ def _binding(base):
                base.get("verifiedProfile"), base.get("cwd"), bool(base.get("group")))
 
 
+def _continuations(team, chat):
+    # Routing, permissions, files, group provenance and receipts remain keyed
+    # by the logical conversation. Only native I/O uses the verified successor.
+    if (not chat.get("member") or not chat.get("uid") or not chat.get("project")
+            or chat.get("cid") != chat["uid"] + ":" + chat["member"]):
+        return None, []
+    slot = "writer-lineage:" + key(_binding(chat), chat.get("dialog", ""))
+    chain = team.s.get(slot, [])
+    ensure(isinstance(chain, list) and all(isinstance(t, str) and t.strip() for t in chain)
+           and len(set(chain)) == len(chain) and chat["thread"] not in chain)
+    return slot, chain
+
+
+def _successor(chat, tid):
+    return dict(chat, thread=tid, continuedFrom=chat["thread"])
+
+
+def execution(team, chat):
+    _, chain = _continuations(team, chat)
+    return _successor(chat, chain[-1]) if chain else chat
+
+
+def continue_idle(team, chat, source, tid, records):
+    """Compare and advance the native head and its unsent jobs in one transaction."""
+    with team.s.lock:
+        slot, chain = _continuations(team, chat)
+        ensure(slot and execution(team, chat) == source and isinstance(tid, str) and tid.strip()
+               and tid not in chain and tid != chat["thread"])
+        ensure(records and all(b["status"] == "提交中" and b["cid"] == chat["cid"]
+                               and b["thread"] == chat["thread"] and b.get("client")
+                               and not b.get("queue_id") and not b.get("turn")
+                               and team.s.get(b["id"]) == b for b in records))
+        team.s.put_many({slot: [*chain, tid], **{
+            b["id"]: dict(b, executionThread=tid) for b in records
+        }})
+        for b in records:
+            b["executionThread"] = tid
+        return _successor(chat, tid)
+
+
 def _reservation(request):
     ensure(isinstance(request, str) and re.fullmatch(r"msg:[0-9a-f]{64}", request))
     # One reservation per request, even if the destination has since changed.
@@ -52,7 +92,8 @@ def all_chats(team, base):
     # Lifecycle operations such as archiving run *after* access was revoked.
     with team.s.lock:
         records = (_data(team, base), team.s.get(_help_slot(base), {}))
-        return [_chat(base, k, e) for data in records for k, e in data.items()]
+        chats = [_chat(base, k, e) for data in records for k, e in data.items()]
+        return chats + [_successor(c, tid) for c in chats for tid in _continuations(team, c)[1]]
 
 
 def select(team, base, ident):
@@ -93,6 +134,10 @@ def matches(team, base, c, *, include_help=False):
         return False
     try:
         ident = c.get("dialog", "")
+        if include_help and c.get("continuedFrom"):
+            # The sidebar may link the active successor only after reading
+            # back its exact logical binding. It is never a new intake target.
+            return execution(team, select(team, base, ident)) == c
         if include_help and isinstance(ident, str) and ident:
             entry = team.s.get(_help_slot(base), {}).get(ident)
             if entry:
@@ -131,6 +176,11 @@ def _name(m, ident, title):
 
 
 def codex_name(team, member, c):
+    if c.get("continuedFrom"):
+        logical = dict(c)
+        logical["thread"] = logical.pop("continuedFrom")
+        ensure(c["thread"] in _continuations(team, logical)[1])
+        return continued_name(codex_name(team, member, logical), c["thread"])
     if not c.get("dialog"):
         return member["name"]
     base = team.get()["chats"][c["cid"]]
@@ -142,7 +192,12 @@ def codex_name(team, member, c):
 
 
 def named(team, member, c):
-    return dict(member, name=codex_name(team, member, c)) if c.get("dialog") else member
+    return (dict(member, name=codex_name(team, member, c))
+            if c.get("dialog") or c.get("continuedFrom") else member)
+
+
+def continued_name(name, tid):
+    return name + tr(" · 接续 ", " · Continued ") + tid[-6:]
 
 
 def _titles(data):
@@ -302,7 +357,7 @@ class Router:
         if local and base.get("uid") == "owner":
             for item in items:
                 ident = item["key"]
-                if tid := local.link(_chat(base, ident, data[ident])):
+                if tid := local.link(execution(self.team, _chat(base, ident, data[ident]))):
                     item["codexThread"] = tid
                     item["busy"] |= tid in self.team.api.writers
         return items

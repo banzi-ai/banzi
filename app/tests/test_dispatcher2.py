@@ -1375,6 +1375,49 @@ class DispatcherTest(TestCase):
         self.assertEqual(len(set(r["token"] for r in rows)), 4)
         self.assertTrue(all(r["chat"] == "oc_A" and r["to"] == "ou_A" for r in rows))
 
+    def test_supplement_never_reuses_a_previous_final_or_progress(self):
+        c = self.receive()
+        self.pump(c)
+        turn = self.current(c)
+        turn["items"].append(dict(type="agentMessage", phase="final_answer", text="Superseded"))
+        self.receive(2, "Correction")
+        self.pump(c)
+        self.assertEqual(self.log[-1][0], "turn/steer")
+        turn["items"].extend([
+            dict(type="agentMessage", phase="progress", text="Still running"),
+            dict(type="agentMessage", phase="commentary", text="Internal"),
+        ])
+        turn.update(status="completed", completedAt=time.time())
+        self.start_dispatcher()
+        self.pump(c, 2)
+        self.assertEqual([r["text"] for r in self.sent()], ["收到", "收到"])
+        job = next(j for j in self.d.batch() if j["request"] == "om_2")
+        self.assertEqual(job["status"], "明确失败")
+
+    def test_new_input_supersedes_a_group_question_before_delivery(self):
+        c = self.group_message()
+        self.pump(c)
+        turn = self.current(c)
+        turn["items"].extend([
+            dict(type="agentMessage", phase="final_answer", delivery="async", id="old",
+                 questions=[dict(title="Old question?")]),
+            dict(type="userMessage", clientId="desktop", content=[]),
+        ])
+        with patch.object(self.d, "relay_question", wraps=self.d.relay_question) as relay:
+            self.pump(c)
+            relay.assert_not_called()
+        self.finish(c, "Current")
+        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Current"])
+
+    def test_short_reply_without_phase_or_user_echo_still_delivers(self):
+        c = self.receive()
+        self.pump(c)
+        turn = self.current(c)
+        turn.update(status="completed", completedAt=time.time(),
+                    items=[dict(type="agentMessage", text="Short reply")])
+        self.pump(c, 2)
+        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Short reply"])
+
     def test_lost_ack_and_busy_writer_do_not_duplicate_receipts(self):
         self.loss = "收到"
         self.writer.error = "busy"
