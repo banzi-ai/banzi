@@ -1,25 +1,30 @@
-"""Owner opt-in and durable, text-only delivery of autonomous plan updates."""
+"""A Horse reports from its own app, normally to its verified owner."""
 
 import re
 from datetime import datetime
 
 from banzi_inference import redact
 from native import key
-from settings import tr
+from settings import is_guest_enabled, tr
+from team import sender_name
 
-ROUTE = "plan-report-destination"
 PENDING = "pending-plan-reports"
 PREFIX = "plan-report:"
 COMMANDS = {
-    "开启计划汇报": True,
-    "关闭计划汇报": False,
-    "enable plan reports": True,
-    "disable plan reports": False,
+    "开启计划汇报": "owner",
+    "关闭计划汇报": "off",
+    "恢复计划汇报": "owner",
+    "enable plan reports": "owner",
+    "disable plan reports": "off",
 }
+REPORT = re.compile(r"(?ms)^\[banzi-report\]\s*\n(.+?)\n\[/banzi-report\]\s*$")
+
+
+def pref(mid):
+    return "horse-report-to:" + mid
 
 
 def destination(t, mid):
-    """Only the verified scanner of the selected bot can receive reports."""
     a = t["apps"].get(mid)
     c = t["chats"].get("owner:" + mid)
     m = t["members"].get(mid)
@@ -52,97 +57,188 @@ def destination(t, mid):
     return key(mid, c["thread"], a["version"], app["client_id"], owner, scanner)
 
 
-def current(t, subscription):
-    return bool(
-        subscription
-        and subscription.get("pin")
-        and destination(t, subscription["mid"]) == subscription["pin"]
-    )
+def _guest(s, t, mid, uid):
+    """Only an existing, unambiguously verified direct chat in this app."""
+    from bridge import identify
 
-
-def set_route(s, b, enabled):
-    # Caller holds the store lock. Never infer the recipient from recent chats.
-    t = s.get("team")
-    c = t["chats"].get(b["cid"])
-    o = b.get("origin") or {}
+    if not is_guest_enabled() or uid in t["owners"] or uid == "owner":
+        return
+    cid = uid + ":" + mid
+    c = t["chats"].get(cid)
+    a = t["apps"][mid]
+    who = t["people"].get(uid, {}).get(mid)
     if (
         not c
-        or c["uid"] != "owner"
-        or b.get("via") != "飞书"
-        or b.get("files")
+        or not c.get("thread")
+        or c["cid"] != cid
+        or c["uid"] != uid
+        or c["member"] != mid
+        or cid in t["revoked"]
+        or not who
+        or who == a["app"]["user_info"]["open_id"]
+    ):
+        return
+    prefix = "dialog:" + a["version"] + ":"
+    hits = []
+    for k in s.keys(prefix):
+        d = s.get(k) or {}
+        chat = d.get("chat", "")
+        message = d.get("message") or d.get("nameMessage") or ""
+        if (
+            d.get("cid") == cid
+            and d.get("from") == who
+            and k == prefix + key(chat, who)
+            and re.fullmatch(r"oc_[\w-]+", chat, re.ASCII)
+            and re.fullmatch(r"om_[\w-]+", message, re.ASCII)
+            and type(d.get("at")) is int
+            and d["at"] > 0
+            and identify(a, d) == uid
+        ):
+            hits.append(
+                dict(to=who, chat=chat, message=message, at=d["at"], thread=c["thread"])
+            )
+    if len(hits) == 1:
+        return hits[0]
+
+
+def _guest_key(uid, dm):
+    return key(uid, dm["to"], dm["thread"], dm["chat"])
+
+
+def recipient(s, t, mid):
+    """Ignore the former team-wide subscription, including its sender."""
+    pin = destination(t, mid)
+    if not pin or mid == "deputy" or t["members"][mid].get("kind") != "马":
+        return
+    choice = s.get(pref(mid), {"kind": "owner"})
+    mode = choice["kind"]
+    if mode == "owner":
+        to = t["apps"][mid]["app"]["user_info"]["open_id"]
+        return dict(kind=mode, mid=mid, to=to, selection=key("own", pin, choice))
+    if mode != "guest" or choice["pin"] != pin:
+        return
+    uid = choice["uid"]
+    dm = _guest(s, t, mid, uid)
+    if dm and _guest_key(uid, dm) == choice["chatKey"]:
+        return dict(kind=mode, mid=mid, selection=key("guest", pin, choice), **dm)
+
+
+def selection(s, t, mid):
+    return (recipient(s, t, mid) or {}).get("selection")
+
+
+def command(text):
+    text = text.strip().rstrip("。！!").strip()
+    if mode := COMMANDS.get(text.casefold()):
+        return mode, ""
+    match = (
+        re.fullmatch(
+            r"(?:以后|今后|之后|请)?\s*(?:请)?(?:把|将)?(?:我的|你的)?(?:每日|每天|今日|工作|每日工作)?计划(?:改为|改成|改)?(?:汇报给|发给|发送给|报给|转给)\s*(.{1,128})",
+            text,
+        )
+        or re.fullmatch(
+            r"(?:以后|今后|请)?(?:向|给)(.{1,128}?)汇报(?:每日|工作)?计划", text
+        )
+        or re.fullmatch(
+            r"(?:以后|今后)(?:你)?(?:的计划)?(?:都)?(?:改为|改成)?汇报给\s*(.{1,128})",
+            text,
+        )
+        or re.fullmatch(
+            r"(?:send|report) (?:my )?(?:plan reports|plans) to (.{1,128})", text, re.I
+        )
+    )
+    if not match:
+        return
+    name = match[1].strip().strip("「」“”")
+    if name.casefold() in ("班长", "我", "我本人", "owner", "me"):
+        return "owner", ""
+    return "guest", name
+
+
+def _set(s, t, base, b, mode, name):
+    mid = base["member"]
+    o = b["origin"]
+    a = t["apps"].get(mid)
+    pin = destination(t, mid)
+    if (
+        not pin
+        or base != t["chats"].get("owner:" + mid)
+        or b["cid"] != base["cid"]
         or o.get("person") != "owner"
         or not o.get("message")
         or not o.get("chat")
-        or b["id"] != "msg:" + key(c["cid"], "飞书", o["message"])
-        or b.get("baseThread", b.get("thread")) != c["thread"]
-    ):
-        return False
-    mid = c["member"]
-    pin = destination(t, mid)
-    a = t["apps"].get(mid)
-    if (
-        not pin
+        or b["id"] != "msg:" + key(base["cid"], "飞书", o["message"])
+        or b.get("baseThread", b.get("thread")) != base["thread"]
         or o.get("version") != a["version"]
         or o.get("from") != a["app"]["user_info"]["open_id"]
     ):
-        return False
-    sub = s.get(ROUTE)
-    if current(t, sub) and sub["pin"] != pin:
-        return False
-    if enabled:
-        if not current(t, sub):
-            s.put(ROUTE, dict(mid=mid, pin=pin, selection=key(pin, b["id"])))
+        return tr(
+            "未更改。请用绑定这位成员的班长账号设置。",
+            "No change. Use the account that paired this agent.",
+        )
+    if t["members"][mid].get("kind") != "马" or mid == "deputy":
+        return tr(
+            "请直接私聊要安排汇报的那匹马，发送「计划汇报给班长」或「计划汇报给姓名」。",
+            "Message the Horse directly and say “Send plans to owner” or “Send plans to NAME”.",
+        )
+    choice = dict(kind=mode, change=key(b["id"]))
+    if mode == "guest":
+        wanted = sender_name(name).casefold()
+        matches = [
+            uid
+            for uid, person in t["people"].items()
+            if wanted
+            and wanted
+            in {
+                sender_name(t.get("viewNames", {}).get(uid)).casefold(),
+                sender_name(person.get("name")).casefold(),
+            }
+        ]
+        dm = _guest(s, t, mid, matches[0]) if len(matches) == 1 else None
+        if not dm:
+            return tr(
+                "未更改收件人。请使用唯一的备注名或飞书姓名，并确认对方已和我私聊且仍有使用权限。",
+                "No change. Use a unique alias or Feishu name for a teammate with an active direct chat with me.",
+            )
+        uid = matches[0]
+        choice.update(pin=pin, uid=uid, chatKey=_guest_key(uid, dm))
+        text = tr(
+            f"以后我的计划只汇报给{name}。发送「计划汇报给班长」可恢复。",
+            f"My future plans will go only to {name}. Send “Send plans to owner” to reset.",
+        )
+    elif mode == "owner":
+        text = tr(
+            "以后我的计划直接汇报给班长。",
+            "I will report my plans directly to the owner.",
+        )
     else:
-        s.put(ROUTE, None)
-    return True
-
-
-def subscribe(store, message_id):
-    """One-time local setup after the operator verified the exact opt-in request."""
-    with store.lock:
-        b = store.get(message_id)
-        if (
-            not b
-            or b.get("id") != message_id
-            or b.get("status") != "飞书已接受"
-            or not b.get("receipts")
-        ):
-            return False
-        return set_route(store, b, True)
+        text = tr(
+            "已关闭我的飞书计划汇报，自主工作设置不变。",
+            "My Feishu plan reports are off. Autonomous work settings are unchanged.",
+        )
+    s.put(pref(mid), choice)
+    return text
 
 
 def control(d, base, b):
     if b.get("via") != "飞书" or b.get("files") or base["uid"] != "owner":
         return False
-    enabled = COMMANDS.get(b["text"].strip().lower())
-    if enabled is None:
+    parsed = command(b["text"])
+    if not parsed:
         return False
     with d.s.lock:
         if d.s.get(b["id"]) != b or b["status"] != "排队":
             return True
-        if not set_route(d.s, b, enabled):
-            text = tr(
-                "未更改。请使用原先开启汇报的飞书私聊和绑定账号。",
-                "No change. Use the original bot and its verified owner account.",
-            )
-        elif enabled:
-            text = tr(
-                "马新制定或调整的计划会汇报到这个私聊。发送「关闭计划汇报」可停止接收。",
-                "New and revised Horse plans will arrive in this direct chat. Send “disable plan reports” to stop.",
-            )
-        else:
-            text = tr(
-                "已关闭飞书计划汇报，马仍按原设置工作。",
-                "Plan reports are off. Autonomous work settings are unchanged.",
-            )
+        text = _set(d.s, d.team.get(), base, b, *parsed)
     d.dialogs._reply(base, b, text)
     return True
 
 
-def selection(s, t):
-    sub = s.get(ROUTE)
-    if current(t, sub):
-        return sub["selection"]
+def shared(body):
+    if body.count("[banzi-report]") != 1 or body.count("[/banzi-report]") != 1:
+        return ""
+    match = REPORT.search(body)
+    return match[1].strip() if match else ""
 
 
 def text_only(name, b, body, next_at):
@@ -163,8 +259,8 @@ def text_only(name, b, body, next_at):
     body = redact(re.sub(r"(?m):codex-file-citation.*$", "", body)).strip()
     if not body:
         return ""
-    if len(body) > 2000:
-        body = body[:1990].rstrip() + tr("…（详见原对话）", "… (see original chat)")
+    if len(body) > 5000:
+        body = body[:4990].rstrip() + tr("…（内容过长，已截断）", "… (truncated)")
     text = f"**{redact(name)} · {heading} · {b['day']}**\n\n{body}"
     if next_at:
         text += (
@@ -178,8 +274,20 @@ def text_only(name, b, body, next_at):
 def stage(s, t, c, b, state, body):
     """Called inside the transaction that commits a verified autonomous turn."""
     route = b.get("planRoute")
-    if not route or route != selection(s, t) or not state.get("enabled", True):
+    target = recipient(s, t, c["member"])
+    if (
+        not route
+        or not target
+        or route != target["selection"]
+        or not state.get("enabled", True)
+    ):
         return {}
+    if target["kind"] == "guest":
+        body = shared(body)
+        if not body or re.search(
+            r"(?i)BEGIN .*PRIVATE KEY|<oai-|\[banzi-|【飞书】|【渠道提示】", body
+        ):
+            return {}
     rid = PREFIX + key(b["id"], route)
     if s.get(rid):
         return {}
@@ -219,9 +327,9 @@ def send_one(bridge, rid, now):
         t = bridge.team.get()
         job = s.get(row["job"])
         c = t["chats"].get(job["cid"]) if job else None
-        sub = s.get(ROUTE)
+        sub = recipient(s, t, c["member"]) if c else None
         if (
-            not current(t, sub)
+            not sub
             or sub["selection"] != row["route"]
             or not c
             or not binding(t, c)
@@ -245,6 +353,12 @@ def send_one(bridge, rid, now):
         ):
             return
         a = t["apps"][mid]
+        pin = dict(clientId=a["app"]["client_id"], principal=a["principal"])
+        if sub["kind"] == "guest":
+            pin.update({k: sub[k] for k in ("chat", "message", "at")})
+            proof = {"planGuest": pin}
+        else:
+            proof = {"planOwner": pin}
         s.put(rid, dict(row, status="交付中"))
     status = "回执不明"
     receipt = None
@@ -252,8 +366,8 @@ def send_one(bridge, rid, now):
         r = p.call(
             "send",
             timeout=35,
-            to=a["app"]["user_info"]["open_id"],
-            planOwner=dict(clientId=a["app"]["client_id"], principal=a["principal"]),
+            to=sub["to"],
+            **proof,
             token=key(rid)[:32],
             text=row["text"],
         )

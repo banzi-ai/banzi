@@ -75,7 +75,11 @@ class HorsePlans(unittest.TestCase):
         turn["items"][-1]["text"] = (
             raw
             if raw is not None
-            else "Reviewed evidence. Next: recheck.\n[banzi-next " + value + "]"
+            else (
+                "Reviewed evidence. Target 30, remaining 10. I will test 10 today. "
+                "Based on last week, I expect 8 passes and a remaining gap of 2. "
+                "Check at 16:00 and test 4 more if needed.\n[banzi-next " + value + "]"
+            )
         )
         self.pump()
 
@@ -282,6 +286,81 @@ class HorsePlans(unittest.TestCase):
         self.tick(self.t0 + timedelta(hours=3))
         self.assertEqual(len(self.d.batch()), 1)
         self.assertFalse(hp.NEXT.fullmatch("[banzi-next 25:00]"))
+
+    def legacy(self, marker="10:00"):
+        self.tick()
+        self.pump()
+        self.answer(marker)
+        state = self.team.s.get(hp.slot(self.c))
+        state.pop("forecastDay")
+        job = self.job()
+        job.pop("forecast")
+        self.team.s.put_many({hp.slot(self.c): state, job["id"]: job})
+
+    def test_previous_plan_revised_once_preserves_existing_follow_up(self):
+        self.legacy()
+        self.tick()
+        self.assertEqual(self.job()["revision"], "refresh")
+        self.assertIn("禁止执行", self.job()["text"])
+        self.assertIn("10:00", self.job()["text"])
+        self.pump()
+        self.answer("tomorrow")
+        self.d = messages.Dispatcher(self.team)
+        self.tick()
+        self.assertEqual(len(self.d.batch()), 2)
+        self.tick(self.t0.replace(hour=10, minute=0))
+        self.assertNotIn("revision", self.job())
+        self.assertEqual(len(self.d.batch()), 3)
+
+    def test_one_repair_only_for_incomplete_plan_with_busy_and_restart(self):
+        self.legacy("blocked")
+        self.tick()
+        self.assertEqual(self.job()["revision"], "refresh")
+        self.pump()
+        self.answer(raw="I checked yesterday.\n[banzi-next tomorrow]")
+        self.tick()
+        self.assertEqual(self.job()["revision"], "repair")
+        self.assertIn("重点补充", self.job()["text"])
+        self.api.send_collaboration.side_effect = Busy()
+        with patch("messages.time.time", return_value=self.t0.timestamp()):
+            self.pump()
+        self.d = messages.Dispatcher(self.team)
+        self.api.send_collaboration.side_effect = self.api.send
+        self.tick(self.t0 + timedelta(minutes=3))
+        self.assertEqual(self.job()["revision"], "repair")
+        self.pump()
+        self.answer(raw="Not enough.\n[banzi-next tomorrow]")
+        self.tick()
+        self.assertEqual(len(self.d.batch()), 3)
+        self.assertEqual(len(self.api.read(self.c)["turns"]), 3)
+
+    def test_paused_old_plan_and_busy_user_receive_no_refresh(self):
+        self.legacy("tomorrow")
+        self.api.writers[self.c["thread"]] = True
+        self.tick()
+        self.api.writers.clear()
+        self.handle(False)
+        self.tick()
+        self.assertEqual(len(self.d.batch()), 1)
+
+    def test_forecast_not_repaired_after_manual_steer_or_if_no_goal(self):
+        self.tick()
+        self.pump()
+        self.answer(raw="暂无有效目标。\n[banzi-next blocked]")
+        self.tick()
+        self.assertEqual(len(self.d.batch()), 1)
+
+    def test_failed_revision_does_not_erase_due_check(self):
+        self.legacy()
+        self.tick()
+        self.assertEqual(self.job()["revision"], "refresh")
+        self.pump()
+        self.answer(raw="Malformed revision")
+        self.assertEqual(self.job()["status"], "明确失败")
+        self.tick(self.t0.replace(hour=10, minute=0))
+        self.assertNotIn("revision", self.job())
+        self.assertTrue(self.job()["follow"])
+        self.assertEqual(len(self.d.batch()), 3)
 
     def test_managed_owner_not_marked_done_by_template_collector(self):
         self.tick()

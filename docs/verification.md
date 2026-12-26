@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.49 | 使用本地模拟消息验证每匹马独立汇报、指定班友、计划预测、缺项重拟及保留已约定的复查。 |
 | 班子 Banzi 0.2.0-alpha.48 | 用模拟数据验证计划汇报、班长私聊身份、接收账号变更、断线恢复和回执去重。 |
 | 班子 Banzi 0.2.0-alpha.47 | 验证马在原对话复盘、执行和日内复查，以及暂停、重启去重和用户隔离。使用真实 Codex 进程与模拟回复。 |
 | 班子 Banzi 0.2.0-alpha.46 | 核验本机 Codex 的分区和项目、原对话接续、网页入口与班友隔离。Windows 上使用真实 Codex 进程和模拟回复，未验证 Mac 桌面显示。 |
@@ -63,6 +64,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.49** checks direct Horse reports, named teammate delivery, outcome forecasts and a single revision preserving the scheduled check using simulated messages.
 
 **Banzi 0.2.0-alpha.48** checks plan reports, verified owner DMs, binding changes, reconnects and duplicate prevention using local simulations.
 

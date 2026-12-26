@@ -83,7 +83,7 @@ async function verifyMedia(who,dm){
  catch{return reject('unverified')}
  return expected===dm.mediaProof?true:reject('changed');
 }
-async function visible(who,dm){
+async function visible(who,dm,guestPlanChannel){
  if(who===app.user_info.open_id){
   if((await proof())!==principal)return false;
   return hasMedia(dm)?verifyMedia(who,dm):true;
@@ -92,6 +92,15 @@ async function visible(who,dm){
  const r=await ch.rawClient.application.v6.applicationVisibility.checkWhiteBlackList({
   data:{user_ids:[who]},params:{user_id_type:'open_id'},path:{app_id:app.client_id}});
  check(r?.code===0);
+ if(guestPlanChannel){
+  // Even a directory grant cannot establish the recipient's DM. Require
+  // the same original user message on this channel for both account types.
+  const rows=r.data?.user_visibility_list;
+  if(ch!==guestPlanChannel||!Array.isArray(rows)||rows.length!==1
+     ||rows[0]?.user_id!==who||rows[0].in_black_list!==false
+     ||typeof rows[0].in_white_list!=='boolean')return false;
+  return !!await verifiedDmSender(who,dm);
+ }
  let a=r.data.user_visibility_list.find(x=>x.user_id===who);check(a);
  if(a.in_black_list===true)return false;
  if(a.in_white_list===true&&dm?.confirmedRevision===undefined)
@@ -441,23 +450,32 @@ function* messageParts(j,msg_type,value,avatarKey){
  }
  yield {...base,msg_type,content:JSON.stringify(value)};
 }
-function ownerPlanMatches(j){
- const owner=j.planOwner;
- return owner&&typeof owner==='object'&&!Array.isArray(owner)&&Object.keys(owner).length===2
-  &&owner.clientId===app.client_id&&owner.principal===principal&&j.to===app.user_info.open_id
-  &&Object.keys(j).every(k=>['id','cmd','to','planOwner','text','token'].includes(k))
+function planMatches(j,guest){
+ const field=guest?'planGuest':'planOwner',proof=j[field];
+ if(!proof||typeof proof!=='object'||Array.isArray(proof)
+    ||proof.clientId!==app.client_id||proof.principal!==principal)return false;
+ if(guest){
+  if(!allowGuests||!guestId(j.to)||Object.keys(proof).length!==5
+     ||typeof proof.chat!=='string'||!/^oc_[\w-]+$/.test(proof.chat)
+     ||typeof proof.message!=='string'||!/^om_[\w-]+$/.test(proof.message)
+     ||!Number.isSafeInteger(proof.at)||proof.at<=0)return false;
+ }else if(Object.keys(proof).length!==2||j.to!==app.user_info.open_id)return false;
+ return Object.keys(j).every(k=>['id','cmd','to',field,'text','token'].includes(k))
   &&typeof j.token==='string'&&j.token.trim()&&typeof j.text==='string'&&j.text.trim()
   &&j.text!=='收到'&&j.text!=='Received';
 }
 async function send(j){
- const planChannel=Object.hasOwn(j,'planOwner')?ch:null;
+ const guest=Object.hasOwn(j,'planGuest');
+ const planChannel=guest||Object.hasOwn(j,'planOwner')?ch:null;
  check(await proof()===principal);
  check(/^ou_[\w-]+$/.test(j.to));
  const stopped=()=>({state:'已停止',...(j.mediaIssue?{mediaIssue:j.mediaIssue}:{})});
- // A plan is a new Markdown DM to the verified scanner. Guest visibility
- // and the most recent conversation must never determine the recipient.
- if(planChannel&&(ch!==planChannel||!ownerPlanMatches(j)))return stopped();
- if(await visible(j.to,j)!==true){
+ // Historical DM fields are evidence only. The new post always targets
+ // the pinned open_id, never the message used to prove the recipient.
+ if(planChannel&&(ch!==planChannel||!planMatches(j,guest)))return stopped();
+ const allowed=()=>guest?visible(j.to,j.planGuest,planChannel):visible(j.to,j);
+ if(await allowed()!==true){
+  if(guest)return stopped();
   if(hasMedia(j))return stopped();
   throw Error('unverified');
  }
@@ -491,7 +509,7 @@ async function send(j){
  const reply=!!j.message;
  let receipt;
  for(const data of messageParts(j,msg_type,value,avatarKey)){
-  if(receipt&&((await proof())!==principal||await visible(j.to,j)!==true))return stopped();
+  if(receipt&&((await proof())!==principal||!await allowed()))return stopped();
   if(planChannel&&ch!==planChannel)return stopped();
   let r;
   try{
@@ -500,7 +518,8 @@ async function send(j){
   }catch{return {state:'回执不明'}}
   if(typeof r?.code==='number'&&r.code!==0)return {state:'明确失败'};
   const id=r?.data?.message_id;
-  if(r?.code!==0||!id||reply&&r.data.chat_id&&r.data.chat_id!==j.chat)return {state:'回执不明'};
+  if(r?.code!==0||!id||reply&&r.data.chat_id&&r.data.chat_id!==j.chat
+      ||guest&&r.data.chat_id&&r.data.chat_id!==j.planGuest.chat)return {state:'回执不明'};
   receipt=id;
  }
  return {state:'飞书已接受',receipt};

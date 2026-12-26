@@ -95,7 +95,9 @@ Select an agent in Chats to review a teammate’s conversation in read-only mode
 
 Choose a Horse in **My team** to see its **Autonomous work** status and next check. This feature is on by default in live mode and uses your Codex quota. You can pause future checks without interrupting work in progress. Results appear in your original chat. Ox agents continue to work on request.
 
-**Receive plans in Feishu.** Using the account you paired with an agent, send that agent “enable plan reports” in a direct message. New and revised autonomous plans from all Horses go to that chat, with the agent’s name, date and next check when applicable. Pairing a replacement bot requires opting in again. Send “disable plan reports” in the same chat to stop receiving plans without pausing work.
+**What will today’s work achieve?** Horses work back from the deadline, estimate each action’s contribution and forecast how close they will get to the goal. They explain their assumptions, propose ways to close the gap and compare actual results with the forecast at the next review.
+
+**Receive plans in Feishu.** Each Horse reports from its own bot to the owner account used for pairing. From that account, message the Horse “Send plans to Alex” to redirect its plans to a teammate. Use a unique alias or Feishu name for someone with a verified direct chat with that Horse. Say “Send plans to owner” to switch back or “Disable plan reports” to stop receiving updates from this Horse without pausing its work.
 
 When you use your local Codex login, Banzi checks your owner chats on startup and after a chat is created. On supported Codex versions, it assigns the Banzi section and the Owner project, preserving existing custom groups. If a chat is missing from the sidebar, select your own conversation in the Banzi web app and click **↗ Open in Codex**. This shortcut appears only for your verified local chats.
 
@@ -124,7 +126,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.48/Banzi-Community-0.2.0-alpha.48.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.49/Banzi-Community-0.2.0-alpha.49.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
