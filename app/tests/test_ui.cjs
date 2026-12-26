@@ -76,6 +76,7 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
         case '/api/login':signedIn=true;return {token:'fake-token'};
         case '/api/members':return {role,demo,links,rows,guests,skills,skillHints,models,avatars,...members?.()};
         case '/api/conversations':return typeof conversations==='function'?conversations(args,signal):{items:conversations||[{key:'',mine:true,name:'班长',state:''}]};
+        case '/api/view-name':conversations.find(x=>x.key===args.conversation).alias=args.name;return {};
         case '/api/history':return historyPage?historyPage(args,signal):{items:history?history(args):[{mine:true,text:'保存',state:'排队',files:[]}]};
         case '/api/auto-update':return autoUpdate(args);
         case '/api/summary':return summary?summary(args):{users:[{name:'班长',key:'owner'}],items:[{date:'2026-01-01',kind:'任务',member:'deputy',text:'保存'}]};
@@ -1126,7 +1127,7 @@ test('slow requests coalesce across focus and timers without blocking a new conv
   assert.equal(bubbles(log)[0].textContent,'row 0');
   await tick(2800);events.visibilitychange();await tick(2800);
   assert.equal(pending.length,1);
-  await work.button('Taylor').click();
+  await chooseConversation(work,'a');
   assert.equal(bubbles(log)[0].textContent,'row 60');
   await tick(2800);
   assert.equal(calls.filter(([path,x])=>path==='/api/history'&&x.conversation==='a').length,2);
@@ -1203,77 +1204,131 @@ test('returning to a chat reuses only that member’s latest page and verifies i
   assert.equal(bubbles(log()).at(-1).textContent,'row 61')
 });
 
-test('chat and person controls share the header, with a localized new-chat icon distinct from upload',async()=>{
+function conversationMenu(work){
+  const picker=work.querySelector('.conversation-picker');
+  const options=picker.children.filter(item=>item.tag==='select');
+  assert.equal(options.length,1);
+  return options[0]
+}
+async function chooseConversation(work,key){
+  const menu=conversationMenu(work);
+  assert.ok(menu.children.some(o=>o.value===key),'Missing choice '+key);
+  menu.value=key;await menu.onchange();await flush()
+}
+test('one localized conversation picker replaces chat controls, leaving only the upload plus',async()=>{
   const conversations=[{key:'',mine:true,name:'Owner',dialogs:[{key:'',title:'Main'}]},
     {key:'friend',name:'Alex',dialogs:[{key:'',title:'View only'}]}];
-  const {nodes:n,rows,tick}=await fixture({conversations});
+  const {nodes:n,rows,tick,calls}=await fixture({conversations});
   await n['#sign'].click();
+  assert.equal(calls.find(([url])=>url==='/api/conversations')[1].includeDialogs,false);
   const work=n['#work'];
-  function check(newLabel,attachLabel){
-    const header=work.querySelector('.chat-head'),switches=header.querySelector('.chat-switches');
-    assert.ok(switches);
-    const people=switches.querySelector('.conversation-picker'),dialogs=switches.querySelector('.dialog-bar');
-    assert.ok(switches.children.includes(people)&&switches.children.includes(dialogs));
-    assert.ok(people.button('Alex'));
-    assert.equal(dialogs.hidden,false);
-    assert.equal(dialogs.querySelector('.dialog-list').value,'');
-    const create=dialogs.querySelector('.new-dialog'),attach=work.querySelector('.composer').querySelector('.add');
-    for(const [button,label] of [[create,newLabel],[attach,attachLabel]]){
-      assert.equal(button.textContent,'＋');
-      assert.equal(button.getAttribute('aria-label'),label);
-      assert.equal(button.title,label)
+  function check(label,menuLabel,attachLabel){
+    const header=work.querySelector('.chat-head'),picker=header.querySelector('.conversation-picker');
+    assert.ok(!picker.hidden);
+    assert.deepEqual(picker.children.map(node=>node.tag),['small','select']);
+    assert.equal(picker.children[0].textContent,label);
+    const menu=conversationMenu(work);
+    assert.equal(menu.getAttribute('aria-label'),menuLabel);
+    assert.deepEqual(menu.children.map(x=>x.value),['','friend']);
+    assert.equal(menu.children[1].textContent,'Alex');
+    assert.equal(header.all().filter(x=>x.tag==='select').length,1);
+    for(const cls of ['user-tabs','dialog-bar','dialog-list','new-dialog','open-codex']){
+      assert.equal(header.querySelector('.'+cls),undefined)
     }
-    assert.deepEqual(work.all().filter(x=>x.tag==='button'&&x.textContent==='＋'),[create,attach])
+    const attach=work.querySelector('.composer').querySelector('.add');
+    assert.equal(attach.getAttribute('aria-label'),attachLabel);
+    assert.equal(attach.title,attachLabel);
+    assert.deepEqual(work.all().filter(x=>x.tag==='button'&&x.textContent==='＋'),[attach])
   }
-  check('新建对话','添加图片、视频或文件');
+  check('会话对象','切换会话对象','添加图片、视频或文件');
   await n['#language'].click();
-  check('New chat','Attach images, videos or files');
+  check('Chat with','Switch conversations','Attach images, videos or files');
   rows[0].role='Reviewer';
   await tick(15000);
   assert.ok(work.querySelector('.chat-head').all().some(el=>el.textContent.includes('Reviewer')));
-  check('New chat','Attach images, videos or files')
+  check('Chat with','Switch conversations','Attach images, videos or files')
 });
 
-test('a pending new chat keeps the compact icon and restores its controls after failure',async()=>{
-  const {nodes:n,c}=await fixture({conversations:[{key:'',mine:true,name:'Owner',dialogs:[{key:'',title:'Main'}]}]});
+test('one owner needs no picker, even with legacy conversations, until the roster gains another person',async()=>{
+  const conversations=[{key:'',mine:true,name:'班长',dialogs:[{key:'',title:'Original'},{key:'child',title:'Hidden'}]}];
+  const {nodes:n,tick}=await fixture({conversations});
   await n['#sign'].click();
-  const create=n['#work'].querySelector('.new-dialog'),fetch=c.fetch;
-  let release;
-  const pending=new Promise(resolve=>release=resolve);
-  c.fetch=async(url,opts)=>{
-    if(url==='/api/new-dialog'){await pending;throw Error('Offline')}
-    return fetch(url,opts)
-  };
-  const running=create.click();
-  assert.ok(create.disabled);
-  assert.equal(create.getAttribute('aria-busy'),'true');
-  assert.equal(create.textContent,'＋');
-  await n['#language'].click();
-  assert.equal(create.getAttribute('aria-label'),'Creating…');
-  assert.equal(create.textContent,'＋');
-  release();await running;
-  assert.equal(create.disabled,false);
-  assert.equal(create.getAttribute('aria-busy'),undefined);
-  assert.equal(create.getAttribute('aria-label'),'New chat');
-  assert.equal(create.title,'New chat');
-  assert.equal(create.textContent,'＋')
+  const work=n['#work'],picker=work.querySelector('.conversation-picker');
+  assert.ok(picker.hidden);
+  assert.ok(!work.querySelector('.composer').hidden);
+  conversations.push({key:'a',name:'Alex'});
+  await tick(15000);
+  assert.equal(picker.hidden,false);
+  assert.deepEqual(conversationMenu(work).children.map(o=>o.value),['','a']);
+  conversations.pop();await tick(15000);
+  assert.ok(picker.hidden);
+  assert.equal(work.querySelector('.new-dialog'),undefined)
 });
 
-test('separate web dialogs isolate drafts, file uploads, post targets and read-only dialogs',async()=>{
-  const key='d'.repeat(32),guest='e'.repeat(32);
-  const dialogs=[{key:'',title:'Main'}];
-  const conversations=[{key:'',mine:true,name:'Owner',dialogs},
-    {key:'friend',name:'Alex',dialogs:[{key:'',title:'Main'},{key:guest,title:'Guest only'}]}];
+test('many long names preserve identity, status, localized group labels and alias updates',async()=>{
+  const name='Long friendly project name '.repeat(4).trim();
+  const conversations=[{key:'',mine:true,name:'班长'},
+    {key:'a',name:'Original',alias:name,state:'排队'},
+    {key:'b',name, state:'飞书已接受'},
+    {key:'c',name:'Alternate'},
+    {key:'d',name:'Taylor'},
+    {key:'room',name:'群聊 · '+name,group:true}];
+  const {nodes:n,calls,tick}=await fixture({conversations});
+  await n['#sign'].click();
+  const work=n['#work'],labels=()=>conversationMenu(work).children.map(o=>o.textContent);
+  assert.deepEqual(labels(),['班长（我）',name+' · 1 · 排队',name+' · 2 · 飞书已接受','Alternate','Taylor','群聊 · '+name]);
+  await chooseConversation(work,'a');
+  assert.equal(calls.filter(([url])=>url==='/api/history').at(-1)[1].conversation,'a');
+  await work.querySelector('.edit-alias').click();
+  const field=n['#dialog'].all().find(x=>x.tag==='input');
+  assert.equal(field.value,name);
+  field.value='  Alex  ';
+  await n['#dialog'].button('保存').click();
+  assert.deepEqual(calls.find(([url])=>url==='/api/view-name')[1],{mid:'deputy',conversation:'a',name:'Alex'});
+  assert.equal(labels()[1],'Alex · 排队');
+  await n['#language'].click();
+  assert.equal(labels()[1],'Alex · Queued');
+  assert.equal(labels().at(-1),'Group · '+name);
+  conversations[1].alias='Alex 2';
+  await tick(15000);
+  assert.equal(conversationMenu(work).value,'a');
+  assert.deepEqual(labels().slice(1,3),['Alex 2 · Queued',name+' · Accepted by Feishu']);
+  assert.ok(work.querySelector('.reading').all().some(x=>x.textContent.includes('Alex 2')));
+  assert.equal(work.querySelector('.composer').hidden,true)
+});
+
+test('legacy thread changes leave the picker intact and a removed guest cannot become the owner implicitly',async()=>{
+  const guest={key:'guest',name:'Alex',dialogs:[{key:'',title:'Topic'}]};
+  const conversations=[{key:'',mine:true,name:'Owner'},guest];
+  const {nodes:n,tick,calls}=await fixture({conversations});
+  await n['#sign'].click();
+  const work=n['#work'],area=work.all().find(x=>x.tag==='textarea');
+  area.value='owner only';area.oninput();
+  await chooseConversation(work,'guest');
+  const menu=conversationMenu(work);
+  guest.dialogs[0].busy=true;await tick(15000);
+  assert.equal(conversationMenu(work),menu);
+  conversations.pop();await tick(15000);
+  assert.equal(conversationMenu(work).selectedIndex,-1);
+  assert.equal(work.querySelector('.composer').hidden,true);
+  assert.equal(work.querySelector('.edit-alias').hidden,true);
+  assert.equal(bubbles(work.querySelector('.log')).length,0);
+  await work.button('发送  ↑').click();
+  assert.ok(!calls.some(([url])=>url==='/api/post'));
+  await chooseConversation(work,'');
+  assert.equal(work.querySelector('.conversation-picker').hidden,true);
+  assert.equal(work.querySelector('.composer').hidden,false);
+  assert.equal(area.value,'owner only')
+});
+
+test('owner drafts, attachments and download requests stay on the original chat, away from guest history',async()=>{
+  const dialogs=[{key:'d'.repeat(32),title:'Other chat',busy:true},{key:'',title:'Main'}];
+  const conversations=[{key:'',mine:true,name:'Owner',dialogs},{key:'friend',name:'Alex',dialogs}];
   const {nodes:n,c,calls}=await fixture({conversations,historyPage:x=>({
-    items:[{key:'k',text:(x.conversation||'owner')+'/'+(x.dialog||'main'),files:['docs/readme.txt']}],next:'',revision:'shared'
+    items:[{key:'k',text:x.conversation||'owner',files:['docs/readme.txt']}],next:'',revision:'shared'
   })});
   const fetch=c.fetch,uploads=[],downloads=[];
   c.fetch=async(url,opts)=>{
-    if(url==='/api/new-dialog'){
-      assert.deepEqual(JSON.parse(opts.body),{mid:'deputy',conversation:''});
-      const item={key,title:'My chat',busy:true};dialogs.unshift(item);
-      return {ok:true,json:async()=>item}
-    }
     if(url==='/upload')uploads.push(opts.headers['X-Dialog']);
     if(url==='/api/file'){
       downloads.push(JSON.parse(opts.body));
@@ -1288,48 +1343,28 @@ test('separate web dialogs isolate drafts, file uploads, post targets and read-o
     return node
   };
   await n['#sign'].click();
-  const work=n['#work'];
-  const area=()=>work.all().find(el=>el.tag==='textarea');
-  const draft=t=>{area().value=t;area().oninput()};
-  const choose=async k=>{
-    const list=work.querySelector('.dialog-list');list.value=k;list.onchange();await flush()
-  };
-  const upload=async name=>{
-    const picker=work.all().find(x=>x.type==='file');
-    picker.files=[{name,type:'text/plain',size:3}];await picker.onchange();
-  };
-  draft('Main unsent');await upload('first.txt');
-  await work.querySelector('.chat-head').querySelector('.new-dialog').click();
-  assert.equal(area().value,'');
-  assert.equal(work.querySelector('.uploads').children.length,0);
-  assert.equal(work.querySelector('.dialog-list').value,key);
-  assert.equal(bubbles(work.querySelector('.log'))[0].textContent,'owner/'+key);
-  draft('Other unsent');await upload('second.txt');
+  const work=n['#work'],area=work.all().find(el=>el.tag==='textarea');
+  area.value='Main unsent';area.oninput();
+  const picker=work.all().find(x=>x.type==='file');
+  picker.files=[{name:'first.txt',type:'text/plain',size:3}];await picker.onchange();
   await work.button('↓ readme.txt').click();
-  assert.deepEqual(downloads,[{mid:'deputy',dialog:key,file:'docs/readme.txt',bucket:'交付'}]);
-  await work.button('Alex').click();
-  assert.equal(work.querySelector('.new-dialog'),undefined);
-  assert.ok(work.querySelector('.chat-head').querySelector('.dialog-list'));
+  assert.deepEqual(downloads,[{mid:'deputy',file:'docs/readme.txt',bucket:'交付'}]);
+  await chooseConversation(work,'friend');
   assert.equal(work.querySelector('.uploads').children.length,0);
-  await choose(guest);
-  assert.equal(bubbles(work.querySelector('.log'))[0].textContent,'friend/'+guest);
+  assert.equal(bubbles(work.querySelector('.log'))[0].textContent,'friend');
   assert.equal(work.button('↓ readme.txt'),undefined);
   assert.equal(work.querySelector('.composer').hidden,true);
   await work.button('回到我的会话').click();
-  assert.equal(area().value,'Other unsent');
+  assert.equal(area.value,'Main unsent');
   assert.equal(work.querySelector('.uploads').children.length,1);
-  assert.equal(work.querySelector('.dialog-list').value,key);
-  await choose('');
-  assert.equal(area().value,'Main unsent');
   await work.button('发送  ↑').click();
-  await choose(key);await work.button('发送  ↑').click();
-  const sent=calls.filter(([url])=>url==='/api/post').map(([,x])=>x);
-  assert.deepEqual(uploads,[undefined,key]);
-  assert.deepEqual(sent.map(x=>[x.text,x.dialog,x.files,x.auto]),[
-    ['Main unsent',undefined,['demo/first.txt'],undefined],['Other unsent',key,['demo/second.txt'],undefined]
+  assert.deepEqual(uploads,[undefined]);
+  assert.ok(!calls.some(([url,args])=>url==='/api/new-dialog'||'dialog' in args||'auto' in args));
+  assert.deepEqual(calls.filter(([url])=>url==='/api/post').map(([,x])=>[x.mid,x.text,x.files]),[
+    ['deputy','Main unsent',['demo/first.txt']]
   ])
 });
-test('web posts stay on the selected dialog, even with a stale auto-route response',async()=>{
+test('old auto-route responses cannot redirect subsequent web posts or restore the picker for secondary chats',async()=>{
   const key='a'.repeat(32),dialogs=[{key:'',title:'Main'}];
   const menu={items:[{key:'',mine:true,name:'Owner',dialogs}]};
   const {nodes:n,tick,calls}=await fixture({conversations:()=>menu});
@@ -1337,11 +1372,14 @@ test('web posts stay on the selected dialog, even with a stale auto-route respon
   const work=n['#work'],text=work.all().find(x=>x.tag==='textarea');
   text.value='new topic';text.oninput();await work.button('发送  ↑').click();
   const sent=calls.find(([url])=>url==='/api/post')[1];
-  assert.equal(sent.auto,undefined);
   menu.webDialog=key;menu.webRequest=sent.id;
   dialogs.unshift({key,title:'Second'});
   await tick(15000);await flush();
-  assert.equal(work.querySelector('.dialog-list').value,'');
+  assert.equal(work.querySelector('.dialog-list'),undefined);
+  text.value='another topic';text.oninput();await work.button('发送  ↑').click();
+  const posts=calls.filter(([url])=>url==='/api/post').map(([,x])=>x);
+  assert.deepEqual(posts.map(x=>x.text),['new topic','another topic']);
+  assert.ok(posts.every(x=>!('auto' in x)&&!('dialog' in x)&&!x.conversation))
 });
 test('group selector and summaries preserve the group label, separate aliases and keep a single read-only thread',async()=>{
   const dialogs=[{key:'',title:'Main'},{key:'a'.repeat(32),title:'Second'}];
@@ -1356,25 +1394,24 @@ test('group selector and summaries preserve the group label, separate aliases an
   await n['#sign'].click();
   const work=n['#work'],text=work.all().find(x=>x.tag==='textarea');
   text.value='Private draft';text.oninput();
-  await work.button('群聊 · QA').click();
+  await chooseConversation(work,'room');
   assert.equal(work.querySelector('.composer').hidden,true);
   assert.ok(work.querySelector('.reading').all().some(x=>x.textContent.includes('请在飞书群里 @')));
   assert.ok(work.all().some(x=>x.textContent==='这个群还没有聊天记录'));
-  assert.equal(work.querySelector('.dialog-bar').hidden,true);
+  assert.equal(work.querySelector('.dialog-bar'),undefined);
   assert.equal(work.querySelector('.dialog-list'),undefined);
   assert.equal(work.querySelector('.new-dialog'),undefined);
   await work.button('发送  ↑').click();
   assert.ok(!calls.some(([url])=>url==='/api/post'));
-  await work.button('群聊 · QA 02').click();
-  await work.button('QA').click();
-  assert.equal(work.querySelector('.dialog-bar').hidden,false);
+  await chooseConversation(work,'other');
+  await chooseConversation(work,'person');
+  assert.equal(work.querySelector('.dialog-bar'),undefined);
   assert.deepEqual(calls.filter(([url,args])=>url==='/api/history'&&args.conversation)
     .map(([,args])=>[args.conversation,args.dialog]),[['room',undefined],['other',undefined],['person',undefined]]);
   await work.button('回到我的会话').click();
   assert.equal(text.value,'Private draft');
   await n['#language'].click();
-  assert.ok(work.button('Group · QA'));
-  assert.ok(work.button('Group · QA 02'));
+  assert.deepEqual(conversationMenu(work).children.slice(-2).map(o=>o.textContent),['Group · QA','Group · QA 02']);
   await n.nav.children[2].click();
   assert.equal(work.querySelector('.summary-user').textContent,'Group · QA');
   assert.equal(work.querySelector('.filter').children[2].children.at(-1).textContent,'Group · QA');
@@ -1396,17 +1433,17 @@ test('delayed image previews stay in the owner draft even across a read-only con
   const work=n['#work'],uploads=work.querySelector('.uploads');
   await events.paste({clipboardData:{files:[{type:'image/png',size:100,name:'test.png'}]},preventDefault(){}});
   assert.equal(uploads.children.length,1);
-  await work.button('Alex').click();
+  await chooseConversation(work,'friend');
   ready({width:32,height:32,close(){}});await flush();
   assert.equal(uploads.children.length,0);
   await work.button('回到我的会话').click();
   assert.equal(uploads.children.length,1);
   assert.equal(uploads.children[0].children[0].tag,'canvas')
 });
-test('switching dialogs while uploading or sending cannot move the attachment or failed draft',async()=>{
+test('switching to a guest during an upload or failed post preserves the owner’s draft only',async()=>{
   for(const stage of ['upload','post']){
-    const key='d'.repeat(32), dialogs=[{key:'',title:'Main'},{key,title:'Other'}];
-    const {nodes:n,c}=await fixture({conversations:[{key:'',mine:true,name:'Owner',dialogs}]});
+    const conversations=[{key:'',mine:true,name:'Owner'},{key:'guest',name:'Guest'}];
+    const {nodes:n,c}=await fixture({conversations});
     await n['#sign'].click();
     const work=n['#work'],fetch=c.fetch;
     let complete;
@@ -1416,42 +1453,35 @@ test('switching dialogs while uploading or sending cannot move the attachment or
       if(stage==='post'&&url==='/api/post'){await pause;throw Error('Offline')}
       return fetch(url,opts)
     };
-    const choose=async k=>{
-      const list=work.querySelector('.dialog-list');list.value=k;list.onchange();await flush()
-    };
-    const area=()=>work.all().find(el=>el.tag==='textarea');
-    area().value='Main text';area().oninput();
+    const area=work.all().find(el=>el.tag==='textarea');
+    area.value='Main text';area.oninput();
     const picker=work.all().find(x=>x.type==='file');
     picker.files=[{name:'private.txt',type:'text/plain',size:3}];
     let running=picker.onchange();
     if(stage==='post'){await running;running=work.button('发送  ↑').click()}
-    await choose(key);
-    area().value='Keep me';area().oninput();
+    await chooseConversation(work,'guest');
     complete();await running;
     assert.equal(work.querySelector('.uploads').children.length,0);
-    assert.equal(area().value,'Keep me');
-    await choose('');
-    assert.equal(area().value,'Main text');
+    assert.equal(work.querySelector('.composer').hidden,true);
+    await chooseConversation(work,'');
+    assert.equal(area.value,'Main text');
     assert.equal(work.querySelector('.uploads').children.length,stage==='post'?1:0)
   }
 });
-test('an older-page reply cannot populate another dialog with matching row keys and revision',async()=>{
-  const key='d'.repeat(32), dialogs=[{key:'',title:'Main'},{key,title:'Other'}];
+test('an older guest page cannot populate a group with matching row keys and revision',async()=>{
+  const conversations=[{key:'',mine:true,name:'Owner'},{key:'guest',name:'QA'},{key:'room',group:true,name:'群聊 · QA'}];
   let resolve;
-  const {nodes:n,calls}=await fixture({conversations:[{key:'',mine:true,name:'Owner',dialogs}],
+  const {nodes:n,calls}=await fixture({conversations,
     historyPage:x=>{
       if(x.before)return new Promise(done=>resolve=done);
-      return pageOf(messages(35,x.dialog?100:0),x)
+      return pageOf(messages(35,x.conversation==='guest'?100:0),x)
     }});
   await n['#sign'].click();
   const work=n['#work'],log=()=>work.querySelector('.log');
-  const choose=async k=>{
-    const list=work.querySelector('.dialog-list');list.value=k;list.onchange();await flush()
-  };
-  await choose(key);
+  await chooseConversation(work,'guest');
   const pending=log().button('加载更早消息').click();
-  const req=calls.at(-1)[1];assert.equal(req.dialog,key);assert.ok(req.before);
-  await choose('');
+  const req=calls.at(-1)[1];assert.equal(req.conversation,'guest');assert.ok(req.before);
+  await chooseConversation(work,'room');
   resolve(pageOf(messages(35,100),req));await pending;
   assert.equal(bubbles(log()).length,16);
   assert.equal(bubbles(log()).at(-1).textContent,'row 34')
@@ -1465,10 +1495,11 @@ test('same-named guests never share cached history, and their attachments stay r
   rows[0].ownerChatKey='mine';
   await n['#sign'].click();
   const work=n['#work'],log=work.querySelector('.log');
-  await work.button('Taylor · 1').click();
-  await work.button('Taylor · 2').click();
+  assert.deepEqual(conversationMenu(work).children.slice(1).map(o=>o.textContent),['Taylor · 1','Taylor · 2']);
+  await chooseConversation(work,'a');
+  await chooseConversation(work,'b');
   assert.equal(bubbles(log).length,0);
-  await work.button('Taylor · 1').click();
+  await chooseConversation(work,'a');
   assert.equal(bubbles(log)[0].textContent,'a');
   assert.ok(!log.button('↓ demo.pdf'));
   assert.ok(work.querySelector('.composer').hidden);
@@ -1649,7 +1680,7 @@ test('a late earlier page cannot leak to a different chat, and guest attachments
   const work=n['#work'],log=work.querySelector('.log'),area=work.all().find(x=>x.tag==='textarea');
   area.value='private draft';area.oninput();
   const loading=log.button('加载更早消息').click();
-  await work.button('Taylor').click();
+  await chooseConversation(work,'a');
   assert.deepEqual(calls.filter(([url])=>url==='/api/history').at(-1)[1],{mid:'deputy',conversation:'a',pageSize:16});
   resolve({items:messages(2),next:'',revision:'old'});await loading;
   assert.equal(bubbles(log)[0].textContent,'row 126');
@@ -1742,7 +1773,7 @@ test('an owner can paste or drop once per attachment and guest history stays rea
   await composer.ondrop({dataTransfer:{types:['Files'],items:[{kind:'file',getAsFile:()=>({name:'my brief.pdf',size:12})}]},preventDefault(){}});
   assert.equal(pasted,1);
   assert.deepEqual(calls.filter(([url])=>url==='/upload').map(([,args])=>args.name),['screen.png','my brief.pdf']);
-  await work.button('Taylor · 2').click();
+  await chooseConversation(work,'b');
   assert.equal(composer.hidden,true);
   assert.ok(work.all().some(x=>x.textContent==='b'));
   assert.ok(work.all().some(x=>x.textContent==='附件 · file.txt'));

@@ -483,6 +483,10 @@ class App:
             rows = self.conversations(t, mid)
             if len(rows) > 1:
                 self.f.request_names(mid, t["apps"].get(mid))
+            # The current picker only needs people and groups. Keep the full
+            # response for older tabs that still have a thread selected.
+            if x.get("includeDialogs") is False:
+                return dict(items=[row for _, row in rows.values()])
             for base, row in rows.values():
                 if row.get("group"):
                     continue

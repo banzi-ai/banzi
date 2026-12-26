@@ -10,10 +10,8 @@ function resumeView(){
 }
 document.addEventListener('visibilitychange',resumeView);
 globalThis.addEventListener?.('focus',resumeView);
-// A draft belongs to the local owner's selected dialog, never to a teammate
-// being viewed. Keep selections and unsent files in memory in this tab only.
-const drafts=new Map(),ownerDialogs=new Map(),creatingDialogs=new Set();
-const draftKey=id=>JSON.stringify([id,ownerDialogs.get(id)||'']);
+// Only the owner can compose. Keep unsent text and files per agent in this tab.
+const drafts=new Map();
 // Only paged, server-identified chats may reuse a recent first page. Keep raw
 // rows in this logged-in tab, never DOM nodes, credentials or persistent data.
 const latestCount=16,olderCount=40,recentPages=new Map();
@@ -347,7 +345,7 @@ function hireSkills(choices=Object.values(data.skills||{}),source=()=>null){
 }
 function askDeputy(deputy){
  dialog.close();mid=deputy.id;tab=0;render();
- const draft=drafts.get(draftKey(mid)),area=draft.area;
+ const draft=drafts.get(mid),area=draft.area;
  const template=msg('我做的是【业务】，想招一位帮我【具体工作】的牛马，希望交付【成果】。请你帮我选类型、配技能。');
  const insert=()=>{
   const text=template();
@@ -611,13 +609,9 @@ async function previewImage(f,item,draw){
 }
 function chat(m,v){
  const id=m.id,log=box('log'),list=box('uploads'),area=el('textarea'),file=el('input');
- const ownerDialog=ownerDialogs.get(id)||'',dialogs=box('dialog-bar');
- let topic=ownerDialog;
- dialogs.hidden=true;
- const target=()=>topic?{dialog:topic}:{};
  // Only the owner composer has a draft. Do not persist private text to storage.
- const draft=drafts.get(draftKey(id))||{text:'',files:[]},files=draft.files;
- drafts.set(draftKey(id),draft);
+ const draft=drafts.get(id)||{text:'',files:[]},files=draft.files;
+ drafts.set(id,draft);
  area.value=draft.text;area.oninput=()=>{draft.text=area.value};
  draft.area=area;
  disposeView=()=>{
@@ -649,7 +643,7 @@ function chat(m,v){
  let ownerKey=m.ownerChatKey||'',menuRequest,loadingMenu=false;
  const controller=()=>typeof AbortController==='function'?new AbortController():null;
  const pageKey=(key=selected)=>data.role==='owner'&&(key||ownerKey)
-  ?JSON.stringify([id,key?'viewer':'owner',key||ownerKey,key?topic:ownerDialog]):'';
+  ?JSON.stringify([id,key?'viewer':'owner',key||ownerKey]):'';
  function cancelHistory(){
   pending?.controller?.abort();pending=null;
   feed?.paging?.abort()
@@ -666,83 +660,15 @@ function chat(m,v){
  }
  let entries=[{key:'',name:'班长',mine:true,state:''}];
  const label=x=>x.mine?msg('班长（我）'):()=>x.label()+(x.state?' · '+valueOfLabel(statusLabel(x.state)):'');
- // Re-mount on owner dialog changes. An in-flight upload or a failed send
- // can then only update the draft it captured, not the next composer.
- function openOwnerDialog(key){
-  if(v!==version||selected||typeof key!=='string')return;
-  ownerDialogs.set(id,key);render()
- }
- const addDialog=button('＋',async()=>{
-  if(v!==version||selected||creatingDialogs.has(id)||data.role!=='owner')return;
-  const start=generation;
-  creatingDialogs.add(id);addDialog.disabled=true;
-  addDialog.setAttribute('aria-busy','true');
-  display(addDialog,msg('正在新建…'),'aria-label');
-  let next;
-  try{
-   next=await api('new-dialog',{mid:id,conversation:''});
-   if(typeof next.key!=='string'||!next.key)throw Error('未能完成操作')
-  }finally{
-   creatingDialogs.delete(id);addDialog.disabled=false;
-   addDialog.removeAttribute('aria-busy');display(addDialog,msg('新建对话'),'aria-label')
-  }
-  if(v===version&&generation===start&&!selected)openOwnerDialog(next.key)
- },'minor new-dialog');
- display(addDialog,msg('新建对话'),'aria-label');
- display(addDialog,msg('新建对话'),'title');
- function renderDialogs(row){
-  const options=row?.group?null:row?.dialogs;
-  dialogs.hidden=!options?.length;
-  dialogs.replaceChildren();
-  if(dialogs.hidden)return;
-  const counts=new Map(),seen=new Map();
-  const titleOf=x=>x.title||msg(x.key?'新对话':'原对话')();
-  for(const x of options)counts.set(titleOf(x),(counts.get(titleOf(x))||0)+1);
-  const choices=options.map(x=>{
-   const name=titleOf(x),n=(seen.get(name)||0)+1;seen.set(name,n);
-   return [x.key,()=>titleOf(x)+(counts.get(name)>1?' · '+n:'')+
-    (x.busy?' · '+msg('正在回复…')():'')]
-  });
-  const list=select(choices,topic);list.className='dialog-list';
-  display(list,msg('切换对话'),'aria-label');
-  list.onchange=()=>{
-   if(v!==version||row.key!==selected||!options.some(x=>x.key===list.value))return;
-   if(!selected)return openOwnerDialog(list.value);
-   topic=list.value;openFeed()
-  };
-  dialogs.append(list);
-  if(selected||data.role!=='owner'||row.mine!==true)return;
-  dialogs.append(addDialog);
-  const active=options.find(x=>x.key===topic),tid=active?.codexThread;
-  if(data.demo||typeof tid!=='string'||typeof active.busy!=='boolean'||
-     !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(tid))return;
-  const hint=active.busy?msg('正在回复，请在当前网页或飞书补充。'):msg('在 Codex 打开');
-  const open=button('↗',()=>{
-   // Ignore an old menu after a user, dialog, or server binding changed.
-   if(v!==version||selected||data.role!=='owner'||active.busy||active.key!==topic||
-      !dialogs.contains(open)||(row.ownerChatKey||'')!==ownerKey)return;
-   location.assign('codex://threads/'+tid)
-  },'minor open-codex');
-  open.disabled=active.busy;
-  display(open,hint,'title');display(open,hint,'aria-label');
-  dialogs.append(open)
- }
  function menu(){
   const selectedRow=entries.find(x=>x.key===selected);
-  renderDialogs(selectedRow);
   const options=entries.map(x=>[x.key,label(x)]);
-  const tabs=box('user-tabs'),dropdown=select(options,selected);
-  tabs.setAttribute('role','group');display(tabs,msg('会话对象'),'aria-label');
+  const dropdown=select(options,selected);
   display(dropdown,msg('切换会话对象'),'aria-label');
   dropdown.onchange=()=>choose(dropdown.value);
-  for(const [k,text] of options){
-   const b=button(text,()=>choose(k));display(b,text,'title');
-   b.setAttribute('aria-pressed',String(k===selected));tabs.append(b)
-  }
   if(!selectedRow)dropdown.selectedIndex=-1;
-  selector.classList.toggle('solo',options.length===1&&selectedRow?.mine===true);
-  selector.classList.toggle('many',options.length>4||options.some(x=>valueOfLabel(x[1]).length>12));
-  selector.replaceChildren(el('small',msg('会话对象')),tabs,dropdown);
+  selector.hidden=options.length===1&&selectedRow?.mine===true;
+  selector.replaceChildren(el('small',msg('会话对象')),dropdown);
   display(note,!selectedRow?msg('当前会话已变更，请重新选择'):selectedRow.group?
    msg('只读查看 · 请在飞书群里 @{0} 继续对话',m.name):
    msg('只读查看 · {0} 与 {1} 的会话',selectedRow.label,m.name));
@@ -753,10 +679,12 @@ function chat(m,v){
   menuRequest?.abort();menuRequest=controller();loadingMenu=true;
   const epoch=++menuTime,startedOn=ownerKey;
   try{
-   const {items}=await api('conversations',{mid:id},menuRequest?.signal);
+   const {items}=await api('conversations',{mid:id,includeDialogs:false},menuRequest?.signal);
    if(v!==version||epoch!==menuTime)return;
-   if(JSON.stringify(items)===menuVersion)return;
-   menuVersion=JSON.stringify(items);
+   // Older services also return topic metadata. It must not reset an open picker.
+   const signature=JSON.stringify(items, (key,value)=>key==='dialogs'?undefined:value);
+   if(signature===menuVersion)return;
+   menuVersion=signature;
    const counts=new Map(),shown=new Map();
    // Group names include a verified group label, even for local aliases.
    const title=x=>x.group?x.name:x.alias||x.name;
@@ -768,9 +696,6 @@ function chat(m,v){
    });
    const mine=entries.find(x=>x.mine);
    if(mine?.ownerChatKey&&startedOn===ownerKey)ownerChanged(mine.ownerChatKey);
-   if(ownerDialog&&!selected&&mine?.dialogs&&!mine.dialogs.some(x=>x.key===ownerDialog)){
-    toast(msg('会话已变更，请重新选择。'));return openOwnerDialog('')
-   }
    if(!entries.some(x=>x.key===selected)){
     recentPages.delete(pageKey());
     cancelHistory();generation++;feed=null;syncing.hidden=true;log.replaceChildren(el('p',msg('会话已变更，请重新选择。'),'empty'))
@@ -783,7 +708,7 @@ function chat(m,v){
  }
  function choose(k){
   if(v!==version||selected===k||!entries.some(x=>x.key===k))return;
-  selected=k;topic=k?'':ownerDialog;
+  selected=k;
   toggleComposer();
   menu();openFeed()
  }
@@ -791,7 +716,7 @@ function chat(m,v){
  async function download(path,mine){
   if(selected||v!==version)return;
   const start=generation;
-  let b=await api('file',{mid:id,...target(),file:path,bucket:mine?'附件':'交付'});
+  let b=await api('file',{mid:id,file:path,bucket:mine?'附件':'交付'});
   if(selected||v!==version||start!==generation)return;
   let a=el('a');a.href=URL.createObjectURL(b);a.download=path.split('/').pop();a.click();setTimeout(()=>URL.revokeObjectURL(a.href),30000)
  }
@@ -868,7 +793,7 @@ function chat(m,v){
   display(part.more,msg('正在加载…'));
   try{
    const {items,next,ownerChatKey}=active.local?localPage(active.local,part.next,olderCount):
-    await api('history',{mid:id,conversation:selected,...target(),pageSize:olderCount,before:part.next},active.paging?.signal);
+    await api('history',{mid:id,conversation:selected,pageSize:olderCount,before:part.next},active.paging?.signal);
    if(v!==version||active!==feed)return;
    if(!selected&&ownerChatKey&&ownerChatKey!==ownerKey)return ownerChanged(ownerChatKey);
    // If the service rolled back during paging, let the next poll switch formats.
@@ -906,7 +831,7 @@ function chat(m,v){
   const live=()=>v===version&&request.generation===generation&&pending===request;
   const timeout=request.controller&&setTimeout(()=>request.controller.abort(),30000);
   try{
-   const query={mid:id,conversation,...target(),pageSize:latestCount};
+   const query={mid:id,conversation,pageSize:latestCount};
    if(feed?.revision)query.known=feed.revision;
    const result=await api('history',query,request.controller?.signal);
    if(!live())return;
@@ -1007,8 +932,7 @@ function chat(m,v){
     try{
      if(!f.size)throw Error('文件为空');
      previewImage(f,item,()=>{if(files.includes(item))draw()});
-     const r=await error(await fetch('/upload',{method:'POST',headers:{'X-Banzi':token,'X-Name':encodeURIComponent(item.name),'X-Member':id,
-      ...(ownerDialog?{'X-Dialog':ownerDialog}:{})},body:f}));
+     const r=await error(await fetch('/upload',{method:'POST',headers:{'X-Banzi':token,'X-Name':encodeURIComponent(item.name),'X-Member':id},body:f}));
      const result=await r.json();
      if(!currentBatch())break;
      if(!result.file)throw Error('未收到附件路径');
@@ -1053,8 +977,7 @@ function chat(m,v){
   for(const item of submitted)item.sending=true;
   draw();
   try{
-   const epoch=generation;
-   try{await api('post',{id:draft.req,mid:id,...target(),text,files:f})}
+   try{await api('post',{id:draft.req,mid:id,text,files:f})}
    catch(e){
     draft.text=text+(text&&draft.text?'\n':'')+draft.text;
     if(draft.area)draft.area.value=draft.text;
@@ -1062,7 +985,6 @@ function chat(m,v){
    }
    draft.previous=null;
    for(const item of submitted)drop(item);
-   if(v===version&&epoch===generation&&dialogs.querySelector('.open-codex'))users(true);
    draw();await update(true)
   }finally{
    draft.sending=false;
@@ -1092,7 +1014,7 @@ function chat(m,v){
  });
  const badge=el('span');
  function showProgress(){
-  const a=!selected&&!topic&&autonomyOf(m);
+  const a=!selected&&autonomyOf(m);
   badge.hidden=!a;
   badge.className=a?'chat-autonomy':'';
   display(badge,a?msg('自主推进 · {0}',autonomyLabel(a)):'');
@@ -1103,15 +1025,14 @@ function chat(m,v){
   composer.hidden=!!selected;reading.hidden=!selected;draw()
  }
  toggleComposer();
- const switches=box('chat-switches',selector,dialogs);
- const head=box('head chat-head',who(m,badge),switches);
+ const head=box('head chat-head',who(m,badge),selector);
  work.append(head,syncing,log,composer,reading);
  applyRoster=member=>{
   const changed=['name','role','kind','avatar','duty'].some(k=>member[k]!==m[k]);
   m=member;
   ownerChanged(m.ownerChatKey||'');
   if(!changed)return showProgress();
-  head.replaceChildren(who(m,badge),switches);
+  head.replaceChildren(who(m,badge),selector);
   display(area,msg('给{0}发消息…',m.name),'placeholder');
   toggleComposer();menu();
   if(feed&&!feed.head.length)log.replaceChildren(welcome())
@@ -1122,7 +1043,6 @@ function chat(m,v){
  function loop(){
   if(v!==version)return;
   update();
-  if(dialogs.querySelector('.open-codex')?.disabled)users();
   setTimeout(loop,2800)
  }
  setTimeout(loop,2800);

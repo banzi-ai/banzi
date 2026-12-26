@@ -139,15 +139,12 @@ test('autonomy is confined to live owner horse profiles and the owner’s origin
  const f=await fixture(null,null,{member:horse(),conversations,language:'en',desktop:false});
  const badge=()=>f.work.querySelector('.chat-autonomy');
  assert.equal(badge().textContent,'Autonomous work · Scheduled');
- const person=f.work.querySelector('.conversation-picker').children[2];
- person.value='x';person.onchange();await tick();
- assert.equal(badge(),undefined);
- const back=f.work.querySelector('.conversation-picker').children[2];
- back.value='';back.onchange();await tick();
- assert.ok(badge());
- const list=f.work.querySelector('.dialog-list');
- list.value='child';list.onchange();await tick();
- assert.equal(badge(),undefined)
+ for(const key of ['x','']){
+  const select=f.find('select');
+  select.value=key;select.onchange();await tick();
+  assert.equal(badge()?.textContent,key?undefined:'Autonomous work · Scheduled')
+ }
+ assert.equal(f.work.querySelector('.dialog-list'),undefined)
 });
 test('an unconfirmed pause is not reported as saved or retried on a second click',async()=>{
  let release,calls=0;
@@ -167,58 +164,32 @@ test('an unconfirmed pause is not reported as saved or retried on a second click
  assert.equal(f.work.querySelector('.autonomy-status').textContent,'Scheduled');
  assert.ok(f.notice.textContent)
 });
-const threadId=c=>[8,4,4,4,12].map(n=>c.repeat(n)).join('-');
-test('Codex shortcut follows only the current owner dialog and cannot fire from a stale menu',async()=>{
- const main=threadId('a'),child=threadId('b');
- const conversations=[
-  {key:'',name:'Owner',mine:true,ownerChatKey:'owner',dialogs:[
-   {key:'',title:'Main',busy:false,codexThread:main},
-   {key:'extra',title:'Another',busy:false,codexThread:child}
-  ]},
-  {key:'x',name:'Guest',mine:false,dialogs:[{key:'',busy:false,codexThread:threadId('c')}]}
+test('legacy Codex links, secondary threads and busy flags never add controls or open Codex',async()=>{
+ const {randomUUID}=require('node:crypto');
+ const oldDialogs=[
+  {key:'',title:'Old main',busy:false,codexThread:randomUUID()},
+  {key:'extra',title:'Other thread',busy:true,codexThread:randomUUID()}
  ];
- const f=await fixture(null,null,{desktop:false,conversations});
- const shortcut=()=>f.work.querySelector('.open-codex');
- const original=shortcut();
- assert.equal(original.attrs['aria-label'],'在 Codex 打开');
- assert.deepEqual(f.opened,[]);
- await original.onclick();
- const menu=f.work.querySelector('.dialog-list');
- menu.value='extra';menu.onchange();await tick();
- await original.onclick();
- assert.deepEqual(f.opened,['codex://threads/'+main]);
- const current=shortcut();
- await current.onclick();
- const person=f.find('select');
- person.value='x';person.onchange();await tick();
- assert.equal(shortcut(),undefined);
- await current.onclick();
- assert.deepEqual(f.opened,['codex://threads/'+main,'codex://threads/'+child]);
- assert.equal(f.posts.length,0)
-});
-test('Codex shortcut rejects missing or malformed targets and disables active chats',async()=>{
- const item={key:'',title:'Chat',busy:false};
- const conversations=[{key:'',name:'Owner',mine:true,dialogs:[item]}];
- for(const id of [undefined,threadId('g'),threadId('a')+'/else',threadId('b')+'?x',[],42]){
-  item.codexThread=id;
-  const f=await fixture(null,null,{desktop:false,conversations});
-  assert.equal(f.work.querySelector('.open-codex'),undefined)
+ const conversations=[
+  {key:'',name:'Owner',mine:true,ownerChatKey:'owner',dialogs:oldDialogs},
+  {key:'x',name:'Guest',mine:false,dialogs:oldDialogs},
+  {key:'room',name:'Group · Project',group:true}
+ ];
+ for(const desktop of [true,false]){
+  const f=await fixture(null,null,{desktop,conversations});
+  for(const key of ['x','room','']){
+   const menu=f.find('select');
+   menu.value=key;menu.onchange();await tick();
+   f.polls.shift()();await tick();
+   const head=f.work.querySelector('.chat-head');
+   assert.equal(head.all().filter(x=>x.tag==='select').length,1);
+   assert.equal(head.all().some(x=>x.tag==='button'||x.tag==='a'),false);
+   assert.equal(head.querySelector('.open-codex'),undefined);
+   assert.equal(f.find('div','composer').hidden,!!key);
+  }
+  assert.deepEqual(f.opened,[]);
+  assert.equal(f.posts.length,0)
  }
- item.codexThread=threadId('a');item.busy=true;
- const f=await fixture(null,null,{desktop:false,conversations,language:'en'});
- const busy=f.work.querySelector('.open-codex');
- assert.equal(busy.disabled,true);
- assert.match(busy.title,/Add details here or in Feishu/);
- await busy.onclick();
- conversations[0].dialogs=[{...item,busy:false}];
- f.polls.shift()();await tick();
- assert.deepEqual(f.opened,[]);
- const ready=f.work.querySelector('.open-codex');
- assert.equal(ready.disabled,false);
- assert.equal(ready.title,'Open in Codex');
- await ready.onclick();
- assert.deepEqual(f.opened,['codex://threads/'+item.codexThread]);
- assert.equal(f.posts.length,0)
 });
 test('an upgraded owner keeps the original login and can still send from the web without pairing',async()=>{
  const f=await fixture();

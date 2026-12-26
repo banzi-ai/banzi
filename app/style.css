@@ -11,7 +11,7 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .pair-dialog p{text-align:center;overflow-wrap:anywhere;margin:10px 0 0;color:var(--mute)}
 .pair-dialog .qr{display:block;width:100%;height:auto;aspect-ratio:1;object-fit:contain;border-radius:0;background:white;image-rendering:pixelated}
 @media(max-width:500px),(max-height:560px){.pair-dialog{padding:10px}.pair-dialog p{font-size:14px;margin-top:6px}}
-.chat-head,.chat-switches,.dialog-bar,.conversation-picker,.user-tabs,.reading{display:flex;align-items:center}
+.chat-head,.conversation-picker,.reading{display:flex;align-items:center}
 .chat-head,.reading{justify-content:space-between;flex:none}
 .chat-head>b,.chat-head>b small{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .autonomy-panel,.autonomy-heading{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
@@ -22,21 +22,10 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .autonomy-status,.chat-autonomy{display:inline-block;vertical-align:middle;background:var(--mint);color:var(--sea);font-weight:500;font-size:12px;padding:2px 8px;border-radius:8px}
 .chat-autonomy{margin-left:10px;max-width:16rem;overflow:hidden;text-overflow:ellipsis}
 @media(max-width:900px){.chat-autonomy{display:none}}
-.chat-switches{min-width:0;max-width:78%;gap:10px;justify-content:flex-end}
-.dialog-bar{min-width:0;gap:6px}
-.dialog-list{width:auto;max-width:17em;min-width:0;color:var(--sea);font-size:14px;font-weight:600;text-overflow:ellipsis;background:#f5f8f5;border-color:transparent;padding:7px 10px}
-.dialog-list:hover,.conversation-picker select:hover{border-color:#cde4d9}
-.new-dialog,.open-codex{flex:none;display:grid;place-items:center;width:36px;height:36px;padding:0;font-size:20px;line-height:1}
-.new-dialog:hover,.open-codex:enabled:hover{background:var(--mint)}
-.open-codex{font-size:18px}
-.conversation-picker{gap:10px;min-width:0}
+.conversation-picker{gap:10px;min-width:0;max-width:65%}
 .conversation-picker small{white-space:nowrap}
-.user-tabs{background:#f1f5f1;border-radius:12px;padding:4px;gap:2px;min-width:0}
-.user-tabs button{font-size:14px;line-height:1.6;min-width:0;max-width:15em;overflow:hidden;text-overflow:ellipsis;padding:6px 15px;color:#52665e;border-radius:9px}
-.user-tabs button[aria-pressed=true]{background:white;color:var(--sea);font-weight:600;box-shadow:0 1px 5px #2548321a}
-.conversation-picker select{display:none;max-width:14em;width:auto;background:#f6faf7;color:var(--sea);font-size:14px;font-weight:600;text-overflow:ellipsis;padding:7px 10px}
-.conversation-picker.many .user-tabs{display:none}
-.conversation-picker.many select{display:block}
+.conversation-picker select{min-width:0;width:auto;max-width:22em;color:var(--sea);font-size:14px;font-weight:600;text-overflow:ellipsis;background:#f5f8f5;border-color:transparent;padding:7px 10px;cursor:pointer}
+.conversation-picker select:hover{border-color:#cde4d9}
 .reading{padding:13px 4%;gap:12px;background:#fafcf9;border-top:1px solid var(--line);font-size:14px;color:var(--mute)}
 .reading span{overflow-wrap:anywhere;min-width:0}.reading button{flex:none}
 .viewer-label{display:flex;align-items:center;flex-wrap:wrap;gap:2px 8px;min-width:0}
@@ -63,11 +52,8 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .answer-table .align-right{text-align:right}.answer-table .align-center{text-align:center}
 .answer>:first-child{margin-top:0}.answer>:last-child{margin-bottom:0}
 @media(max-width:1020px){
- .chat-switches,.conversation-picker{gap:6px}
- .conversation-picker .user-tabs{display:none}
- .conversation-picker select{display:block}
  .conversation-picker small:not(:only-child){display:none}
- .dialog-list,.conversation-picker select{padding:7px 6px;max-width:13em}
+ .conversation-picker select{padding:7px 6px;max-width:18em}
 }
 @media(max-width:800px){
  .msg.answer{max-width:96%;padding:11px 14px}
@@ -79,10 +65,8 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 @media(max-width:500px){
  .chat-head{padding:10px 12px;gap:6px}
  .chat-head>b{font-size:16px}
- .chat-switches{max-width:calc(100% - 68px)}
- .conversation-picker.solo{display:none}
- .dialog-list,.conversation-picker select{font-size:13px;padding:7px 3px;max-width:10em}
- .dialog-bar{gap:4px}
+ .conversation-picker{max-width:59%}
+ .conversation-picker select{font-size:13px;padding:7px 4px}
 }
 .summary-panel{display:flex;flex-direction:column;overflow:hidden;padding-bottom:0}
 .summary-panel .filter{flex:none;margin:0;padding:22px 0;border-bottom:1px solid var(--line)}

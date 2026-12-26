@@ -424,6 +424,11 @@ class Dialogs(TestCase):
         people = call("conversations")["items"]
         guest = people[1]["key"]
         self.assertEqual(len(people[1]["dialogs"]), 2)
+        with patch.object(self.d.dialogs, "listing", side_effect=AssertionError):
+            picker = call("conversations", includeDialogs=False)["items"]
+        self.assertEqual(picker, [
+            {k: v for k, v in row.items() if k != "dialogs"} for row in people
+        ])
         key = call("new-dialog")["key"]
         for act in ("new-dialog", "post"):
             with self.assertRaises(Rejected):
