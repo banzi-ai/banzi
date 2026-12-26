@@ -15,6 +15,7 @@ from space_guard import require
 
 REQUEST = re.compile(r"space-request-([A-Za-z0-9_-]{12,48})\.json")
 MAX_AGE = 120
+MAX_IO_ATTEMPTS = 4
 
 
 def _stamp(path):
@@ -76,8 +77,11 @@ class Inbox:
         require(private.resolve(strict=True) == private)
         marker = private / ("space-request-" + guard.digest([scope, tag]))
         if marker.exists():
-            if result.exists():
+            try:
                 previous = _read(result)
+            except FileNotFoundError:
+                pass
+            else:
                 if previous.get("id") == tag and previous.get("status") in (
                     "ready", "failed", "uncertain"
                 ):
@@ -110,13 +114,20 @@ class Inbox:
         if not match:
             return
         stamp = _stamp(path)
-        if self.seen.get(path) == stamp:
+        previous, remaining = self.seen.get(path, (None, 0))
+        if previous != stamp:
+            remaining = MAX_IO_ATTEMPTS
+        if not remaining:
             return
         if self.gate is not None and not self.gate.enter():
             return
         try:
-            self.seen[path] = stamp
+            self.seen[path] = stamp, 0
             self._handle(cid, path, stamp, match[1])
+        except OSError:
+            # Retry a briefly locked file on later scans, never in a tight
+            # loop. Once admitted, the marker permits receipt checks only.
+            self.seen[path] = stamp, remaining - 1
         finally:
             if self.gate is not None:
                 self.gate.leave()

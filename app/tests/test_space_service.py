@@ -77,6 +77,85 @@ class SpaceServiceTests(TestCase):
         self.probe.assert_called_once_with("fake", self.name)
         self.assertEqual(self.member["space"], 8)
 
+    def test_retry_locked_mail_without_rewriting_it_respects_gate_and_stop(self):
+        with patch.object(service, "_read", side_effect=PermissionError):
+            self.send()
+        self.assertFalse(self.reply.exists())
+        self.assertFalse(list(self.private.glob("space-request-*")))
+        self.gate.closed = True
+        self.inbox.scan()
+        self.gate.closed = False
+        self.stop.is_set.return_value = True
+        self.inbox.scan()
+        self.instance.assert_not_called()
+        self.stop.is_set.return_value = False
+        self.inbox.scan()
+        self.status("ready")
+        self.assertEqual(self.gate.active, 0)
+        self.probe.assert_called_once_with("fake", self.name)
+
+    def test_retry_rechecks_owner_binding_before_admission(self):
+        with patch.object(guard, "record", side_effect=PermissionError):
+            self.send()
+        self.chat["thread"] = "different"
+        with patch.object(service, "_read", wraps=service._read) as checked:
+            self.inbox.scan()
+            checked.assert_called_once_with(self.path)
+        self.assertFalse(self.reply.exists())
+        self.assertFalse(list(self.private.glob("space-request-*")))
+        self.instance.assert_not_called()
+
+    def test_persistent_read_error_is_bounded_per_file_version(self):
+        with patch.object(service, "_read", side_effect=OSError) as read:
+            self.send()
+            for _ in range(service.MAX_IO_ATTEMPTS + 2):
+                self.inbox.scan()
+            self.assertEqual(read.call_count, service.MAX_IO_ATTEMPTS)
+        self.inbox.scan()
+        self.instance.assert_not_called()
+        self.path.write_text(json.dumps(self.request) + "\n", encoding="utf8")
+        self.inbox.scan()
+        self.status("ready")
+
+    def test_locked_final_receipt_after_creation_only_allows_uncertain(self):
+        self.probe.side_effect = [self.missing] * 3 + [self.present] * 2
+        publish = Collaboration.publish
+
+        def locked(folder, name, data):
+            if data["status"] == "ready":
+                raise PermissionError()
+            publish(folder, name, data)
+
+        with patch.object(Collaboration, "publish", side_effect=locked):
+            self.send()
+        self.status("pending")
+        self.inbox.scan()
+        self.status("uncertain")
+        service.Inbox(self.team, self.stop).scan()
+        self.assertEqual(self.probe.call_count, 5)
+        self.assertEqual(sum(len(c.args) == 3 for c in self.probe.call_args_list), 1)
+
+    def test_transient_result_read_error_preserves_final_receipt(self):
+        self.send()
+        self.status("ready")
+        fresh = service.Inbox(self.team, self.stop)
+        read = service._read
+
+        def locked(path):
+            if path == self.reply:
+                raise PermissionError()
+            return read(path)
+
+        with patch.object(Collaboration, "publish") as publish:
+            with patch.object(service, "_read", side_effect=locked):
+                fresh.scan()
+            with patch.object(service, "_read", wraps=read) as checked:
+                fresh.scan()
+                checked.assert_any_call(self.reply)
+            publish.assert_not_called()
+        self.status("ready")
+        self.probe.assert_called_once_with("fake", self.name)
+
     def test_stable_missing_restores_only_registered_name_after_gate_opens(self):
         self.probe.side_effect = [self.missing] * 3 + [self.present] * 2
         self.gate.closed = True

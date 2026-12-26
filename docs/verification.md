@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.50 | 用临时工作区检验 Windows 协作目录的访问、空间恢复请求的重试与防重复处理。 |
 | 班子 Banzi 0.2.0-alpha.49 | 使用本地模拟消息验证每匹马独立汇报、指定班友、计划预测、缺项重拟及保留已约定的复查。 |
 | 班子 Banzi 0.2.0-alpha.48 | 用模拟数据验证计划汇报、班长私聊身份、接收账号变更、断线恢复和回执去重。 |
 | 班子 Banzi 0.2.0-alpha.47 | 验证马在原对话复盘、执行和日内复查，以及暂停、重启去重和用户隔离。使用真实 Codex 进程与模拟回复。 |
@@ -64,6 +65,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.50** checks Windows workspace mailbox access and verifies that a transient read error can be retried without repeating space creation in an isolated workspace.
 
 **Banzi 0.2.0-alpha.49** checks direct Horse reports, named teammate delivery, outcome forecasts and a single revision preserving the scheduled check using simulated messages.
 

@@ -644,6 +644,42 @@ class DispatcherTest(TestCase):
                 self.assertNotIn("queue_id", job)
                 self.assertNotIn("turn", job)
 
+    def test_help_folder_uses_workspace_access_on_windows(self):
+        source = self.app.owner("deputy")
+        target = Path(source["cwd"]) / ".banzi-help"
+        self.assertFalse(target.exists())
+        mkdir = Path.mkdir
+        with patch.object(Path, "mkdir", autospec=True, side_effect=mkdir) as created:
+            self.assertEqual(self.d.help.directory(source), target)
+        if os.name == "nt":
+            created.assert_called_once_with(target, exist_ok=True)
+        else:
+            created.assert_called_once_with(target, mode=0o700, exist_ok=True)
+        with patch.object(Path, "mkdir") as created:
+            self.d.help.directory(source)
+            created.assert_not_called()
+
+    def test_cached_help_directory_recovers_without_changing_requests(self):
+        source = self.app.owner("deputy")
+        self.d.help.scan()
+        path = Path(source["cwd"]) / ".banzi-help/directory.json"
+        original = path.read_bytes()
+        note = path.with_name("reply-untouched_01.json")
+        note.write_bytes(b"{}")
+        for broken in (b"", b'{"scope":"wrong"}', None):
+            if broken is None:
+                path.unlink()
+            else:
+                path.write_bytes(broken)
+            self.d.help.scan()
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(note.read_bytes(), b"{}")
+            with patch("messages.atomic") as write:
+                self.d.help.scan()
+                self.start_dispatcher()
+                self.d.help.scan()
+                write.assert_not_called()
+
     def test_collaboration_refuses_linked_input_and_linked_output(self):
         self.helper()
         source = self.app.owner("deputy")

@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import settings
 import re
@@ -299,9 +300,22 @@ class Collaboration:
     def directory(self, c):
         folder = self.team.check_path(c) / ".banzi-help"
         if not folder.exists():
-            folder.mkdir(mode=0o700, exist_ok=True)
+            # This is a shared mailbox between the service and the workspace
+            # process. On Windows 0700 prevents inheriting the workspace ACL.
+            if os.name == "nt":
+                folder.mkdir(exist_ok=True)
+            else:
+                folder.mkdir(mode=0o700, exist_ok=True)
         ensure(folder.is_dir() and not folder.is_symlink() and folder.resolve(strict=True) == folder)
         return folder
+
+    @staticmethod
+    def _directory_stamp(path):
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            return None
+        return st.st_ino, st.st_mtime_ns, st.st_size, st.st_nlink
 
     @staticmethod
     def publish(folder, name, data):
@@ -310,7 +324,8 @@ class Collaboration:
         if path.exists():
             allowed(folder, path)
         body = json.dumps(data, ensure_ascii=False) + "\n"
-        if path.exists() and path.stat().st_size <= 256000 and path.read_bytes() == body.encode():
+        if (path.exists() and path.stat().st_size <= 256000
+                and path.read_bytes() == body.replace("\n", os.linesep).encode()):
             return
         atomic(path, body)
 
@@ -348,9 +363,10 @@ class Collaboration:
                         ),
                     )
                 path = folder / "directory.json"
-                if self.directories.get(path) != directory or not path.is_file():
+                stamp = self._directory_stamp(path)
+                if stamp is None or self.directories.get(path) != (directory, stamp):
                     self.publish(folder, path.name, directory)
-                    self.directories[path] = directory
+                    self.directories[path] = directory, self._directory_stamp(path)
                 # A correction and its parent can arrive within one scan.
                 later = []
                 for ask in sorted(folder.glob("ask-*.json"), key=lambda p: p.lstat().st_mtime_ns):
