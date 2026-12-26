@@ -15,6 +15,7 @@ from urllib.parse import unquote
 import deputy
 import dialogs
 import help_updates
+import horse_plans
 from native import Busy, GuidePending, Rejected, Unknown, find_turn, in_progress, key
 from settings import tr
 from team import Team as Team, allowed, atomic, ensure
@@ -614,6 +615,8 @@ class Dispatcher:
                 return False
         elif b["thread"] != c.get("thread"):
             return False
+        if b["via"] == horse_plans.VIA:
+            return horse_plans.valid(self.team, t, c, b)
         if b["via"] == "web":
             return c["uid"] == "owner"
         if b["via"] == Collaboration.VIA:
@@ -684,6 +687,8 @@ class Dispatcher:
                 self.change(b, "已停止")
 
     def check_access(self, b):
+        if b["via"] == horse_plans.VIA:
+            return self.valid(self.team.get(), b)
         if b["via"] == Collaboration.VIA:
             return self.help.valid(self.team.get(), b)
         if b["via"] == "web":
@@ -994,7 +999,7 @@ class Dispatcher:
                     self.change(b,"已停止")
                 continue
             if b.get("routed") is not False:
-                if b["via"] != Collaboration.VIA:
+                if b["via"] not in (Collaboration.VIA, horse_plans.VIA):
                     active.add(b["thread"])
                 continue
             if b["status"] == "交付中":
@@ -1049,6 +1054,12 @@ class Dispatcher:
                 else:
                     turns = api.read(c)["turns"]
             turn = find_turn(turns, b)
+            if b["via"] == horse_plans.VIA and not turn:
+                # Never replay an unacknowledged start or hold up user traffic.
+                state = "回执不明" if time.time()-b["created"] > 600 else "核实中"
+                if b["status"] != state:
+                    self.change(b, state, recheckAt=time.time()+600)
+                continue
             if turn and b["via"] == Collaboration.VIA and not b.get("turn"):
                 # A client id may pair a lost receipt to exactly one turn.
                 if sum(find_turn([t], b) is not None for t in turns) != 1:
@@ -1107,6 +1118,14 @@ class Dispatcher:
             if b["via"] == Collaboration.VIA:
                 self.help.complete(b, turn)
                 continue
+            if b["via"] == horse_plans.VIA:
+                answer = next((content(i) for i in reversed(turn["items"])
+                               if i["type"] == "agentMessage" and content(i)), "")
+                steered = sum(i["type"]=="userMessage" for i in turn["items"]) != 1 or any(
+                    j["via"] != horse_plans.VIA and find_turn([turn], j) for j in todo
+                )
+                horse_plans.finish(self, c, b, answer, interrupted=steered)
+                continue
             result = self.resolve_plan(c, turn, todo)
             if b["via"] == "web":
                 self.change(b, "完成")
@@ -1142,6 +1161,8 @@ class Dispatcher:
                 continue
             if not self.sender or not self.check_access(b):
                 continue
+            if any(j["via"] == horse_plans.VIA and find_turn([turn], j) for j in todo):
+                answer = horse_plans.display(answer)
             body, files, notice = feishu_delivery(c, answer)
             body = self.dialogs.label(c,body)
             with self.s.lock:
@@ -1170,13 +1191,20 @@ class Dispatcher:
                 if b["status"] == "排队":
                     pending.append(b)
         if not pending or any(
-            b["status"] == "核实中" and not b.get("queue_id") for b in todo
+            b["status"] == "核实中" and not b.get("queue_id")
+            and b["via"] != horse_plans.VIA for b in todo
         ):
             return
         # Keep the target's own work and each helper request on distinct turns.
         # A direct user can still get the Feishu acknowledgement while waiting.
         ongoing = [j for j in todo if j["status"] in ("提交中", "核实中", "已提交", "插话")]
         if any(j["via"] == Collaboration.VIA for j in ongoing):
+            return
+        # A scheduled wake must never steer an active turn or batch with a user.
+        manual = [j for j in pending if j["via"] != horse_plans.VIA]
+        if manual:
+            pending = manual
+        elif ongoing:
             return
         ordinary = [j for j in pending if j["via"] != Collaboration.VIA]
         if ordinary:
@@ -1198,6 +1226,7 @@ class Dispatcher:
                 return
             pending = pending[:first_review or 1]
         helping = pending[0]["via"] == Collaboration.VIA
+        planning = pending[0]["via"] == horse_plans.VIA
         payload, accepted = [], []
         for b in pending:
             try:
@@ -1216,6 +1245,8 @@ class Dispatcher:
             if not all(self.valid(fresh, b) and b["status"] == "排队"
                        and self.s.get(b["id"]) == b for b in pending):
                 return
+            if planning and (len(pending) != 1 or len(self.batch(cid,states=self.IN_FLIGHT)) != 1):
+                return
             # Check under the same lock as the transition to submitting.
             # A competing writer must see that transition before it can start.
             targets = {dialogs.write_target(b["text"]) for b in pending} - {""}
@@ -1233,7 +1264,13 @@ class Dispatcher:
                 else:
                     self.change(b, "提交中", client=client)
         try:
-            if helping:
+            if planning:
+                # Reuse the native idle-only writer. It refuses desktop handoff
+                # for any payload other than a real collaboration request.
+                tid, action = api.send_collaboration(m,c,payload,client)
+                if action != "已提交" or not isinstance(tid,str) or not tid.strip():
+                    raise Unknown("Unconfirmed owner wake")
+            elif helping:
                 send = getattr(api, "send_collaboration", None)
                 if not send and self.team.mockapi:
                     send = api.send
@@ -1248,7 +1285,9 @@ class Dispatcher:
                 tid, action = api.send(m, c, payload, client)
         except Busy:
             for b in pending:
-                if helping:
+                if planning:
+                    self.change(b,"等待空闲",client=None,retryAt=time.time()+120)
+                elif helping:
                     # Busy proves no turn was started. Avoid launching a new
                     # client on every dispatcher tick when a desktop owns it.
                     delay = min(15, 2 * b.get("helpDelay", 1))
@@ -1519,6 +1558,8 @@ class Dispatcher:
                     candidates = set(related).union(by_client.get(i.get("clientId"), []))
                     for n in sorted(candidates):
                         b = jobs[n]
+                        if b["via"] == horse_plans.VIA and v == self.note(c, b):
+                            v = tr("【自主推进】","[Goal review] ") + b["text"].splitlines()[0]
                         # The model only receives an acknowledgement request
                         # for imports. Restore the owner's message in history.
                         if (deputy.owner_chat(c)
@@ -1547,6 +1588,8 @@ class Dispatcher:
                                 if f not in files:
                                     files.append(f)
                 else:
+                    if any(jobs[n]["via"] == horse_plans.VIA for n in related):
+                        v = horse_plans.display(v)
                     if deputy.owner_chat(c) and i.get("phase") in (None,"final_answer") and (deputy.OPEN in v or any(
                             (jobs[n].get("plan") or {}).get("referral") for n in related)):
                         receipt = self.s.get(deputy.receipt_id(c, turn))

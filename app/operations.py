@@ -2,6 +2,7 @@
 
 from team import *
 from reviews import review_jobs
+from horse_plans import managed
 import settings
 import argparse, urllib.request, urllib.error, sys
 
@@ -21,6 +22,8 @@ def pending(team, today):
         start = date.fromisoformat(c.get("since", m["created"]))
         done = team.s.get("review:" + cid, {})
         for a in review_jobs(m, start, today, done, dates):
+            if managed(team, c, a):
+                continue
             out.append(dict(member=m["name"], cid=cid, record=str(folder), **a))
     return out
 

@@ -2,7 +2,7 @@
 const $=s=>document.querySelector(s),nav=$('nav'),work=$('#work'),people=$('#people'),dialog=$('#dialog');
 let tokenKey,token='',data,tab=0,mid,version=0,toastTimer;
 let pasteToChat=null,applyRoster=null,rosterRequest=null,disposeView=null;
-let resumeChat=null;
+let resumeChat=null,autonomyRevision=0;
 function resumeView(){
  if(document.hidden||!data||data.role!=='owner')return;
  syncMembers();
@@ -135,8 +135,36 @@ function chooseAvatar(popup,kind,pic,onPick){
 }
 function option(value,label){const o=el('option',label);o.value=value;return o}
 function select(pairs,value){let x=el('select');for(let [k,v]of pairs)x.add(option(k,v));if(value!=null)x.value=value;return x}
-function who(m){let b=el('b',m.name);b.append(el('small',()=>msg(m.kind)()+' · '+m.role));return b}
+function who(m,badge){
+ const b=el('b',m.name),role=()=>msg(m.kind)()+' · '+m.role;
+ const line=el('small',badge?null:role);
+ if(badge)line.append(el('span',role),badge);
+ b.append(line);return b
+}
 function current(){return data.rows.find(m=>m.id===mid)}
+
+const autonomyLabels={
+ waiting:msg('等待唤醒'),working:msg('正在推进'),scheduled:msg('已安排'),
+ done:msg('本轮已完成'),blocked:msg('等待条件满足'),paused:msg('已暂停'),
+ uncertain:msg('结果待核实'),failed:msg('本轮失败')
+};
+function autonomyOf(member){
+ const a=member?.autonomy;
+ if(data.role==='owner'&&!data.demo&&member?.kind==='马'&&!member.retired&&member.ownerChatKey&&
+    typeof a?.enabled==='boolean'&&Object.hasOwn(autonomyLabels,a.status))return a
+}
+function autonomyLabel(a){
+ return autonomyLabels[a.enabled?a.status:'paused']
+}
+function nextWake(a){
+ if(!a.enabled||!Number.isFinite(a.nextAt)||a.nextAt<=0)return '';
+ const date=new Date(a.nextAt*1000);
+ if(Number.isNaN(date.getTime()))return '';
+ const time=()=>date.toLocaleString(language==='en'?'en-US':'zh-CN',{
+  month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',hourCycle:'h23'
+ });
+ return msg('下次唤醒 {0}',time)
+}
 
 function setupLinks(links){
  const items=[];
@@ -213,13 +241,13 @@ async function refresh(){
 // Deputy actions or Feishu messages can change the roster outside this page.
 // Keep the active view and any draft or form in place when syncing the sidebar.
 async function syncMembers(){
- const v=version;
+ const v=version,revision=autonomyRevision;
  const blocked=()=>dialog.open||(tab===1&&(current()?.feishu.waiting||current()?.feishu.pending||work.querySelector('.pair-dialog[open]')));
  if(document.hidden||data.role!=='owner'||rosterRequest===v||blocked())return;
  rosterRequest=v;
  try{
   const next=await api('members');
-  if(v!==version||blocked())return;
+  if(v!==version||blocked()||revision!==autonomyRevision)return;
   if(next.role!=='owner'||!next.rows.some(r=>r.id===mid)){recentPages.clear();return}
   const signature=rows=>JSON.stringify(rows.map(r=>[r.id,r.name,r.role,r.kind,r.avatar]));
   const changed=signature(next.rows)!==signature(data.rows);
@@ -629,6 +657,8 @@ function chat(m,v){
  function ownerChanged(key,withPage=false){
   if(key===ownerKey)return;
   recentPages.delete(pageKey(''));
+  // The menu or history can observe a new binding before the roster does.
+  if(m.ownerChatKey!==key){delete m.autonomy;showProgress()}
   m.ownerChatKey=ownerKey=key;
   if(selected)return;
   if(withPage)feed=null;
@@ -1068,19 +1098,28 @@ function chat(m,v){
   if(data.demo)return toast(msg('演示模式不支持上传附件。'));
   return upload(clipboardFiles(e.dataTransfer))
  });
+ const badge=el('span');
+ function showProgress(){
+  const a=!selected&&!topic&&autonomyOf(m);
+  badge.hidden=!a;
+  badge.className=a?'chat-autonomy':'';
+  display(badge,a?msg('自主推进 · {0}',autonomyLabel(a)):'');
+  display(badge,a?nextWake(a):'','title')
+ }
  function toggleComposer(){
+  showProgress();
   composer.hidden=!!selected;reading.hidden=!selected;draw()
  }
  toggleComposer();
  const switches=box('chat-switches',selector,dialogs);
- const head=box('head chat-head',who(m),switches);
+ const head=box('head chat-head',who(m,badge),switches);
  work.append(head,syncing,log,composer,reading);
  applyRoster=member=>{
   const changed=['name','role','kind','avatar','duty'].some(k=>member[k]!==m[k]);
   m=member;
   ownerChanged(m.ownerChatKey||'');
-  if(!changed)return;
-  head.replaceChildren(who(m),switches);
+  if(!changed)return showProgress();
+  head.replaceChildren(who(m,badge),switches);
   display(area,msg('给{0}发消息…',m.name),'placeholder');
   toggleComposer();menu();
   if(feed&&!feed.head.length)log.replaceChildren(welcome())
@@ -1103,6 +1142,46 @@ function promptBox(title,field,run,ok=msg('确定')){
   e.currentTarget.disabled=true;let b=e.currentTarget;
   try{await run(field.value);dialog.close();await refresh()}catch(e){display(err,errorLabel(e))}finally{b.disabled=false}
  },'cta')));dialog.showModal()
+}
+function autonomyPanel(m,v){
+ const panel=box('autonomy-panel'),status=el('span',null,'autonomy-status'),next=el('small',null,'autonomy-next');
+ const {id,ownerChatKey}=m;
+ let saving=false;
+ const toggle=button('',async()=>{
+  const a=autonomyOf(current());
+  if(saving||v!==version||mid!==id||!a||current().ownerChatKey!==ownerChatKey)return;
+  saving=toggle.disabled=true;
+  try{
+   const enabled=!a.enabled;
+   const {autonomy}=await api('autonomy',{mid:id,enabled,ownerChatKey});
+   const member=data.rows.find(row=>row.id===id);
+   if(!autonomyOf(member)||member.ownerChatKey!==ownerChatKey)return;
+   if(!autonomyOf({...member,autonomy})||autonomy.enabled!==enabled)throw Error('未能完成操作');
+   // A members request started before this write must not undo its receipt.
+   autonomyRevision++;
+   member.autonomy=autonomy;
+   if(mid===id&&v!==version)applyRoster?.(member,false)
+  }finally{
+   saving=false;
+   if(v===version)paint(current())
+  }
+ },'minor autonomy-toggle');
+ status.setAttribute('role','status');
+ const info=box('autonomy-info',box('autonomy-heading',el('b',msg('自主推进')),status,next),
+  el('small',msg('每天按目标复盘，在原对话制定计划并执行。暂停后不再自动唤醒，当前工作会继续。')));
+ panel.append(info,toggle);
+ function paint(member){
+  const a=autonomyOf(member);
+  panel.hidden=!a||member.ownerChatKey!==ownerChatKey;
+  if(panel.hidden)return;
+  display(status,autonomyLabel(a));
+  const wake=nextWake(a);
+  next.hidden=!wake;display(next,wake);
+  display(toggle,a.enabled?msg('暂停推进'):msg('恢复推进'));
+  toggle.disabled=saving
+ }
+ paint(m);
+ return {panel,paint}
 }
 function card(m,v){
  const id=m.id,wrap=box('panel'),ctl={},grid=box('config');
@@ -1160,7 +1239,10 @@ function card(m,v){
  const cardActions=box('row',button(msg('保存修改'),save,'cta'));
  if(canRefer(m))cardActions.prepend(button(msg('内推给班友'),()=>refer(m),'minor'));
  if(data.role==='owner'&&!data.demo)cardActions.prepend(chatButton);
- wrap.append(box('block',box('row',identity,cardActions),grid),box('block',el('h2',msg('工作环境')),el('p',m.cwd,'path'),el('small',statusLabel(m.permissions))));
+ const profile=box('block',box('row',identity,cardActions),grid);
+ const progress=autonomyOf(m)?autonomyPanel(m,v):null;
+ if(progress)profile.append(progress.panel);
+ wrap.append(profile,box('block',el('h2',msg('工作环境')),el('p',m.cwd,'path'),el('small',statusLabel(m.permissions))));
  if(m.management?.length){
   const manage=box('block',el('h2',msg('副班长的内置能力')),el('p',msg('班长可以在对话里组建团队、调整分工、分配已安装的技能。')));
   for(const s of m.management)manage.append(box('row',el('span',s),el('small',msg('内置'))));
@@ -1194,6 +1276,7 @@ function card(m,v){
  const skillState=x=>JSON.stringify([x.business,x.businessHints]);
  let lastSkills=skillState(m);
  applyRoster=member=>{
+  progress?.paint(member);
   if(lastSkills!==skillState(member)){
    linked(member.business,member.businessHints);lastSkills=skillState(member)
   }

@@ -14,6 +14,14 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
 .chat-head,.chat-switches,.dialog-bar,.conversation-picker,.user-tabs,.reading{display:flex;align-items:center}
 .chat-head,.reading{justify-content:space-between;flex:none}
 .chat-head>b,.chat-head>b small{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.autonomy-panel,.autonomy-heading{display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.autonomy-panel{border-radius:12px;background:#f6f9f7;padding:14px 16px;margin-top:20px}
+.autonomy-info{flex:1 1 20em;min-width:0}
+.autonomy-heading{margin-bottom:4px}
+.autonomy-heading .autonomy-next{font-variant-numeric:tabular-nums}
+.autonomy-status,.chat-autonomy{display:inline-block;vertical-align:middle;background:var(--mint);color:var(--sea);font-weight:500;font-size:12px;padding:2px 8px;border-radius:8px}
+.chat-autonomy{margin-left:10px;max-width:16rem;overflow:hidden;text-overflow:ellipsis}
+@media(max-width:900px){.chat-autonomy{display:none}}
 .chat-switches{min-width:0;max-width:78%;gap:10px;justify-content:flex-end}
 .dialog-bar{min-width:0;gap:6px}
 .dialog-list{width:auto;max-width:17em;min-width:0;color:var(--sea);font-size:14px;font-weight:600;text-overflow:ellipsis;background:#f5f8f5;border-color:transparent;padding:7px 10px}

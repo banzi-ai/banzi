@@ -25,7 +25,7 @@ guides/banzi-skill-management/SKILL.md guides/banzi-team-operations/SKILL.md gui
 skills/brief/SKILL.md skills/content-planning/SKILL.md skills/data-analysis/SKILL.md skills/operations/SKILL.md
 banzi.png avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format.js codex_runtime.py demo.py deputy.py
 desktop_steer.ps1 ego.mjs extensions.py feishu.cjs guest_config.py i18n.js index.html install.py isolation.py
-launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json protect.py
+horse_plans.py launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json protect.py
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
 skill_api.py skill_api_tool.py provider_config.py updater.py update_source.py space_guard.py space_guard.mjs space_service.py
 """.split()
@@ -39,7 +39,7 @@ REPO_ONLY = """
 tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
-__init__.py test_dialogs.py test_banzi_inference.py test_referral.py test_local_sidebar.py
+__init__.py test_dialogs.py test_banzi_inference.py test_referral.py test_local_sidebar.py test_horse_plans.py
 test_referral_install.py test_portable.py
 test_space_guard.py test_space_service.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs

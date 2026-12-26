@@ -201,6 +201,7 @@ def serve(team, port, launch_browser):
         jobs = [lambda: app.d.service(stopping), lambda: team.watch_records(stopping)]
         live = not getattr(team, "demo", False)
         if live:
+            import horse_plans
             import local_sidebar
             import space_service
             from space_guard import startup
@@ -210,6 +211,7 @@ def serve(team, port, launch_browser):
             jobs.append(lambda: startup(team, stopping))
             # run() admits these jobs only after the update gate is installed.
             jobs.append(lambda: space_service.serve(team, stopping, gate=gate))
+            jobs.append(lambda: horse_plans.serve(app.d, stopping, gate=gate))
             if local_sidebar.enabled(team):
                 team.local_sidebar = local_sidebar.LocalSidebar(team)
                 jobs.append(lambda: team.local_sidebar.serve(stopping, gate))

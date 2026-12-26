@@ -269,6 +269,8 @@ class App:
         return users
 
     def handle(self, role, act, x):
+        import horse_plans
+
         team = self.t
         s = team.s
         if act == "login":
@@ -300,6 +302,12 @@ class App:
             return dict(autoUpdate=preference.set(x["enabled"]))
         t = team.get()
         mid = x.get("mid", "")
+        if act == "autonomy":
+            ensure(role == "owner" and not self.demo and set(x) == {"enabled","mid","ownerChatKey"})
+            with team.lock:
+                c = self.owner(mid)
+                ensure(x["ownerChatKey"] == owner_chat_key(mid, c))
+                return dict(autonomy=horse_plans.toggle(team, c, x["enabled"]))
         if act == "members":
             rows = []
             catalog = team.available_skills()
@@ -358,6 +366,8 @@ class App:
                         feishu=info,
                         **({"ownerChatKey": owner_chat_key(m["id"], c)}
                            if role == "owner" else {}),
+                        **({"autonomy": horse_plans.info(team,c)}
+                           if role == "owner" and not self.demo and horse_plans.binding(t,c) else {}),
                         cwd="Demo / " + m["name"] if self.demo else c["cwd"],
                         permissions=permissions,
                     )
@@ -713,6 +723,7 @@ def main():
         tr("新安装请使用 launch.py。", "Run launch.py for a new installation."),
     )
     import space_service
+    import horse_plans
     from extensions import refresh_guest_connectors, start_recovery
     from updater import Preference, private
 
@@ -742,6 +753,8 @@ def main():
                 target=space_service.serve, args=(team, stop), daemon=True
             )
             on_demand.start()
+            progress = threading.Thread(target=horse_plans.serve, args=(server.d, stop), daemon=True)
+            progress.start()
             try:
                 http.serve_forever()
             finally:
@@ -749,6 +762,7 @@ def main():
                 # Stop taking requests and finish the in-flight guard before
                 # its shared store is closed, even if a probe is still running.
                 on_demand.join()
+                progress.join()
                 watcher.join(timeout=3)
                 if recovery is not None:
                     recovery.join(timeout=3)

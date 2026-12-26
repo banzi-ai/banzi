@@ -6,6 +6,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 from native import Rejected
+import horse_plans
 from settings import tr
 from team import allowed, ensure, log_entries, log_files, missed, record_times
 
@@ -108,7 +109,7 @@ def collect_one(team, c, m, today, events):
     slot = "review:" + c["cid"] + ":" + c["thread"]
     done = team.s.get(slot, {})
     for job in review_jobs(m, when, today, done, days):
-        if not job["review"]:
+        if not job["review"] or horse_plans.managed(team,c,job):
             continue
         weekly = job["key"].startswith("周")
         start, end = job["start"], job["end"]

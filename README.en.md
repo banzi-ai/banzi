@@ -89,7 +89,11 @@ The demo uses a preset e-commerce team. In live mode Codex plans roles for your 
 
 Ask Old Ox to “Write a report-check skill to verify weekly totals.” Written skills use Markdown and retain one previous revision. Only unchanged skills authored here can be revised in chat. Bundled skills, manually edited guides and imported folders stay untouched.
 
-Select an agent in Chats to review a teammate’s conversation in read-only mode. You can paste or drop files in your own chat. The work log shows recent entries first and supports date, agent, requester and type filters. At startup and each day the standalone service checks prior work and delivery states, including a weekly check on Mondays. Local review suggestions preserve existing reviews, with no scheduled model calls or outgoing messages. Original desktop installations retain their existing review schedules.
+Select an agent in Chats to review a teammate’s conversation in read-only mode. You can paste or drop files in your own chat. The work log shows recent entries first and supports date, agent, requester and type filters.
+
+**Horses follow up on goals every day.** Tell a Horse your goal and what it can do in your original owner chat. While Banzi is running, the Horse checks progress, plans today and tomorrow, and takes an authorized step. It updates the weekly plan on its first review of the week and can schedule a check later in the day. After downtime, it picks up today’s work only. Paused activities stay paused.
+
+Choose a Horse in **My team** to see its **Autonomous work** status and next check. This feature is on by default in live mode and uses your Codex quota. You can pause future checks without interrupting work in progress. Results appear in your original chat. Ox agents continue to work on request.
 
 When you use your local Codex login, Banzi checks your owner chats on startup and after a chat is created. On supported Codex versions, it assigns the Banzi section and the Owner project, preserving existing custom groups. If a chat is missing from the sidebar, select your own conversation in the Banzi web app and click **↗ Open in Codex**. This shortcut appears only for your verified local chats.
 
@@ -118,7 +122,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.46/Banzi-Community-0.2.0-alpha.46.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.47/Banzi-Community-0.2.0-alpha.47.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

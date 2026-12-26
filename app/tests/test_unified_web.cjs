@@ -7,7 +7,7 @@ const src=['i18n.js','ui.js'].map(f=>fs.readFileSync(path.join(__dirname,'..',f)
 const tick=()=>new Promise(resolve=>setImmediate(resolve));
 const image={name:'',type:'image/png',size:100};
 const pdf={name:'文档.pdf',type:'application/pdf',size:30};
-async function fixture(upload,post,{desktop=true,management=false,conversations,language='zh'}={}){
+async function fixture(upload,post,{desktop=true,management=false,conversations,language='zh',demo=false,member,autonomy,onMembers}={}){
  const requests=[],events=[],posts=[],checks=[],opened=[],polls=[];
  let next=0;
  class Node{
@@ -48,8 +48,11 @@ async function fixture(upload,post,{desktop=true,management=false,conversations,
   if(url==='/api/members'){
    const rows=['a','b'].map(id=>({id,name:id,avatar:'01',kind:'牛',role:'测试',duty:'测试',business:[],
     model:'local',effort:'low',feishu:{bound:false,state:'未绑定'}}));
-   return response({role,desktop,rows,avatars:[{file:'test',no:'01',kind:'牛'}],models:{local:['low']},skills:{}})
+   Object.assign(rows[0],member);
+   await onMembers?.();
+   return response({role,desktop,demo,rows,avatars:[{file:'test',no:'01',kind:'牛'}],models:{local:['low']},skills:{}})
   }
+  if(url==='/api/autonomy')return response({autonomy:await autonomy(JSON.parse(opt.body))});
   if(url==='/upload'){
    const r={mid:opt.headers['X-Member'],name:decodeURIComponent(opt.headers['X-Name']),body:opt.body};
    requests.push(r);
@@ -83,8 +86,87 @@ async function fixture(upload,post,{desktop=true,management=false,conversations,
   await Promise.all(events.map(fn=>fn(e)));
   return blocked
  };
- return {requests,posts,events,paste,input,chips,send,find,work,dialog,notice,document,Node,openChat:ctx.openChat,nodes,checks,opened,polls}
+ return {requests,posts,events,paste,input,chips,send,find,work,dialog,notice,document,Node,openChat:ctx.openChat,nodes,checks,opened,polls,sync:ctx.syncMembers}
 }
+function horse(){
+ return {kind:'马',ownerChatKey:'original',autonomy:{enabled:true,status:'scheduled',nextAt:new Date(2026,11,26,13,45).getTime()/1000}}
+}
+test('owner pauses and resumes scheduled work while preserving a profile draft and ignoring a stale poll',async()=>{
+ const member=horse(),calls=[];
+ let pending,release;
+ const f=await fixture(null,null,{member,onMembers:()=>pending,autonomy:request=>{
+  calls.push(request);
+  member.autonomy={enabled:request.enabled,status:request.enabled?'waiting':'paused',nextAt:null};
+  return member.autonomy
+ }});
+ assert.match(f.work.querySelector('.chat-autonomy').textContent,/自主推进 · 已安排/);
+ f.nodes.nav.children[1].onclick();
+ const panel=f.work.querySelector('.autonomy-panel');
+ const button=panel.querySelector('.autonomy-toggle'),status=panel.querySelector('.autonomy-status');
+ assert.match(panel.querySelector('.autonomy-next').textContent,/下次唤醒.*13:45/);
+ assert.ok(panel.all().some(n=>n.textContent.includes('当前工作会继续')));
+ const duty=f.input();duty.value='尚未保存的职责';
+ pending=new Promise(resolve=>release=resolve);
+ const sync=f.sync();
+ await button.onclick();
+ release();await sync;
+ assert.equal(status.textContent,'已暂停');
+ assert.equal(button.textContent,'恢复推进');
+ assert.equal(panel.querySelector('.autonomy-next').hidden,true);
+ await button.onclick();
+ assert.equal(status.textContent,'等待唤醒');
+ assert.equal(button.textContent,'暂停推进');
+ assert.deepEqual(calls,[false,true].map(enabled=>({mid:'a',enabled,ownerChatKey:'original'})));
+ assert.equal(f.input(),duty);
+ assert.equal(duty.value,'尚未保存的职责');
+ member.autonomy={enabled:true,status:'working',nextAt:null};
+ await f.sync();
+ assert.equal(status.textContent,'正在推进');
+ member.ownerChatKey='rebound';
+ await f.sync();await button.onclick();
+ assert.equal(panel.hidden,true);
+ assert.equal(calls.length,2)
+});
+test('autonomy is confined to live owner horse profiles and the owner’s original chat',async()=>{
+ for(const options of [{demo:true},{management:true},{member:{...horse(),kind:'牛'}},{member:{...horse(),ownerChatKey:''}}]){
+  const f=await fixture(null,null,{member:horse(),...options});
+  assert.equal(f.work.querySelector('.chat-autonomy'),undefined);
+  f.nodes.nav.children[1].onclick();
+  assert.equal(f.work.querySelector('.autonomy-toggle'),undefined)
+ }
+ const conversations=[{key:'',mine:true,name:'Owner',ownerChatKey:'original',dialogs:[{key:''},{key:'child'}]},
+  {key:'x',mine:false,name:'Teammate',dialogs:[{key:''}]}];
+ const f=await fixture(null,null,{member:horse(),conversations,language:'en',desktop:false});
+ const badge=()=>f.work.querySelector('.chat-autonomy');
+ assert.equal(badge().textContent,'Autonomous work · Scheduled');
+ const person=f.work.querySelector('.conversation-picker').children[2];
+ person.value='x';person.onchange();await tick();
+ assert.equal(badge(),undefined);
+ const back=f.work.querySelector('.conversation-picker').children[2];
+ back.value='';back.onchange();await tick();
+ assert.ok(badge());
+ const list=f.work.querySelector('.dialog-list');
+ list.value='child';list.onchange();await tick();
+ assert.equal(badge(),undefined)
+});
+test('an unconfirmed pause is not reported as saved or retried on a second click',async()=>{
+ let release,calls=0;
+ const f=await fixture(null,null,{member:horse(),language:'en',autonomy:()=>{
+  calls++;return new Promise(resolve=>release=resolve)
+ }});
+ f.nodes.nav.children[1].onclick();
+ const button=f.work.querySelector('.autonomy-toggle');
+ const first=button.onclick();
+ assert.equal(button.disabled,true);
+ await button.onclick();
+ release({enabled:true,status:'scheduled'});
+ await first;
+ assert.equal(calls,1);
+ assert.equal(button.disabled,false);
+ assert.equal(button.textContent,'Pause future runs');
+ assert.equal(f.work.querySelector('.autonomy-status').textContent,'Scheduled');
+ assert.ok(f.notice.textContent)
+});
 const threadId=c=>[8,4,4,4,12].map(n=>c.repeat(n)).join('-');
 test('Codex shortcut follows only the current owner dialog and cannot fire from a stale menu',async()=>{
  const main=threadId('a'),child=threadId('b');
