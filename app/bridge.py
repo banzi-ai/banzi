@@ -8,6 +8,7 @@ import threading
 import time
 import unicodedata
 from contextlib import ExitStack
+from functools import wraps
 from pathlib import Path
 from queue import Empty, Queue
 from urllib.parse import quote, urlsplit
@@ -347,10 +348,45 @@ def media_check_fields(source):
     return fields
 
 
+COMM_PROTOCOL = 1
+
+
+def comm_unit(bridge, module):
+    """Bind verified code without opening a pipe or registering another listener."""
+    implementation = getattr(module, "Bridge", None)
+    if (getattr(module, "COMM_PROTOCOL", None) != COMM_PROTOCOL
+            or not isinstance(implementation, type)
+            or any(not callable(getattr(implementation, name, None))
+                   for name in ("_dispatch", "receive", "_receive_group", "send", "ack", "access"))):
+        raise ValueError("Incompatible communication protocol")
+    # Construction must have no side effects. Share the dictionary itself so
+    # replaced state (e.g. a pause token) is visible even to an older handler.
+    view = object.__new__(implementation)
+    view.__dict__ = bridge.__dict__
+    return view
+
+
+def _comm_entry(method):
+    """Select one implementation per operation, including all nested calls."""
+    @wraps(method)
+    def call(self, *args, **kwargs):
+        units = self.units
+        if self is self._transport and units is not None:
+            view = units.current.comm
+            if view is self or view.__dict__ is not self.__dict__:
+                raise RuntimeError("Wrong communication transport")
+            return getattr(view, method.__name__)(*args, **kwargs)
+        return method(self, *args, **kwargs)
+
+    return call
+
+
 class Bridge:
     UPDATE_TIMEOUT = 2.0
 
     def __init__(self, team, d, pipe=Pipe):
+        self._transport = self
+        self.units = None
         self.team = team
         self.d = d
         self.s = d.s
@@ -460,6 +496,7 @@ class Bridge:
             self._paused = None
             release.set()
 
+    @_comm_entry
     def request_names(self, mid, a):
         # Coalesce owner page polls. Only this worker does directory I/O.
         if not a or mid not in self.pipes:
@@ -492,6 +529,7 @@ class Bridge:
             finally:
                 self.name_queue.task_done()
 
+    @_comm_entry
     def sync_owner_name(self, mid, version):
         t = self.team.get()
         a = t["apps"].get(mid)
@@ -525,6 +563,7 @@ class Bridge:
                 self.s.put(cache, name)
             self.name_due[token] = time.monotonic() + 3600
 
+    @_comm_entry
     def sync_name(self, mid, version, d):
         if not is_guest_enabled():
             return
@@ -755,6 +794,7 @@ class Bridge:
                     if turn["status"] == "inProgress":
                         api.call("turn/interrupt", threadId=chat["thread"], turnId=turn["id"])
 
+    @_comm_entry
     def info(self, mid):
         with self.s.lock:
             t = self.team.get()
@@ -775,6 +815,7 @@ class Bridge:
                 info.update(qrExpired=True, state="二维码已过期，正在核验扫码结果")
             return info
 
+    @_comm_entry
     def dialogues(self, mid, a):
         t = self.team.get()
         results = []
@@ -798,6 +839,7 @@ class Bridge:
                 results.append(d)
         return results
 
+    @_comm_entry
     def reconnected(self, mid, a, p):
         # Run on the inbox thread. The pipe reader must remain free to resolve
         # pending calls and must never wait for a database lock.
@@ -913,6 +955,7 @@ class Bridge:
                 # Keep the updater fenced until acceptance or a durable retry.
                 self.inbox.task_done()
 
+    @_comm_entry
     def _retry_media(self):
         # The initial access check precedes chat creation. Persist transient
         # failures until the original pipe can verify them, without keeping
@@ -942,6 +985,7 @@ class Bridge:
                 self._media_due.pop(k, None)
                 self.s.put(k, None)
 
+    @_comm_entry
     def _reject_media(self, mid, version, event, reason):
         k = "media-rejected:" + key(mid, version, event["message"])
         self.s.put(k, dict(reason=reason, created=time.time()))
@@ -979,6 +1023,7 @@ class Bridge:
             if isinstance(item, threading.Event):
                 item.set()
 
+    @_comm_entry
     def _dispatch(self, mid, a, x):
         try:
             self.receive(mid, a, x)
@@ -994,6 +1039,7 @@ class Bridge:
                 if k not in self._media_due and (self.s.get(k) or {}).get("event") == x:
                     self.s.put(k, None)
 
+    @_comm_entry
     def recover_direct(self, mid, handle):
         # Management can select a stored event, never supply a new recipient or body.
         with self.s.lock:
@@ -1043,6 +1089,7 @@ class Bridge:
                 self.status[mid] = dict(state="已连接")
             return dict(status=existing["status"])
 
+    @_comm_entry
     def _receive_group(self, mid, a, x):
         # A group is a separate guest workspace, even when the sender scanned
         # the pairing code. Never derive a DM, an owner or a contact from it.
@@ -1147,6 +1194,7 @@ class Bridge:
                           group_source=source if extras else None,
                           group_issue=result.get("groupFileIssue"))
 
+    @_comm_entry
     def receive(self, mid, a, x):
         # Directory requests and direct-message verification can block. Do not
         # hold the store lock across them. Revalidate the app, identity and
@@ -1293,6 +1341,7 @@ class Bridge:
             if uid != "owner":
                 self.name_queue.put((mid, a["version"], dialog))
 
+    @_comm_entry
     def destination(self, b):
         """Pin a reply to its original binding, sender, session and transport."""
         with self.s.lock:
@@ -1338,6 +1387,7 @@ class Bridge:
                 ):
                     return mid, p
 
+    @_comm_entry
     def bound_dm(self, b):
         origin = b["origin"]
         if not origin.get("at") or origin.get("person") == "owner":
@@ -1348,6 +1398,7 @@ class Bridge:
             for k in ("version", "person", "chat", "from")
         ))
 
+    @_comm_entry
     def access(self, b):
         target = self.destination(b)
         if not target:
@@ -1405,6 +1456,7 @@ class Bridge:
                 self.revoke(self.team.get(), b["cid"])
             return ok is True
 
+    @_comm_entry
     def ack(self, b):
         # Independent idempotency key. A receipt for this reply is not a delivery.
         target = self.destination(b)
@@ -1426,6 +1478,7 @@ class Bridge:
             **({"at": o["at"]} if "at" in o else {}),
         )
 
+    @_comm_entry
     def send(self, b, text, paths):
         origin = b["origin"]
         results = []

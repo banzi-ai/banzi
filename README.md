@@ -140,7 +140,7 @@
 <details>
 <summary>自己下载安装或试用离线演示</summary>
 
-### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.55/Banzi-Community-0.2.0-alpha.55.zip)
+### [下载预览版](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.56/Banzi-Community-0.2.0-alpha.56.zip)
 
 下载预览版后，在解压目录里打开下表中的启动文件。想试用界面，选「离线演示」。要处理真实工作，选「独立安装向导」。如果下载的是 GitHub 源码，请先进入 `app/`。
 
@@ -202,7 +202,9 @@ python -B -X utf8 launch.py run --lang zh
 
 ### 班子怎样自动更新
 
-官方独立版启动后检查 [GitHub 发布页](https://github.com/banzi-ai/banzi/releases)，运行期间每 6 小时再查一次，包含 alpha 预览版。下载并核对 SHA-256 后，班子会等到连续空闲约 30 秒、飞书消息处理完毕，再备份数据并切换版本。启动器所在的目录保持原样。
+官方独立版启动后检查 [GitHub 发布页](https://github.com/banzi-ai/banzi/releases)，运行期间每 6 小时再查一次，包含 alpha 预览版。班子会先核对安装包的 SHA-256，保留原启动目录。
+
+**兼容更新可以边工作边切换。** 正在执行的任务和补充消息留在原对话，后续新任务使用新版。网页刷新后可看到变化。涉及数据库、权限配置、飞书连接程序或底层依赖的更新，仍会等任务和消息处理完毕、连续空闲约 30 秒后备份再切换。首次从旧版升级也需要等空闲。
 
 新版未通过启动检查时会自动回退。新版已经接单后，不会再用旧备份覆盖新数据。自动更新成功、失败和回退时都不主动通知。班长可随时打开右上角的「设置」查看当前运行版本和自动更新开关。
 

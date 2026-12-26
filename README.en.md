@@ -130,7 +130,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.55/Banzi-Community-0.2.0-alpha.55.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.56/Banzi-Community-0.2.0-alpha.56.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -196,7 +196,9 @@ Owners can see dates, versions and progress such as “3/5 completed” in task 
 
 ### How Banzi updates itself
 
-The official standalone launcher checks [GitHub releases](https://github.com/banzi-ai/banzi/releases) at startup and every six hours while running, including alpha previews. After verifying the download’s SHA-256, Banzi waits for about 30 seconds of idle time and for Feishu messages to finish processing. It then backs up your data and switches versions. The launcher folder stays intact.
+The official standalone launcher checks [GitHub releases](https://github.com/banzi-ai/banzi/releases) at startup and every six hours while running, including alpha previews. Banzi verifies the archive’s SHA-256 and keeps the launcher folder intact.
+
+**Compatible updates can take effect while work continues.** Running tasks and corrections stay in the original conversation. New tasks use the new version. Refresh the web page to see changes. The first upgrade from older builds and changes to storage, permissions, the Feishu client or runtime dependencies still wait for pending work and messages to finish, followed by about 30 seconds of idle time and a backup.
 
 If the new version fails its startup checks, Banzi rolls back automatically. Once the new version accepts work, Banzi keeps the current data and skips restoring the old backup. Updates, failures and rollbacks are silent. Open Settings at the top right to see the running version and the automatic update switch.
 

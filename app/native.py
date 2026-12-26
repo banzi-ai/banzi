@@ -9,6 +9,7 @@ import threading
 import tomllib
 import uuid
 from contextlib import closing, contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from queue import Empty, Queue
 
@@ -1200,6 +1201,22 @@ class _Connection:
         return self.turn, "已提交"
 
 
+# A submission may still belong to an older running turn after an update.
+# Bind only the construction of new writers. The gate, live app-server and
+# pending client ID of an existing writer must remain owned by the same Native.
+WRITER_PROTOCOL = 1
+_task_connection = ContextVar("task_connection", default=None)
+
+
+@contextmanager
+def task_writer(connection):
+    marker = _task_connection.set(connection)
+    try:
+        yield
+    finally:
+        _task_connection.reset(marker)
+
+
 class Native:
     """Only a writer may resume a thread. Unsubscribe alone can leave its OS lock held."""
 
@@ -1846,7 +1863,9 @@ class Native:
 
     def _new_writer(self, m, c, payload, client_id, *, collaboration=False):
         tid = c["thread"]
-        api = self._connect()
+        connection = _task_connection.get()
+        api = (self._connect() if connection is None or connection is _Connection
+               else connection(self.root, self.guest, self.profile))
         keep = False
         try:
             send = api.send_collaboration if collaboration else api.send

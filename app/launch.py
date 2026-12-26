@@ -224,6 +224,10 @@ def serve(team, port, launch_browser):
 
         workers = []
         try:
+            if live and getattr(team, "update_worker", None):
+                import live_units
+
+                live_units.attach(http)
             for job in jobs:
                 thread = threading.Thread(target=run, args=(job,), daemon=True)
                 thread.start()
@@ -240,6 +244,8 @@ def serve(team, port, launch_browser):
             http.serve_forever()
         finally:
             stopping.set()
+            if gate:
+                gate.stopping.set()
             if getattr(team, "local_sidebar", None):
                 team.local_sidebar.wake.set()
             admitted.set()

@@ -6,6 +6,7 @@ import shutil
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from urllib.parse import quote, unquote, urlsplit
 from textwrap import dedent
 
@@ -302,6 +303,7 @@ class App:
         if act == "check":
             return dict(
                 version=settings.VERSION,
+                liveUpdates=getattr(self.d, "units", None) is not None,
                 role=role,
                 language=language(),
                 links=project_links(),
@@ -568,6 +570,17 @@ class App:
         return {}
 
 
+WEB_PROTOCOL = 1
+STATIC_FILES = {
+    "/": "index.html",
+    "/ui.js": "ui.js",
+    "/i18n.js": "i18n.js",
+    "/style.css": "style.css",
+    "/banzi.png": "banzi.png",
+    "/chat_format.js": "chat_format.js",
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -604,27 +617,21 @@ class Handler(BaseHTTPRequestHandler):
         route = urlsplit(self.path).path
         app = self.server.app
         if not write:
-            path = {
-                "/": "index.html",
-                "/ui.js": "ui.js",
-                "/i18n.js": "i18n.js",
-                "/style.css": "style.css",
-                "/banzi.png": "banzi.png",
-                "/chat_format.js": "chat_format.js",
-            }.get(route)
+            path = STATIC_FILES.get(route)
             if route.startswith("/avatars/"):
                 path = route[1:]
                 if app.desktop:
                     path = _DESKTOP_AVATAR_ALIASES.get(path, path)
                 ensure(path in {a["file"] for a in app.t.avatars})
             ensure(path)
-            f = allowed(BASE, path)
+            assets = getattr(self.server, "assets", None)
+            f = allowed(BASE, path) if assets is None else assets[path]
             self.reply(
                 200,
                 f,
                 "text/javascript; charset=utf-8"
                 if path.endswith(".js")
-                else mimetypes.guess_type(str(f))[0] or "application/octet-stream",
+                else mimetypes.guess_type(path)[0] or "application/octet-stream",
             )
             return
         ensure(
@@ -729,10 +736,64 @@ class Handler(BaseHTTPRequestHandler):
         self.safe(False)
 
 
+class _WebUnit(ThreadingMixIn):
+    """Per-release handler and resources. The listener owns the socket."""
+
+    daemon_threads = True
+    block_on_close = False
+
+    def __init__(self, http, module, base):
+        self.server_port = http.server_port
+        self.handle_error = http.handle_error
+        self.shutdown_request = http.shutdown_request
+        self.handler = module.Handler
+        # Use the candidate's HTTP methods, but do not construct a second
+        # dispatcher, bridge, login or set of credentials. Keep later changes
+        # to the shared gate and preferences visible to all request views.
+        self.app = object.__new__(module.App)
+        self.app.__dict__ = vars(http.app)
+        # A slow request may still be reading headers when the updater retires
+        # the files of a previous release. Pin bytes before exposing the unit.
+        paths = set(module.STATIC_FILES.values())
+        paths.update(item["file"] for item in self.app.t.avatars)
+        self.assets = {path: allowed(base, path).read_bytes() for path in paths}
+
+    def finish_request(self, request, client_address):
+        self.handler(request, client_address, self)
+
+
+def web_unit(http, module, base):
+    """Build a candidate from a verified release without changing admission."""
+    ensure(module.WEB_PROTOCOL == WEB_PROTOCOL)
+    ensure(issubclass(module.Handler, BaseHTTPRequestHandler))
+    ensure(
+        all(
+            callable(getattr(module.App, method, None))
+            for method in ("handle", "upload", "owner", "role")
+        )
+    )
+    ensure(STATIC_FILES.keys() <= module.STATIC_FILES.keys())
+    ensure(base.is_absolute() and base.resolve(strict=True) == base and base.is_dir())
+    return _WebUnit(http, module, base)
+
+
+class _WebServer(ThreadingHTTPServer):
+    units = None
+
+    def process_request(self, request, client_address):
+        # Capture exactly one generation before starting the request thread.
+        # A subsequent switch can neither replay it nor change its implementation.
+        units = self.units
+        web = getattr(units.current, "web", None) if units is not None else None
+        if web is None:
+            return super().process_request(request, client_address)
+        return web.process_request(request, client_address)
+
+
 def listen(team, port=None):
     if port is None:
         port = settings.runtime_port()
-    http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    http = _WebServer(("127.0.0.1", port), Handler)
     try:
         http.app = App(team, http.server_port)
     except Exception:
@@ -765,9 +826,14 @@ def main():
                 server.update_preference = Preference(private(team.root / ".private" / "updates"))
             except (OSError, RuntimeError):
                 server.update_preference = None
+            import live_units
+            import local_units
+
+            stop = threading.Event()
+            units = live_units.attach(http)
+            updates = local_units.start(units, stop) if units else None
             for func in (server.d.service, server.f.listener, team.watch_records):
                 threading.Thread(target=func, daemon=True).start()
-            stop = threading.Event()
             watcher = threading.Thread(
                 target=sidebar.watch_owner, args=(team, stop), daemon=True
             )
@@ -787,6 +853,8 @@ def main():
                 # its shared store is closed, even if a probe is still running.
                 on_demand.join()
                 progress.join()
+                if updates:
+                    updates.join()
                 watcher.join(timeout=3)
                 if recovery is not None:
                     recovery.join(timeout=3)

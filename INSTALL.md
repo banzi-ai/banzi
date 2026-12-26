@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.55](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.55) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.55.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.55/Banzi-Community-0.2.0-alpha.55.zip) |
-| SHA-256 | `2b94d933bff951cdec3a3b1dbeca42df1a89dd0f29cb867a02da5d482deb19db` |
+| 发布版 · Release | [v0.2.0-alpha.56](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.56) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.56.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.56/Banzi-Community-0.2.0-alpha.56.zip) |
+| SHA-256 | `0c2e4bc11cd8bb402144cd2dd8410fe22f284fa79792d218eda68111665011b6` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -37,7 +37,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 ### 后续自动更新
 
-保留新解压的官方 ZIP 启动目录，以后继续从这里启动。启动器在启动后及运行期间每 6 小时检查官方 GitHub 发布，包含 alpha 预览版。验证新版 ZIP 的 SHA-256 后，等待连续空闲约 30 秒且飞书处理完成，将 `BanziCommunity` 备份到同级的 `BanziUpdates` 再切换。启动器目录不会被覆盖。
+保留新解压的官方 ZIP 启动目录，以后继续从这里启动。启动器在启动后及运行期间每 6 小时检查官方 GitHub 发布，包含 alpha 预览版。班子会先核对安装包的 SHA-256，保留原启动目录。
+
+**兼容更新可以边工作边切换。** 正在执行的任务和补充消息留在原对话，后续新任务使用新版。网页刷新后可看到变化。涉及数据库、权限配置、飞书连接程序或底层依赖的更新，仍会等任务和消息处理完毕、连续空闲约 30 秒后备份再切换。首次从旧版升级也需要等空闲。
 
 默认开启自动更新。班长可在网页右上角「班长 · 设置」里关闭或重新开启「自动更新」。开关保存在本机，重启后仍然有效。关闭后，已经下载但尚未切换的更新也不会安装。启动环境中禁用自动更新时，网页开关为只读。
 
@@ -61,7 +63,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 ### Future automatic updates
 
-Keep launching Banzi from the new official ZIP folder. The launcher checks official GitHub releases at startup and every six hours while running, including alpha previews. After verifying the new ZIP’s SHA-256, it waits for about 30 seconds of idle time and for Feishu messages to finish processing. It backs up `BanziCommunity` to the adjacent `BanziUpdates` folder before switching versions. The launcher folder stays intact.
+Keep launching Banzi from the new official ZIP folder. The launcher checks official GitHub releases at startup and every six hours while running, including alpha previews. Banzi verifies the archive’s SHA-256 and keeps the launcher folder intact.
+
+**Compatible updates can take effect while work continues.** Running tasks and corrections stay in the original conversation. New tasks use the new version. Refresh the web page to see changes. The first upgrade from older builds and changes to storage, permissions, the Feishu client or runtime dependencies still wait for pending work and messages to finish, followed by about 30 seconds of idle time and a backup.
 
 Automatic updates are on by default. The owner can turn them off or back on in **Settings** at the top right. This preference survives restarts. Turning it off cancels any staged update that has yet to switch. If the launch environment disables updates, the switch is read-only.
 
@@ -109,6 +113,6 @@ Content-Length: 2
 {}
 ```
 
-本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.55`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.56`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.55`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.56`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

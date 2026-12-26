@@ -32,6 +32,7 @@ register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py tem
 skill_api.py skill_api_tool.py provider_config.py updater.py update_source.py space_guard.py space_guard.mjs space_service.py
 """.split()
 APP_FILES.extend(["dialogs.py", "referral.py", "banzi_inference.py", "help_updates.py", "local_sidebar.py"])
+APP_FILES.extend(["live_units.py", "local_units.py"])
 APP_FILES.extend(f"avatars/{i:02d}.png" for i in range(1, 65))
 MANIFEST.extend(f"app/{name}" for name in APP_FILES)
 
@@ -42,6 +43,7 @@ tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
 __init__.py test_dialogs.py test_banzi_inference.py test_referral.py test_local_sidebar.py test_horse_plans.py test_plan_reports.py test_forecast.py
+test_comm_unit.py test_web_unit.py test_task_unit.py test_live_units.py test_local_units.py test_hot_execution.py test_live_supervisor.py
 test_recovery_parity.py test_scoped_browser.py test_guest_browser.cjs test_installed_skills.py test_connector_parity.py
 test_referral_install.py test_portable.py
 test_space_guard.py test_space_service.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py

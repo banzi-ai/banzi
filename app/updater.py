@@ -120,6 +120,7 @@ class Gate:
         self.lock = threading.Lock()
         self.active = 0
         self.closed = False
+        self.stopping = threading.Event()
 
     def enter(self):
         with self.lock:
@@ -162,12 +163,19 @@ class Gate:
 def monitor(http, control):
     app = http.app
     since = arrival = None
-    while True:
+    while not app.update_gate.stopping.is_set():
         time.sleep(2)
         try:
             if not (control / "request").exists():
                 since = None
                 continue
+            if getattr(http, "units", None) is not None:
+                # An older launcher still compares against the initial version.
+                # Do not restart into a stale release if the feed has changed.
+                version = json.loads((control / "request").read_bytes())
+                if not source.higher(version, http.units.current.version):
+                    since = None
+                    continue
             if busy(app):
                 since = None
                 continue
@@ -200,16 +208,140 @@ def ready(http, worker):
         data.pop("notice", None)
     http.app.update_preference = Preference(home)
     gate = http.app.update_gate = Gate()
+    live = getattr(http, "units", None) is not None
+    admitted = threading.Event()
+
+    def watch():
+        admitted.wait()
+        if not gate.stopping.is_set():
+            _retire_deferred(home)
+            (live_monitor if live else monitor)(http, control)
+
+    # Start the only fallible worker before committing the trial. Never let it
+    # poll, clean up or signal an older launcher while rollback is still possible.
+    threading.Thread(target=watch, daemon=True).start()
+    try:
+        if tx:
+            # This is the commit point. After it, never restore a stale snapshot.
+            save(home / "state.json", data)
+    except BaseException:
+        gate.stopping.set()
+        raise
+    finally:
+        admitted.set()
+    if not live:
+        _announce(control)
+    return gate
+
+
+def cold_monitor(http, control):
     threading.Thread(target=monitor, args=(http, control), daemon=True).start()
-    if tx:
-        # This is the commit point. After it, never restore a stale snapshot.
-        save(home / "state.json", data)
+    _announce(control)
+
+
+def _announce(control):
     try:
         save(control / "ready", settings.VERSION)
     except OSError:
         # The monitor may be offline, but the web service can still run.
         pass
-    return gate
+
+
+def _retire_deferred(home):
+    """Only a later worker can retire a superseded, formerly running host."""
+    try:
+        data = state(home)
+        stale = data.get("retiredUnits")
+        if (not stale or data.get("pending") or bundle(home, stale) == settings.BASE
+                or any(data.get(key, {}).get("id") == stale["id"]
+                       for key in ("active", "previousUnits"))):
+            return
+        retire(home, stale)
+        if not any(os.path.lexists(home / (prefix + stale["id"]))
+                   for prefix in ("release-", "backup-")):
+            data.pop("retiredUnits")
+            save(home / "state.json", data)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+        # Cleanup failure must not interfere with service or update polling.
+        pass
+
+
+def live_check(http, home):
+    """Handle a compatible offer without closing any of the three services.
+
+    No database migration or database restore is allowed here. The previous
+    installation stays intact. A cold change is left to the original launcher.
+    """
+    from live_units import Incompatible
+
+    app, units = http.app, http.units
+    pref = app.update_preference
+    before = units.current.version
+    if not pref.enabled() or app.update_gate.stopping.is_set():
+        return
+    release = source.latest(before)
+    if (not release or not source.higher(release.version, before)
+            or not pref.enabled() or app.update_gate.stopping.is_set()):
+        return
+    data = state(home)
+    if data.get("pending") or release.version == data.get("blocked"):
+        return
+    slot = stage(home, release)
+    committed = False
+    try:
+        path = bundle(home, slot)
+        if not packaged(path):
+            raise Incompatible()
+        update = units.prepare(path, release.version)
+        with pref.lock:
+            if (not pref.enabled() or app.update_gate.stopping.is_set()
+                    or units.current.version != before or state(home) != data):
+                return
+            previous = data.get("active")
+            new = dict(data, active=slot)
+            new.pop("blocked", None)
+            new.pop("notice", None)
+            # Keep the prior verified code. Unlike the full restart path, the
+            # in-process handoff only changes a pointer, never the workspace.
+            if previous:
+                new["previousUnits"] = previous
+            stale = data.get("previousUnits")
+            if (stale and stale != previous and stale != slot
+                    and bundle(home, stale) == settings.BASE):
+                new["retiredUnits"] = stale
+            units.activate(update, lambda: save(home / "state.json", new))
+            committed = True
+        if (stale and stale != previous and stale != slot
+                and bundle(home, stale) != settings.BASE):
+            retire(home, stale)
+    finally:
+        if not committed:
+            retire(home, slot)
+
+
+def live_monitor(http, control):
+    from live_units import Incompatible
+
+    app = http.app
+    stop = app.update_gate.stopping
+    due = 0
+    while not stop.is_set():
+        if not app.update_preference.enabled():
+            due = 0
+        elif time.monotonic() >= due:
+            try:
+                live_check(http, control.parent)
+            except Incompatible:
+                # Database, permission, protocol or process-level changes
+                # must go through the original snapshot and idle barrier.
+                if not stop.is_set() and app.update_preference.enabled():
+                    cold_monitor(http, control)
+                    return
+            except Exception:
+                # Keep the working version. Retry silently on the next poll.
+                pass
+            due = time.monotonic() + PERIOD
+        stop.wait(2)
 
 
 def bundle(home, slot):
@@ -401,6 +533,13 @@ def spawn(base, args, control):
     )
 
 
+def _running_version(version, data):
+    active = data.get("active")
+    if active and source.higher(active["version"], version):
+        return active["version"]
+    return version
+
+
 def wait_worker(child, home, control, version, enabled, trial, due=0):
     candidate = None
     pref = Preference(home)
@@ -419,8 +558,15 @@ def wait_worker(child, home, control, version, enabled, trial, due=0):
                     break
             trial = False
         allowed = enabled and pref.enabled()
-        if not allowed:
-            due = 0
+        expired = False
+        if candidate and allowed:
+            try:
+                version = _running_version(version, state(home))
+                expired = not source.higher(candidate["version"], version)
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError, source.UpdateError):
+                pass  # An unreadable state is not evidence that a slot is stale.
+        if not allowed or expired:
+            due = time.monotonic() + PERIOD if expired else 0
             if candidate:
                 try:
                     (control / "request").unlink(missing_ok=True)
@@ -436,21 +582,26 @@ def wait_worker(child, home, control, version, enabled, trial, due=0):
         ):
             due = time.monotonic() + PERIOD
             try:
+                version = _running_version(version, state(home))
                 release = source.latest(version)
                 if (
                     release
                     and pref.enabled()
+                    and source.higher(release.version, version)
                     and release.version != state(home).get("blocked")
                 ):
                     slot = stage(home, release)
-                    if not room_for_backup(settings.data_root(), home):
-                        retire(home, slot)
-                        raise RuntimeError("Snapshot unavailable")
-                    if child.poll() is None and pref.enabled():
-                        save(control / "request", slot["version"])
-                        candidate = slot
-                    else:
-                        retire(home, slot)
+                    try:
+                        if not room_for_backup(settings.data_root(), home):
+                            raise RuntimeError("Snapshot unavailable")
+                        version = _running_version(version, state(home))
+                        if (child.poll() is None and pref.enabled()
+                                and source.higher(slot["version"], version)):
+                            save(control / "request", slot["version"])
+                            candidate = slot
+                    finally:
+                        if not candidate:
+                            retire(home, slot)
             except Exception:
                 # Keep serving and retry at the next scheduled check.
                 due = time.monotonic() + PERIOD
@@ -511,6 +662,10 @@ def supervise(base, args, restart, writer):
                     return code
                 args = restart
                 try:
+                    version = _running_version(version, data)
+                    if not source.higher(candidate["version"], version):
+                        retire(home, candidate)
+                        continue
                     snapshot(root, home, candidate)
                     data.update(pending=dict(candidate, previous=version))
                     save(home / "state.json", data)

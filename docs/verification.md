@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.56 | 隔离测试覆盖更新时继续处理原任务、原会话补充、新请求换版、结果去重、更新失败及关闭自动更新。未使用真实飞书消息。 |
 | 班子 Banzi 0.2.0-alpha.55 | 在隔离的 Windows 环境中用真实 Codex 进程复现并验证群聊续聊、权限范围和撤销，用模拟侧栏库核对旧分组迁移。飞书收件测试使用模拟消息与资源，覆盖群附件直接引用、近期匹配、跨群拒绝和重复投递。尚未实测 Mac 桌面显示。 |
 | 班子 Banzi 0.2.0-alpha.54 | 模拟验证普通群聊不触发回复，点名时只参考本群前 30 分钟内最多 12 条普通文字，未获群消息读取权限时仍能处理点名。 |
 | 班子 Banzi 0.2.0-alpha.53 | 模拟验证飞书回查时以应用标识返回的群聊点名，核对原文和点名对象，拒绝内容或对象不符的消息。 |
@@ -70,6 +71,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.56** uses isolated tests to check old and new tasks, corrections, delivery deduplication, failed activations and opt-out. No live Feishu messages were sent.
 
 **Banzi 0.2.0-alpha.55** exercises group resume and revocation with real Windows Codex processes and synthetic chats. Project migration uses a simulated desktop store. Feishu fixtures cover quoted attachments, recent files, duplicate events and cross-group rejection. Mac desktop rendering remains unverified.
 
@@ -153,6 +156,14 @@ For an original desktop upgrade, inventory the existing launcher, projects, bind
 ### Optional checks for Feishu in China
 
 Use dedicated accounts and a small trusted Feishu audience. Check QR expiry, names, avatars, assistant creation, skill assignment and generated guides. Try an active-turn follow-up, a numbered question, formatted replies and file, image and video delivery. Verify owner history and teammate isolation. Another writer may prevent immediate steering. Check reconnect and deduplication. First-ever offline messages may lack a recovery cursor. Verify [shared page access](browser.md).
+
+## 运行中更新 · Live updates
+
+在临时安装中让两位班友分别发消息。第一位收到接收确认后切换兼容版本，随后给原会话补充说明，再让第二位开始新工作。核对前者沿用原执行进程，后者使用新版，两个会话分别只收到一次结果。切换时原有下载应能完成，刷新后显示新版。模拟提交失败时，原网页和消息处理应继续可用。
+
+可切换的范围包括页面资源、兼容的网页请求处理、飞书收发和任务执行逻辑。监听端口、飞书长连接、已有的 Codex 执行进程和本机数据库由原服务保留。修改表结构、权限、常驻程序、接口签名或依赖时，仍需整套升级。升级期间请保留原程序和工作区。
+
+In a temporary installation, start a task, apply a compatible update and send a correction to the original conversation. Start another conversation and verify the new code handles it. Each result should arrive once. In-flight downloads should complete. A failed activation should leave the original website and messages working. Changes to the host, permissions, storage, dependencies or process protocols require the regular idle upgrade.
 
 ## 本地自动化测试 · Automated checks
 

@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 import uuid
 from collections import OrderedDict, defaultdict
 from datetime import datetime
@@ -17,6 +17,7 @@ import deputy
 import dialogs
 import help_updates
 import horse_plans
+import native
 import plan_reports
 from native import Busy, GuidePending, Rejected, Unknown, find_turn, in_progress, key
 from settings import tr
@@ -615,7 +616,28 @@ class Collaboration:
         self.d.change(b, "完成", answer=content(finals[-1]))
 
 
+TASK_PROTOCOL = 1
+
+
+def task_unit(dispatcher, module):
+    """Bind verified task code to the single live queue, without another poller."""
+    implementation = getattr(module, "Dispatcher", None)
+    if (getattr(module, "TASK_PROTOCOL", None) != TASK_PROTOCOL
+            or not isinstance(implementation, type)
+            or getattr(implementation, "IN_FLIGHT", None) != dispatcher.IN_FLIGHT
+            or any(not callable(getattr(implementation, method, None))
+                   for method in ("_route_pending", "_pump_thread", "_accept"))):
+        raise ValueError("Incompatible task processor")
+    # Give each generation its own writer factory. The store, gate registry,
+    # collaboration inbox, arrival counters and all receipt indexes stay shared.
+    view = type("TaskUnit", (implementation,), {})
+    candidate = object.__new__(view)
+    candidate.__dict__ = dispatcher.__dict__
+    return candidate
+
+
 class Dispatcher:
+    writer_connection = native._Connection
     IN_FLIGHT = frozenset(("排队", "提交中", "核实中", "已提交", "插话", "交付中"))
     UNMATCHED = frozenset(("排队", "提交中", "核实中", "明确失败", "回执不明", "附件无法访问"))
 
@@ -637,6 +659,16 @@ class Dispatcher:
         self.help = Collaboration(self)
         self.dialogs = dialogs.Router(self)
         self._intake = set()
+        self._task_units = {}
+        self.units = None
+
+    def _current_task(self):
+        if self.units is None:
+            return self
+        unit = self.units.current.tasks
+        if unit.__dict__ is not self.__dict__:
+            raise RuntimeError("Wrong task dispatcher")
+        return unit
 
     def next_arrival(self):
         # Call under the intake lock, including for same-tick help requests.
@@ -645,6 +677,15 @@ class Dispatcher:
 
     def accept(self, c, request, text, files=(), via="web", origin=None, *, auto=False,
                group_context=None, group_source=None, group_issue=None):
+        runner = self._current_task()
+        with (native.task_writer(type(runner).writer_connection)
+              if self.units is not None else nullcontext()):
+            return runner._accept(c, request, text, files, via, origin, auto=auto,
+                                  group_context=group_context, group_source=group_source,
+                                  group_issue=group_issue)
+
+    def _accept(self, c, request, text, files, via, origin, *, auto,
+                group_context, group_source, group_issue):
         ensure(
             isinstance(text, str)
             and (text.strip() or files)
@@ -797,9 +838,15 @@ class Dispatcher:
             self.s.put(b["id"], b)
 
     def stop(self, cid):
-        for b in self.batch(cid):
-            if b["status"] not in ["完成", "飞书已接受", "回执不明", "明确失败"]:
-                self.change(b, "已停止")
+        with self.s.lock:
+            for b in self.batch(cid):
+                if b["status"] not in ["完成", "飞书已接受", "回执不明", "明确失败"]:
+                    self.change(b, "已停止")
+            # Revoked jobs will no longer be polled. A running poll already
+            # has its own reference and still holds the per-thread gate.
+            for job in list(self._task_units):
+                if job[0] == cid:
+                    self._task_units.pop(job, None)
 
     def check_access(self, b):
         if b["via"] == horse_plans.VIA:
@@ -1047,18 +1094,41 @@ class Dispatcher:
         return record
 
     def work(self, job):
-        cid, tid = job
-        if not self.gates[job].acquire(False):
-            return
         try:
-            if tid is None:
-                self.route_pending(cid)
-            else:
-                self.pump_thread(cid,tid)
+            self._dispatch(job)
         except (OSError, Rejected, Unknown, ValueError, KeyError):
             pass
+
+    def _dispatch(self, job):
+        cid, tid = job
+        gate = self.gates[job]
+        if not gate.acquire(False):
+            return
+        try:
+            if self.units is None:
+                if tid is None:
+                    return self._route_pending(cid)
+                return self._pump_thread(cid, tid)
+            runner = self._current_task()
+            if tid is None:
+                with native.task_writer(type(runner).writer_connection):
+                    return runner._route_pending(cid)
+
+            # Only this thread's gate can change its owner. Keep the original
+            # code even across an uncertain start or a delayed Feishu receipt.
+            with self.s.lock:
+                runner = self._task_units.setdefault(job, runner)
+            try:
+                with native.task_writer(type(runner).writer_connection):
+                    runner._pump_thread(cid, tid)
+            finally:
+                with self.s.lock:
+                    active = self.IN_FLIGHT - {"排队"}
+                    if not any(row[:2] == job and row[4] in active
+                               for row in self._index_jobs().values()):
+                        self._task_units.pop(job, None)
         finally:
-            self.gates[job].release()
+            gate.release()
 
     def resolve_plan(self, c, turn, todo):
         if not deputy.owner_chat(c):
@@ -1121,7 +1191,10 @@ class Dispatcher:
         for tid in dict.fromkeys(b["thread"] for b in self.batch(cid, states=self.IN_FLIGHT)):
             self.pump_thread(cid, tid)
 
-    def route_pending(self,cid):
+    def route_pending(self, cid):
+        self._dispatch((cid, None))
+
+    def _route_pending(self,cid):
         t = self.team.get()
         base = t["chats"].get(cid)
         batch = self.batch(cid, states=self.IN_FLIGHT)
@@ -1149,6 +1222,9 @@ class Dispatcher:
             self.wake.set()
 
     def pump_thread(self, cid, tid):
+        self._dispatch((cid, tid))
+
+    def _pump_thread(self, cid, tid):
         t = self.team.get()
         c = t["chats"].get(cid)
         todo = [b for b in self.batch(cid, states=self.IN_FLIGHT)
@@ -1309,6 +1385,15 @@ class Dispatcher:
                 self.dialogs.remember(b, receipts)
             except Exception:
                 self.change(b, "回执不明")
+        # One poll may finish an old turn and find new work for that same
+        # conversation. Let the next poll admit it through the new code. A
+        # correction to a still-running turn stays with its original writer.
+        if (self is not self._current_task()
+                and not any(b["status"] != "排队" and b["status"] in self.IN_FLIGHT
+                            for b in todo)):
+            if any(b["status"] == "排队" for b in todo):
+                self.wake.set()
+            return
         pending = []
         first_help = next((b for b in todo if b["status"] == "排队"
                            and b["via"] == Collaboration.VIA), None)
@@ -1379,6 +1464,11 @@ class Dispatcher:
             return
         client = str(uuid.uuid4())
         with self.s.lock:
+            # Access checks and file preparation may have spanned a switch.
+            # A queued request still has no external effect at this point.
+            if not ongoing and self is not self._current_task():
+                self.wake.set()
+                return
             fresh = self.team.get()
             if not all(self.valid(fresh, b) and b["status"] == "排队"
                        and self.s.get(b["id"]) == b for b in pending):
