@@ -34,6 +34,10 @@ macOS 先在独立 Python 环境安装 app/requirements-macos.txt。On macOS ins
 
 ## 发布前 · Before release
 
+通用组件、加载入口与测试在同一源码目录维护。新增运行组件要同时核对全新安装和原工作区升级，不能依赖安装包外的脚本。运营方登记文件、凭据、业务规则和数据保存在安装包外。部署后运行 `python -B -X utf8 tools/release.py --check-install <安装目录>`，逐个比对应用文件，并检查是否多出未打包的运行脚本。
+
+Keep shared behavior in one source tree and exercise both a clean install and an upgrade. Only operator-specific registrations, providers and data live outside the release. After deployment run `python -B -X utf8 tools/release.py --check-install <directory>` to verify the installed files and catch extra runtime scripts.
+
 先看[发布检查清单](verification.md)，确认各版本已验证的功能和仍需实机核对的项目。
 
 Review the [release checklist](verification.md) for verified features and outstanding device checks.

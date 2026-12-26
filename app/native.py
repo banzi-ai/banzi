@@ -579,8 +579,10 @@ class _Connection:
                     overrides = self.profile["args"]
                     tools = self.profile.get("desktopTools", {})
                 else:
+                    from extensions import combined_servers
+
                     overrides, tools = runtime(self.profile, self.root)
-                    tools = scoped_servers(tools)
+                    tools = scoped_servers(combined_servers(tools, self.profile.get("desktopTools", {})))
                 args = [
                     exe,
                     *overrides,
@@ -921,6 +923,7 @@ class _Connection:
         cfg = {"model_reasoning_effort": m["effort"]} if m["effort"] else {}
         if self.guest:
             from browser_tool import servers
+            from extensions import combined_servers
             from provider_config import scoped_servers
 
             if c.get("uid") in (None, "owner") or not c.get("verifiedProfile"):
@@ -930,14 +933,17 @@ class _Connection:
                         "Unverified teammate permissions.",
                     )
                 )
+            tools = (self.profile or {}).get("desktopTools", {})
+            if not settings.desktop():
+                tools = scoped_servers(combined_servers(
+                    servers((self.profile or {}).get("browser")), tools
+                ))
             cfg.update(
                 {
                     "memories.use_memories": False,
                     "memories.generate_memories": False,
                     "shell_environment_policy.inherit": "core",
-                    "mcp_servers": (self.profile or {}).get("desktopTools", {})
-                    if settings.desktop()
-                    else scoped_servers(servers((self.profile or {}).get("browser"))),
+                    "mcp_servers": tools,
                 }
             )
         params = dict(cwd=c["cwd"], model=m["model"], config=cfg)

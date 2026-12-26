@@ -41,7 +41,9 @@ class UnifiedBridgeTest(TestCase):
         self.bridge.pipes["helper"] = self.pipe
         self.sync = Mock()
         self.enterContext(
-            patch.dict(sys.modules, extensions=SimpleNamespace(sync_access=self.sync))
+            patch.dict(sys.modules, extensions=SimpleNamespace(
+                enabled=lambda team: True, sync_access=self.sync
+            ))
         )
         self.binding = dict(
             version="v1",
@@ -161,6 +163,17 @@ class UnifiedBridgeTest(TestCase):
         self.bridge.revoke(self.team.get(), self.cid)
         self.assertTrue(all(self.team.s.get(k) is None for k in records))
         self.assertIsNone(self.bridge.destination(job))
+
+    def test_fresh_install_syncs_grants_only_for_verified_teammates(self):
+        self.desktop.return_value = False
+        self.pipe.call.return_value = dict(ok=True, direct=True)
+        self.receive()
+        self.sync.assert_called_once_with(self.team, self.team.get()["chats"][self.cid])
+        for slot in ("webgrant:", "readgrant:", "webtab:"):
+            self.team.s.put(slot + "test-profile", {"active": True})
+        self.bridge.revoke(self.team.get(), self.cid)
+        for slot in ("webgrant:", "readgrant:", "webtab:"):
+            self.assertIsNone(self.team.s.get(slot + "test-profile"))
 
     def test_refresh_desktop_sidebar_only_for_unchanged_identity(self):
         self.pipe.call.return_value = {"from": "ou_guest", "name": "Updated"}

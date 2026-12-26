@@ -1,23 +1,37 @@
-# 班友如何读取共享网页
+# 班友可以用哪些网页和工具
 
-### 固定空间丢失时
+English below · [安全与隐私](SECURITY.md)
 
-班子在启动和使用时检查固定空间，不定时轮询。原空间仍在时按登记全名接续，编号变化不影响使用。确认原浏览器实例、有效绑定和稳定清单后，才会补建同名空白空间。升级后首次登记需要至少一个可核验的原空间。重名、实例变化或上次补建结果不明时停止。
+**平时用自然语言提问就行。** 班长只想让班友查一块看板时，配置下方的只读页面即可。需要点击、填表、上传或调用接口时，才需要本机管理员单独登记工具。安装、内推或绑定 Skill 本身都不会自动授予这些权限。
 
-补建不会还原标签页、登录或上次操作。请在该空间重新打开需要分享的页面。班友工具不会代为打开链接、登录或提交表单。
+| 想做什么 | 使用的工具 | 谁来准备 |
+| --- | --- | --- |
+| 查看已打开页面中的指定文字 | `banzi_page` | 班长指定页面和区域 |
+| 操作指定网站 | `ego_browser` 的 `browser` | 管理员登记站点，班长绑定对应 Skill |
+| 执行指定接口操作 | `banziapi` 的 `skill_api` | 管理员登记经审查的程序，班长绑定对应 Skill |
+| 使用专用只读查询 | `banziread` | 管理员登记一对读工具和查询程序，班长绑定该 Skill |
 
-### Missing spaces
+班友需通过飞书单聊身份和会话隔离检查。每个牛马只使用自己的固定 Ego 空间。共享文字和工具结果可能进入模型及聊天记录，班长可以查看记录。演示模式不连接真实浏览器。
 
-Banzi checks at launch and on use without periodic scans. It matches the registered full name even when IDs change. It can recreate a blank space only after verifying the browser instance, binding and stable inventory. Initial enrollment after an upgrade requires at least one verifiable existing space. Ambiguity, a different installation or an uncertain creation result stops recovery.
+## 固定空间找不到时
 
-Reopen the approved tab in the replacement space. Recovery cannot restore tabs, sign-in or previous actions. The shared reader never navigates to a site, signs in or submits a form.
+班子可以比 Ego 先启动。运行期间会检测 Ego 进程是否启动或重启，等它稳定约两分钟后核对空间清单，使用时也会检查。**不会定时巡检标签页或网页内容。** 班子按登记全名匹配空间，编号变化不影响接续。
 
-班长选择要共享的页面和数据区域。班友在飞书提问时，成员可用 `banzi_page` 从自己的固定 Ego 空间读取指定内容。配置一次即可查询，工具不会弹出逐次批准请求。演示模式使用模拟数据，没有真实浏览器连接。
+核实原实例、绑定和稳定清单后，才会给确实缺失的空间补建同名空白空间。首次登记要有至少一个可核实的原空间。重名、实例不符或上次创建结果不明时会停止相应操作。**补建无法还原登录、标签页或上次操作。** 请在该空间重新登录、打开页面，先核对上次提交结果，避免重复提交。
 
-1. 只从可信来源安装 Skill，检查文件中是否包含凭据或不应共享的资料。将 Skill 绑定给需要它的成员。
-2. 在社区版数据目录 `BanziCommunity/.private/` 下新建 `banzi-pages.json`，保存为 UTF-8。第一层键是绑定的 Skill 名，第二层是页面名。下方为示例，请替换地址和选择器。
-3. 在该成员专属的 Ego 空间中登录，打开所配页面，保持一个匹配的标签。确认该区域全部文字都可以分享。启动或重启社区版，确保班友已能正常对话且通过隔离检查。
-4. 请班友提问，例如“读取 brief.daily 里的订单数”。工具以 `{}` 列出可用名称，以 `{"page":"brief.daily"}` 读取指定页面。数据来自当前标签，若网页需要手动刷新，请先在 Ego 刷新。
+## 只分享一个页面区域
+
+新安装默认没有共享页面。独立安装使用下方的数据目录，文中的 `~` 指运行班子的系统用户主目录。
+
+| 系统 / System | 数据目录 / Data directory |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%/BanziCommunity` |
+| macOS | `~/Library/Application Support/BanziCommunity` |
+
+1. 把需要的 Skill 绑定给牛马。例如使用内置的 `brief`。
+2. 在数据目录的 `.private/banzi-pages.json` 保存下面的 UTF-8 示例，换成实际地址和选择器。两层键分别是 Skill 名和页面名。
+3. 在该牛马的固定空间中登录，保留一个匹配的标签。确认选定区域的所有文字都可以向班友分享。重启班子后，请班友问“查一下 brief.daily 的订单数”。
+4. 工具用 `{}` 列出已授权的名称，用 `{"page":"brief.daily"}` 读取当前内容。页面过期时请先在 Ego 刷新。
 
 ```json
 {
@@ -30,23 +44,95 @@ Reopen the approved tab in the replacement space. Recovery cannot restore tabs, 
 }
 ```
 
-**共享范围**　所有绑定这个 Skill 的成员都适用，每个成员仅访问自己的固定空间。能与该成员对话的班友可以获得该区域的数据。请勿共享包含私人资料、口令或凭据的区域。共享文字会进入模型和会话。班长能查看会话记录。
+仅支持带路径或结尾斜杠的公网 HTTPS 地址，域名使用小写。不要带端口、查询参数、片段或编码路径。使用唯一匹配的 `#id` 或 `.class`，最多 32 页，每次最多 16,384 个可见字符。空间忙、地址变化、匹配数量不对或结果过长时不返回内容。此工具不能打开链接、刷新、操作表单、跨框架读取或运行脚本。
 
-**支持范围**　页面使用公网 HTTPS 地址，采用小写域名，地址必须包含路径或末尾斜杠，不支持端口、参数、片段、编码路径或内网地址。只支持唯一匹配的 `#id` 或 `.class`，最多配置 32 页。每次最多读取 16,384 个字符的可见文本。空间占用、页面地址变化、元素缺失、结果过长或匹配不唯一时不返回内容。工具不打开链接、不刷新、不操作表单、不读取跨框架内容，不接受自定义脚本。它不会代替班长执行登录、发布或付款。
+所有绑定该 Skill 的牛马都适用，各自只读取自己空间内的内容。删除或修改条目后，原授权在下次读取时失效。新增或修改后重启班子。已有只读配置可继续使用，不会因登记其他工具而变成可写。
 
-**关闭**　删除或修改配置条目后，原授权在下次读取时失效。新增或更新的配置需重启后启用。导入 Skill 本身不会开启浏览器共享。配置只存于本机，无需提交给项目。
+## 本机管理员可选的工具登记
 
-# Shared page access for teammates
+**只读页面无需办理这一步。** 登记的 Python 程序能以本机运行账号的权限执行。先审查来源和代码，使用专门的低权限测试账号，避免授权同时承载私人资料的网站。禁止把密钥、登录状态或真实配置放进 Skill、内推包或公开仓库。
 
-The owner can share a selected section of an existing Ego tab. A member can then answer Feishu questions using `banzi_page` without a per-query approval prompt. Demo mode uses simulated data and never connects to Ego.
+下面是仅用于核对格式的虚构站点，不含 Python 代码。请使用测试环境，保留已有登记，避免覆盖其他工具。
 
-1. Import only trusted Skills. Check that their files contain no credentials or private material, then bind the desired Skill to a member.
-2. Create `BanziCommunity/.private/banzi-pages.json` under the local data directory. Use UTF-8 and the example above. The keys identify the bound Skill and page. Replace the sample address and selector.
-3. In the member’s assigned Ego space, sign in and leave exactly one matching tab open. Check that all text in that section can be shared. Restart Banzi Community and check that teammate chat and isolation checks work.
-4. A teammate can ask “How many orders are shown in brief.daily?” The tool accepts `{}` to list available names and `{"page":"brief.daily"}` to read the matching section. It reads the current tab. Refresh in Ego first if the page is stale.
+1. 准备本机 Skill `~/.codex/skills/sample-team/SKILL.md`，文件头包含 `name: sample-team` 和 `description`。避免与内置 Skill 重名。在它旁边创建 `.local-api/sites.json`，按下方示例填写。
+2. 计算 `sites.json` 实际文件的 SHA-256，将下方第二个示例中的占位值替换为 64 位小写十六进制摘要。按 UTF-8 保存到 `~/.codex/banzi-local/registry.json`。这里使用系统主目录下的 `.codex`，即使指定了其他 `CODEX_HOME` 也一样。
+3. 单独计算最终 `registry.json` 的 SHA-256，将摘要本身作为一行纯文本写入数据目录的 `.private/installed_skills.sha256`。原桌面安装沿用原工作区和程序目录中的旧校验文件。不要移动它。请使用普通文件，不要使用软链接或硬链接。
+4. 等工作空闲后重启班子，在“我的牛马”绑定刚登记的本机 Skill。由可访问该牛马的班友发起新的飞书单聊消息，先用 `sites` 核实获准站点。只查询测试内容，不提交表单。
 
-**Scope** applies to all members with this Skill, each in their own space. Anyone with access to that agent can receive the shared data. Keep credentials and private information outside the selected area. Shared text can reach the model and conversation history. The owner can review conversations.
+### sites.json
 
-**Limits** include public HTTPS addresses with lowercase domains and an explicit path or trailing slash. Ports, queries, fragments, encoded paths and private addresses are excluded. Use a unique `#id` or `.class`. Configure up to 32 pages. Each read supports up to 16,384 characters of visible text. Mismatched addresses, busy spaces, duplicate matches and missing or oversized results fail closed. The tool never navigates, refreshes, operates forms, reads child frames or accepts scripts. It cannot sign in, publish or pay.
+```json
+{
+  "version": 1,
+  "skill": "sample-team",
+  "sites": ["https://reports.example.org/board"],
+  "extra": [],
+  "rules": {"https://reports.example.org": {}}
+}
+```
 
-**Revocation** takes effect on the next read when you edit or remove an entry. Restart after adding or changing a grant. Importing a Skill alone grants no browser access. Keep this file local.
+### registry.json
+
+```json
+{
+  "version": 1,
+  "files": {"sample-team": {"sites.json": "<sha256-of-sites.json>"}},
+  "entries": {}
+}
+```
+
+- **站点范围**。`sites` 和 `extra` 都会授权对应 HTTPS 来源，`rules` 中每个来源有一项。**示例中的 `/board` 是入口，授权范围可能包括同一来源下的其他页面。** 可用操作包括点击、填表和上传本会话目录内允许的文件。部分敏感操作会被拦截。遇到登录或验证码，请由账号持有人处理。
+- **API**。`files` 按 Skill 名列出 `.local-api` 下每个经审核文件的文件名和摘要。`entries` 仅用于接口，格式为 `{"sample-team":["sample-team","service.py"]}`，依次指向已登记的提供方和 Python 入口文件。先在 `files` 登记该文件。站点规则与 API 可以分别启用。使用 `list` 查看允许的操作。
+- **只读工具**。同一提供方需登记 `metric_tool.py` 和 `shared_read.py`，只能有一个读工具提供方。仅做只读查询时可保持 `entries` 为空。接口和查询程序的合成示例见源码仓库的 `app/tests/test_installed_skills.py`。
+- **撤销**。只停某个牛马时解除对应 Skill 绑定。停用指定工具时删除相应登记项，重新计算清单摘要。停用全部登记工具时移除校验文件。变更后空闲重启，并用新消息核对工具列表。已提交的操作不会自动撤销。若要停止某位班友使用，请同时在飞书撤销访问。
+
+# Web pages and tools for teammates
+
+**Ask in ordinary language.** For a dashboard lookup, configure only a read-only page. For interactions or API calls, a local administrator must also register the trusted tools. Importing, referring or assigning a Skill alone grants no such access.
+
+| Goal | Tool | Setup |
+| --- | --- | --- |
+| Read selected text on an open tab | `banzi_page` | The owner selects a page and section |
+| Interact with a site | `browser` on `ego_browser` | Register the sites and assign the Skill |
+| Call named operations | `skill_api` on `banziapi` | Register a reviewed provider and assign the Skill |
+| Run a dedicated read-only query | `banziread` | Register a reader pair and assign its Skill |
+
+Feishu teammates need a verified direct message and an isolated chat. Each agent uses its own Ego space. Shared text and results can reach the model and conversation history. The owner can review conversations. Demos never connect to a real browser.
+
+## Missing Ego spaces
+
+Banzi can start before Ego. It watches for a new Ego process, lets it settle for about two minutes, then checks the space inventory. It also verifies spaces on use. **There is no periodic inspection of tabs or page content.** Banzi matches the full registered name even when IDs change.
+
+Only a verified instance, binding and stable inventory allow a missing space to be recreated with the same name. Initial enrollment needs at least one verifiable existing space. A duplicate, a different instance or an uncertain previous creation stops the affected action. **A blank replacement cannot restore sign-in, tabs or prior actions.** Sign in again in that space, open the required pages and check previous submissions before repeating anything.
+
+## Share one read-only section
+
+Fresh installations share no pages. Find the standalone data directory in the Windows and macOS table above. Here `~` means the home directory of the OS user running Banzi.
+
+1. Assign a Skill such as the built-in `brief` to the agent.
+2. Save the first JSON example above as UTF-8 in `.private/banzi-pages.json` inside the data directory. Replace the URL and selector. The two levels of keys identify the Skill and page.
+3. In the agent’s assigned space, sign in and leave one matching tab open. Check that the entire selected section can be shared. Restart Banzi and ask a teammate to request the order count from `brief.daily`.
+4. The reader accepts `{}` to list available names and `{"page":"brief.daily"}` to read the current section. Refresh in Ego first if the page is stale.
+
+Use a public HTTPS URL with a lowercase domain and explicit path or trailing slash. Omit ports, queries, fragments and encoded paths. Use one unique `#id` or `.class`. The maximum is 32 pages and 16,384 visible characters per read. Busy spaces, changed addresses, missing or duplicate matches and oversized results yield no content. This reader cannot navigate, refresh, operate forms, read child frames or run scripts.
+
+All agents assigned that Skill can read the section in their own spaces. Removing or editing a page invalidates the previous grant on the next read. Restart after additions or changes. Existing page settings remain read-only when other tools are enabled.
+
+## Optional local registration for administrators
+
+**Skip this for read-only pages.** Python providers run with the local service account’s privileges. Review their code and origin, use a limited test account and avoid sites that also hold private information. Keep credentials, sign-ins and real configurations out of Skills, referral packages and public repositories.
+
+The two JSON examples above use a fictional site and contain no executable code. Use a test environment and preserve existing registrations.
+
+1. Prepare `~/.codex/skills/sample-team/SKILL.md` with `name: sample-team` and a description in its front matter. Avoid built-in names. Save the site example above in `.local-api/sites.json` alongside it.
+2. Compute SHA-256 over the actual bytes of `sites.json`. Replace the placeholder in the registry example above with the 64 lowercase hexadecimal digits. Save the UTF-8 registry at `~/.codex/banzi-local/registry.json`. This path uses the OS home directory even with a custom `CODEX_HOME`.
+3. Hash the finished registry file separately. Save only that lowercase digest on one plain-text line in `.private/installed_skills.sha256` in the data directory. Existing desktop installations keep their workspace and original pin beside the program. Use regular files without symbolic or hard links.
+4. Restart Banzi when idle, assign the registered local Skill under **My team**, then send a fresh Feishu direct message as an authorized teammate. Check `sites` first. Use synthetic data and avoid submitting forms.
+
+**Scope.** Both `sites` and `extra` authorize HTTPS origins. Include one `rules` entry per origin. **The example path `/board` is an entry point. Other pages on that origin may be accessible.** Interactions can include clicks, form input and uploads of eligible files from this chat’s workspace. Some sensitive actions are blocked. Leave sign-in and verification to the account holder.
+
+**APIs.** Under `files`, map each Skill to its reviewed file names and SHA-256 digests in `.local-api`. An optional `entries` mapping such as `{"sample-team":["sample-team","service.py"]}` identifies the registered provider and Python entry point. Register that file under `files` first. Sites and APIs can be enabled independently. Use `list` to inspect available operations.
+
+**Dedicated reader.** Register `metric_tool.py` and `shared_read.py` together under a single provider. Only one reader provider is supported. For a reader alone, leave `entries` empty. The source repository includes synthetic examples in `app/tests/test_installed_skills.py`.
+
+**Revocation.** Unbind a Skill to remove it from one agent. To disable a tool, remove its registration and update the registry digest. Remove the pin to disable all registered tools. Restart when idle and check the tool list in a new message. Already submitted actions cannot be undone this way. Revoke access in Feishu to remove a teammate.

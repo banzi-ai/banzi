@@ -13,7 +13,13 @@ from native import Rejected
 
 class TestSkillApi(TestCase):
     def setUp(self):
-        self.profile = "banzi_" + "1" * 16
+        self.profile = "banzi_" + "1" * 20
+        mode = patch("settings.desktop", return_value=False)
+        mode.start()
+        self.addCleanup(mode.stop)
+        guest = patch("settings.is_guest_enabled", return_value=True)
+        guest.start()
+        self.addCleanup(guest.stop)
         self.nonce = "a" * 64
         self.chat = dict(
             cid="a:m",

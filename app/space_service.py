@@ -105,7 +105,8 @@ class Inbox:
             )
         except Exception:
             pending = private / ("ego-pending-" + guard.digest([mid, name]))
-            reply("uncertain" if pending.exists() else "failed")
+            restart = self.team.s.get("desktop:ego-restart:pending:v1")
+            reply("uncertain" if pending.exists() or restart == guard.digest(name) else "failed")
             return
         reply("ready")
 

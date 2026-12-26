@@ -298,6 +298,24 @@ class WebModes(TestCase):
                     self.scoped(desktop, action)
                 self.assertNotIn("private detail", str(rejected.exception))
 
+    def test_registered_connectors_do_not_enable_legacy_management(self):
+        app = make_app(False)
+        self.assertIsNone(app.role("old-manager"))
+        self.assertEqual(app.roles, ("owner",))
+        with patch("extensions.enabled", return_value=True):
+            for action in ("read", "skill"):
+                with patch("extensions.serve_" + action, return_value={"ok": True}) as serve:
+                    self.scoped(app, action)
+                    serve.assert_called_once()
+                    for args in (dict(grants=()), dict(grants=("a", "b")), dict(extra={"path":"file"})):
+                        with self.assertRaises(Rejected):
+                            self.scoped(app, action, **args)
+                    app.demo = True
+                    with self.assertRaises(Rejected):
+                        self.scoped(app, action)
+                    app.demo = False
+                    serve.assert_called_once()
+
 
 class SummaryPages(TestCase):
     def setUp(self):

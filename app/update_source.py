@@ -28,6 +28,8 @@ _MAX_ZIP = 64 * _MIB
 _REQUIRED = frozenset(
     """
 launch.py settings.py team.py native.py site_app.py bridge.py codex_runtime.py
+extensions.py ego_recovery.py ego_recovery.mjs scoped_browser.py guest_browser.mjs
+installed_skills.py skill_clients.py shared_read.py metric_tool.py browser_tool.py skill_api.py skill_api_tool.py
 ui.js index.html package.json package-lock.json Start-Windows.cmd Start-Mac.command
 requirements-macos.txt
 """.split()
@@ -243,6 +245,10 @@ def _unpack(source, stage, release):
                         "node_modules",
                         "auth.json",
                         "desktop-rules.txt",
+                        "installed_skills.sha256",
+                        ".local-api",
+                        "registry.json",
+                        "banzi-local",
                         "__pycache__",
                     }
                 )

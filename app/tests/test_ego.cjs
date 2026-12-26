@@ -107,6 +107,7 @@ test('duplicate tab, wrong address, redirect, absent or oversized result cannot 
 
 const probe = async (...args) => (await import('../space_guard.mjs')).probe(...args);
 const desktopName = 'Writer · B (1) · 0db00c';
+const recover = async (...args) => (await import('../ego_recovery.mjs')).recover(...args);
 function guard(options={}) {
   const rows = structuredClone(options.rows ?? [{id:0,name:''}]);
   const created = [], finished = [];
@@ -128,6 +129,35 @@ function guard(options={}) {
   };
   return {api,rows,created,finished};
 }
+
+test('restart and on-demand checks agree about bindings and creation in both formats', async()=>{
+  for (const names of [[desktopName,'Other · a10c23'],[name,'Banzi · Other · 0123456789ab']]) {
+    const {api,created,finished,rows} = guard();
+    const before = await recover({names},api);
+    assert.deepEqual(Object.keys(before).sort(),['fingerprint','states']);
+    assert.deepEqual(before.states,['missing','missing']);
+    assert.equal((await probe({name:names[0]},api)).fingerprint,before.fingerprint);
+    const create = {names,index:0,expected:before.fingerprint};
+    const after = await recover(create,api);
+    assert.deepEqual(after.states,['present','missing']);
+    assert.equal((await probe({name:names[0]},api)).fingerprint,after.fingerprint);
+    await assert.rejects(recover(create,api));
+    assert.deepEqual(created,[names[0]]);
+    assert.deepEqual(finished,[{keep:'all'}]);
+    assert.deepEqual(rows[0],{id:0,name:''});
+  }
+});
+
+test('duplicate roster suffixes and similar names can never trigger batch creation',async()=>{
+  for (const names of [[name,name],[name,name.replace('Helper','Other')],
+    [desktopName,'Other · 0db00c'],['Writer · 0db00c','WRITER · fb1234']]) {
+    const {api,created} = guard();
+    const before = await recover({names},api);
+    assert.deepEqual(before.states,['conflict','conflict']);
+    await assert.rejects(recover({names,index:1,expected:before.fingerprint},api));
+    assert.deepEqual(created,[]);
+  }
+});
 
 test('one verified blank space in either naming scheme keeps the unnamed default', async()=>{
   for (const label of [name,desktopName,'Banzi · A/B & C · abcd12345678']) {

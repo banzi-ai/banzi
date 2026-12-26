@@ -281,6 +281,9 @@ class UpdateSourceTests(unittest.TestCase):
             ".codex-community/auth.json",
             "auth.json",
             "desktop-rules.txt",
+            "installed_skills.sha256",
+            "registry.json",
+            "skills/sample/.local-api/sites.json",
             "docs/.env",
         ):
             with self.subTest(name=name):

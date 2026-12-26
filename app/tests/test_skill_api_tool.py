@@ -1,4 +1,4 @@
-"""Exercise the desktop skill transport without live endpoints or installed profiles."""
+"""Exercise the scoped skill transport without live endpoints or installed profiles."""
 
 import json
 from pathlib import Path
@@ -64,22 +64,22 @@ class SkillClient(TestCase):
         )
         self.conn.close.assert_called_once()
         self.nonce.return_value = "2" * 64
-        video = dict(
+        sample = dict(
             self.params,
-            operation="video",
+            operation="inspect",
             args={
-                "reference_image_urls": [
+                "items": [
                     "附件/样例.png",
                     "https://example.com/media.png",
                 ]
             },
         )
-        self.assertFalse(self.call(video)["result"]["isError"])
+        self.assertFalse(self.call(sample)["result"]["isError"])
         self.assertEqual(self.nonce.call_count, 2)
         self.assertEqual(
             self.conn.request.call_args.kwargs["headers"]["X-Read-Grant"], "2" * 64
         )
-        self.assertEqual(json.loads(self.conn.request.call_args.args[2])["args"], video)
+        self.assertEqual(json.loads(self.conn.request.call_args.args[2])["args"], sample)
         self.assertEqual(self.conn.request.call_args.args[1], "/api/scoped-skill")
 
     def test_no_implicit_grants_or_generic_transport_controls(self):
@@ -120,6 +120,33 @@ class SkillClient(TestCase):
         self.nonce.assert_not_called()
         self.connection.assert_not_called()
 
+    def test_standard_installation_needs_a_registry_and_uses_its_own_port(self):
+        self.desktop.return_value = False
+        self.profile = "banzi_" + "b" * 20
+        with (
+            patch("installed_skills.enabled", return_value=False) as enabled,
+            patch("settings.is_guest_enabled", return_value=True) as sharing,
+        ):
+            self.assertEqual(api.servers(self.profile), {})
+            self.assertIn("error", self.call(self.params))
+            self.connection.assert_not_called()
+            enabled.return_value = True
+            config = api.servers(self.profile)["banziapi"]
+            self.assertEqual(config["args"][-1], self.profile)
+            self.assertEqual(config["enabled_tools"], ["skill_api"])
+            self.assertFalse(self.call(self.params)["result"]["isError"])
+            self.connection.assert_called_once_with(
+                "127.0.0.1", settings.PORT, timeout=165
+            )
+            self.assertEqual(
+                self.conn.request.call_args.kwargs["headers"]["Origin"],
+                f"http://127.0.0.1:{settings.PORT}",
+            )
+            sharing.return_value = False
+            self.assertEqual(api.servers(self.profile), {})
+            self.assertIn("error", self.call(self.params))
+            self.connection.assert_called_once()
+
     def test_never_retry_or_leak_rejected_responses(self):
         secret = self.nonce.return_value
         for status, raw in (
@@ -153,7 +180,9 @@ class SkillClient(TestCase):
                 request = dict(self.params, operation="sample", args={"timeout": 9999})
                 self.assertFalse(self.call(request)["result"]["isError"])
                 policy.assert_called_once_with("sample", request["args"])
-                self.connection.assert_called_with("127.0.0.1", settings.DESKTOP_PORT, timeout=seconds)
+                self.connection.assert_called_with(
+                    "127.0.0.1", settings.DESKTOP_PORT, timeout=seconds
+                )
         self.assertEqual(settings.desktop_tool_seconds("banziread"), 390)
         self.assertEqual(settings.desktop_tool_seconds("ego_browser"), 180)
 

@@ -208,7 +208,7 @@ def serve(team, port, launch_browser):
 
             jobs.append(app.f.listener)
             jobs.append(lambda: review_service(team, stopping))
-            jobs.append(lambda: startup(team, stopping))
+            jobs.append(lambda: startup(team, stopping, gate))
             # run() admits these jobs only after the update gate is installed.
             jobs.append(lambda: space_service.serve(team, stopping, gate=gate))
             jobs.append(lambda: horse_plans.serve(app.d, stopping, gate=gate))

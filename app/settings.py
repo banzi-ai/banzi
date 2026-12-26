@@ -1,5 +1,7 @@
 """One codebase. Existing desktop installations keep their workspaces in place."""
 
+import hashlib
+import json
 import locale
 import os
 import re
@@ -7,7 +9,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-VERSION = "0.2.0-alpha.50"
+VERSION = "0.2.0-alpha.51"
 
 
 PORT = 17831
@@ -96,6 +98,27 @@ def desktop():
     if _standalone:
         return False
     return _installed(BASE)
+
+
+def runtime_root():
+    """The server and its isolated helper processes must use the same store."""
+    return BASE / "工作区" if desktop() else data_root()
+
+
+def runtime_port():
+    return DESKTOP_PORT if desktop() else PORT
+
+
+def profile_name(cwd):
+    # Preserve existing grants without accepting an identifier from another layout.
+    encoded = json.dumps([str(cwd)], ensure_ascii=False).encode()
+    return "banzi_" + hashlib.sha256(encoded).hexdigest()[: 16 if desktop() else 20]
+
+
+def valid_profile(profile):
+    return isinstance(profile, str) and bool(
+        re.fullmatch("banzi_[a-f0-9]{16}" if desktop() else "banzi_[a-f0-9]{20}", profile)
+    )
 
 
 @lru_cache

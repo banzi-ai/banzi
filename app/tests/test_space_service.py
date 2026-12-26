@@ -170,6 +170,13 @@ class SpaceServiceTests(TestCase):
                          [("fake", self.name, self.missing["fingerprint"]), ("fake", self.name)])
         self.assertFalse(list(self.private.glob("ego-pending-*")))
 
+    def test_missing_startup_receipt_is_uncertain_without_duplicate_creation(self):
+        self.team.s["desktop:ego-restart:pending:v1"] = guard.digest(self.name)
+        self.probe.return_value = self.missing
+        self.send()
+        self.status("uncertain")
+        self.probe.assert_called_once_with("fake", self.name)
+
     def test_wrong_scope_extra_fields_invalid_id_and_stale_mail(self):
         self.send(scope="other")
         self.send(member="another")

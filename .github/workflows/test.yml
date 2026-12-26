@@ -28,4 +28,6 @@ jobs:
       - run: npm --prefix app test
       - run: node --check app/ego.mjs
       - run: node --check app/space_guard.mjs
+      - run: node --check app/ego_recovery.mjs
+      - run: node --check app/guest_browser.mjs
       - run: python -B -X utf8 tools/release.py --check

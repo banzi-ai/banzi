@@ -130,8 +130,8 @@ class App:
         self.t = team
         self.port = port
         self.demo = getattr(team, "demo", False)
-        # An installation's data layout determines its capabilities. Requests
-        # may never enable the desktop management API or scoped tool endpoints.
+        # Management remains limited to the original launcher. Scoped connectors
+        # have separate per-conversation grants, independent of the web role.
         self.desktop = settings.desktop() and not self.demo
         self.roles = ("owner", "management") if self.desktop else ("owner",)
         self.d = Dispatcher(team)
@@ -616,7 +616,9 @@ class Handler(BaseHTTPRequestHandler):
         ensure(n >= 0)
         scoped = route in ("/api/scoped-read", "/api/scoped-skill")
         if scoped:
-            ensure(app.desktop and n <= 128 * 1024)
+            from extensions import enabled
+
+            ensure(n <= 128 * 1024 and not app.demo and (app.desktop or enabled(app.t)))
         ensure(
             route == "/upload" or n <= 2 * 1024 * 1024,
             tr("请求过大", "Request too large."),
@@ -707,7 +709,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def listen(team, port=None):
     if port is None:
-        port = settings.DESKTOP_PORT if settings.desktop() else settings.PORT
+        port = settings.runtime_port()
     http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     try:
         http.app = App(team, http.server_port)

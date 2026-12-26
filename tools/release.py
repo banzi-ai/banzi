@@ -25,6 +25,8 @@ guides/banzi-skill-management/SKILL.md guides/banzi-team-operations/SKILL.md gui
 skills/brief/SKILL.md skills/content-planning/SKILL.md skills/data-analysis/SKILL.md skills/operations/SKILL.md
 banzi.png avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format.js codex_runtime.py demo.py deputy.py
 desktop_steer.ps1 ego.mjs extensions.py feishu.cjs guest_config.py i18n.js index.html install.py isolation.py
+ego_recovery.py ego_recovery.mjs scoped_browser.py guest_browser.mjs
+installed_skills.py skill_clients.py shared_read.py metric_tool.py
 forecast.py horse_plans.py launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json plan_reports.py protect.py
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
 skill_api.py skill_api_tool.py provider_config.py updater.py update_source.py space_guard.py space_guard.mjs space_service.py
@@ -40,6 +42,7 @@ tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
 __init__.py test_dialogs.py test_banzi_inference.py test_referral.py test_local_sidebar.py test_horse_plans.py test_plan_reports.py test_forecast.py
+test_recovery_parity.py test_scoped_browser.py test_guest_browser.cjs test_installed_skills.py test_connector_parity.py
 test_referral_install.py test_portable.py
 test_space_guard.py test_space_service.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
@@ -63,11 +66,18 @@ def source():
         not any(
             (directory / f).exists()
             for directory in (ROOT, ROOT / "app")
-            for f in (".安装标记", "工作区", ".private", "desktop-rules.txt")
+            for f in (".安装标记", "工作区", ".private", "desktop-rules.txt",
+                      "installed_skills.sha256", ".local-api", "banzi-local")
         ),
         "use a clean source checkout",
     )
     reviewed = set(MANIFEST + REPO_ONLY)
+    require(
+        all(not set(rel.split("/")).intersection(
+            {".private", ".local-api", "installed_skills.sha256", "banzi-local", "registry.json"}
+        ) for rel in reviewed),
+        "host files in release manifest",
+    )
     require(
         all(
             p.relative_to(ROOT).as_posix() in reviewed
@@ -151,12 +161,33 @@ def source():
     return "Banzi-Community-" + version, dict(sorted(payload.items()))
 
 
+def check_install(directory, payload):
+    """Compare runtime files, never collect private workspaces or local providers."""
+    base = Path(directory).resolve(strict=True)
+    require(base.is_dir(), "installation directory")
+    for name in APP_FILES:
+        path = base / name
+        require(
+            path.resolve(strict=True) == path and path.is_file()
+            and path.stat().st_nlink == 1 and path.read_bytes() == payload[name],
+            "installation differs from package: " + name,
+        )
+    for path in base.iterdir():
+        if (path.suffix.casefold() in {".py", ".pyw", ".mjs", ".cjs", ".js", ".ps1", ".cmd", ".command"}
+                and not path.name.startswith("test_")):
+            require(path.name in APP_FILES, "unpackaged runtime script in installation")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--check-install", type=Path, metavar="DIRECTORY",
+                        help="check the installed application against the same release payload")
     args = parser.parse_args()
     release, data = source()
-    if args.check:
+    if args.check_install:
+        check_install(args.check_install, data)
+    if args.check or args.check_install:
         mirror = json.loads((ROOT / "tools/latest.json").read_text("utf8"))
         require(mirror["version"] == release.removeprefix("Banzi-Community-")
                 and re.fullmatch("[0-9a-f]{64}", mirror["digest"])

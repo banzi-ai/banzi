@@ -6,6 +6,7 @@ import re
 import threading
 from pathlib import Path
 
+import settings
 import skill_api_tool
 from team import ensure, sender_context
 
@@ -14,7 +15,7 @@ _CAPACITY = threading.BoundedSemaphore(8)
 
 def dispatch(team, bridge, profile, nonce, op, request, *, browser, clients):
     """Use server-side binding data only. A chat cannot supply identity or transport."""
-    ensure(isinstance(profile, str) and re.fullmatch(r"banzi_[a-f0-9]{16}", profile))
+    ensure(settings.is_guest_enabled() and settings.valid_profile(profile))
     ensure(isinstance(nonce, str) and re.fullmatch(r"[a-f0-9]{64}", nonce))
     ensure(skill_api_tool._valid(op, request))
     skill, operation, args = (request[k] for k in ("skill", "operation", "args"))

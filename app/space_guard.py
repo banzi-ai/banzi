@@ -50,7 +50,7 @@ def file_ok(path):
 
 
 def root():
-    return BASE / "工作区" if settings.desktop() else settings.data_root()
+    return settings.runtime_root()
 
 
 @contextmanager
@@ -346,6 +346,9 @@ def ensure_space(
             return first["id"]
         require(not enroll_only and first["state"] == "missing")
         pinned()
+        # The restart worker and on-demand callers share one lock. Never
+        # repeat a creation whose reply was lost in the other entry point.
+        require(store.get("desktop:ego-restart:pending:v1") != digest(name))
         require(time.time() - started >= 120 and not pending.exists())
         for _ in range(2):
             if stop is not None:
@@ -447,8 +450,8 @@ def shared(store, scope, record_hash):
     return ensure_space(store, mid, authorize=authorize, expected_name=scope["name"])
 
 
-def startup(team, stop):
-    """Standalone launch only. One pass, no recurring inventory polling."""
+def startup(team, stop, gate=None):
+    """Run the same per-process guard as the existing desktop launcher."""
     if (
         settings.desktop()
         or getattr(team, "mockapi", True)
@@ -457,47 +460,11 @@ def startup(team, stop):
         or os.environ.get("BANZI_TEST_CODEX_OFFLINE")
     ):
         return
-    try:
-        with snapshot_store() as store:
-            members = store.get("team")["members"]
-            mids = [
-                mid
-                for mid, m in members.items()
-                if m.get("ready") and not m.get("retired")
-            ]
-            if not mids:
-                return
-            live = instance(store)
-            if not (team.root / ".private/ego-instance.v1").exists():
-                for mid in mids:
-                    if stop.is_set():
-                        return
-                    try:
-                        ensure_space(
-                            store,
-                            mid,
-                            authorize=lambda: None,
-                            stop=stop,
-                            enroll_only=True,
-                        )
-                        break
-                    except Exception:
-                        continue
-                else:
-                    return
-            delay = 120 - (time.time() - live[3])
-            if delay > 0 and stop.wait(delay):
-                return
-            for mid in mids:
-                if stop.is_set():
-                    return
-                try:
-                    ensure_space(store, mid, authorize=lambda: None, stop=stop)
-                except Exception:
-                    continue
-    except Exception:
-        # Offline, wrong instance, or no verified baseline. Retry on use only.
-        return
+    import extensions
+
+    require(team.s.root == team.root / ".private")
+    recovery = extensions._adapter("ego_recovery")
+    recovery.Guard(team.s, stop, portable=True).serve(gate)
 
 
 if __name__ == "__main__":

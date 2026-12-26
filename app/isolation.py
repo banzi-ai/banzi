@@ -10,7 +10,7 @@ from pathlib import Path
 
 from browser_tool import grant, servers
 from codex_runtime import child_environment
-from native import Rejected, codex_executable, guest_diagnostic, key
+from native import Rejected, codex_executable, guest_diagnostic
 from settings import tr
 
 
@@ -28,7 +28,7 @@ def profile(cwd, shared, tools=(), *, member=None):
     if not cwd.is_absolute() or cwd.resolve() != cwd or not cwd.is_dir():
         raise Rejected("Invalid guest workspace")
     desktop = settings.desktop()
-    name = "banzi_" + key(str(cwd))[: 16 if desktop else 20]
+    name = settings.profile_name(cwd)
     fs = {":minimal": "read", str(cwd): "write"}
     if tools and not desktop:
         raise Rejected("Desktop tools require desktop mode")
@@ -44,6 +44,10 @@ def profile(cwd, shared, tools=(), *, member=None):
         ):
             raise Rejected("Invalid guest skill directory")
         fs[str(path)] = "read"
+        if not desktop and os.path.lexists(path / ".local-api"):
+            # Operational code and site policies are consumed by the helpers,
+            # not by the guest shell or the language model.
+            fs[str(path / ".local-api")] = "none"
     fs.update(
         {
             str(cwd / "AGENTS.md"): "read",

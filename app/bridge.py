@@ -727,10 +727,11 @@ class Bridge:
         self.d.stop(cid)
         c = t["chats"].get(cid)
         if c and c.get("thread"):
-            if settings.desktop() and c.get("verifiedProfile"):
+            if c.get("verifiedProfile"):
                 for prefix in ("readgrant:", "webgrant:", "webtab:"):
                     self.s.put(prefix + c["verifiedProfile"], None)
-                self.s.put("desktop-proof:" + cid, None)
+                if settings.desktop():
+                    self.s.put("desktop-proof:" + cid, None)
             api = self.team.client(c)
             import dialogs
             for chat in dialogs.all_chats(self.team, c):
@@ -1088,10 +1089,11 @@ class Bridge:
                 self.team.save(t)
             m = self.team.member(t, mid)
             c = self.team.chat(t, m, uid)
-            if settings.desktop() and not owner and c.get("verifiedProfile"):
-                from extensions import sync_access
+            if not owner and c.get("verifiedProfile"):
+                from extensions import enabled, sync_access
 
-                sync_access(self.team, c)
+                if enabled(self.team):
+                    sync_access(self.team, c)
             origin = {
                 "version": a["version"],
                 "person": uid,

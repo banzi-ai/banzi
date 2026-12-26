@@ -1,4 +1,4 @@
-"""Desktop MCP client for named operations in the current agent's assigned skills."""
+"""MCP client for named operations in the current agent's assigned skills."""
 
 import http.client
 import json
@@ -43,28 +43,61 @@ SCHEMA = {
 IDENTIFIER = re.compile(r"[\w][\w.-]*")
 
 
-def servers(profile):
-    if not settings.desktop():
-        return {}
-    if not isinstance(profile, str) or not browser_tool.PROFILE.fullmatch(profile):
-        raise ValueError("Invalid desktop profile")
-    script = HERE / "skill_api_tool.py"
+def _active(profile):
+    if not settings.is_guest_enabled() or not settings.valid_profile(profile):
+        return False
+    if settings.desktop():
+        return True
+    from installed_skills import enabled
+
+    return enabled()
+
+
+def connector(profile, server, tools):
+    if not settings.valid_profile(profile):
+        raise ValueError("Invalid profile")
+    filename = {
+        "banziapi": "skill_api_tool.py",
+        "banziread": "metric_tool.py",
+        "ego_browser": "browser_tool.py",
+    }[server]
+    script = HERE / filename
     if (
         script.resolve() != script
         or not script.is_file()
         or script.stat().st_nlink != 1
     ):
         raise ValueError("Invalid skill helper")
+    # Existing Windows projects validate this exact command. On macOS, keep
+    # the isolated interpreter's site-packages for Keychain dependencies.
+    desktop = settings.desktop()
     return dict(
-        banziapi=dict(
-            command=str(Path(sys.executable).with_name("python.exe")),
-            args=["-I", "-S", "-B", "-X", "utf8", str(script), profile],
-            cwd=str(HERE),
-            tool_timeout_sec=settings.desktop_tool_seconds("banziapi"),
-            enabled_tools=[TOOL],
-            tools={TOOL: dict(approval_mode="approve")},
-        )
+        command=str(Path(sys.executable).with_name("python.exe"))
+        if desktop
+        else sys.executable,
+        args=[
+            "-I",
+            *(["-S"] if desktop or sys.platform != "darwin" else []),
+            "-B",
+            "-X",
+            "utf8",
+            str(script),
+            profile,
+        ],
+        cwd=str(HERE),
+        tool_timeout_sec=settings.desktop_tool_seconds(server),
+        enabled_tools=list(tools),
     )
+
+
+def servers(profile):
+    if settings.desktop() and not settings.valid_profile(profile):
+        raise ValueError("Invalid profile")
+    if not _active(profile):
+        return {}
+    server = connector(profile, "banziapi", [TOOL])
+    server["tools"] = {TOOL: dict(approval_mode="approve")}
+    return dict(banziapi=server)
 
 
 def _valid(op, params):
@@ -82,8 +115,8 @@ def _valid(op, params):
     args = params["args"]
     if not isinstance(args, dict) or (params["operation"] == "list" and args):
         return False
-    # The server validates the per-operation schema. Business inputs such as
-    # reference_image_urls are data and can never select the request target.
+    # The provider validates operation-specific inputs. The caller must never
+    # choose a request target or supply credentials.
     reserved = {
         "command",
         "cmd",
@@ -100,35 +133,37 @@ def _valid(op, params):
 
 
 def read(profile, op, args):
-    if (
-        not settings.desktop()
-        or not isinstance(profile, str)
-        or not browser_tool.PROFILE.fullmatch(profile)
-        or not _valid(op, args)
-    ):
+    if not _active(profile) or not _valid(op, args):
         raise ValueError()
-    data = json.dumps(
-        dict(profile=profile, op=TOOL, args=args), allow_nan=False
-    ).encode()
-    if len(data) > 128 * 1024:
-        raise ValueError()
-    # Always fetch the current grant from protected storage. No grants on
-    # argv, in the payload, or in tool output. Never follow redirects or retry.
-    nonce = browser_tool._nonce(profile)
     timeout = 165
     if args["operation"] != "list":
         from extensions import long_read
 
         if long_read(args["operation"], args["args"]):
             timeout = settings.LONG_READ_HTTP_SECONDS
-    conn = http.client.HTTPConnection("127.0.0.1", settings.DESKTOP_PORT, timeout=timeout)
+    return _post(profile, op, args, timeout)
+
+
+def _post(profile, op, args, timeout, *, reader=False):
+    data = json.dumps(dict(profile=profile, op=op, args=args), allow_nan=False).encode()
+    if len(data) > 128 * 1024:
+        raise ValueError()
+    # Always fetch the current grant from protected storage. No grants on
+    # argv, in the payload, or in tool output. Never follow redirects or retry.
+    nonce = (
+        browser_tool._nonce(profile, "readgrant")
+        if reader
+        else browser_tool._nonce(profile)
+    )
+    port = settings.runtime_port()
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         conn.request(
             "POST",
-            "/api/scoped-skill",
+            "/api/scoped-read" if reader else "/api/scoped-skill",
             data,
             headers={
-                "Origin": f"http://127.0.0.1:{settings.DESKTOP_PORT}",
+                "Origin": f"http://127.0.0.1:{port}",
                 "Content-Type": "application/json",
                 "X-Read-Grant": nonce,
             },
@@ -140,7 +175,9 @@ def read(profile, op, args):
         if len(raw) > 2 * 1024 * 1024:
             raise ValueError()
         body = json.loads(raw)
-        if not isinstance(body, dict) or nonce in json.dumps(body, allow_nan=False):
+        if (not reader and not isinstance(body, dict)) or nonce in json.dumps(
+            body, allow_nan=False
+        ):
             raise ValueError()
         return body
     finally:
@@ -176,12 +213,12 @@ def respond(profile, request):
                     ),
                 )
             ]
-            if settings.desktop()
+            if _active(profile)
             else []
         )
     elif method == "tools/call":
         args = params.get("arguments")
-        if not settings.desktop() or not _valid(params.get("name"), args):
+        if not _active(profile) or not _valid(params.get("name"), args):
             return dict(out, error=dict(code=-32602, message="不支持该业务操作或参数"))
         try:
             text = json.dumps(
@@ -215,11 +252,7 @@ def respond(profile, request):
 
 
 def main():
-    if (
-        len(sys.argv) != 2
-        or not settings.desktop()
-        or not browser_tool.PROFILE.fullmatch(sys.argv[1])
-    ):
+    if len(sys.argv) != 2 or not _active(sys.argv[1]):
         raise SystemExit(2)
     for line in sys.stdin.buffer:
         try:

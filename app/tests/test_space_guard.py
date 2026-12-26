@@ -272,27 +272,43 @@ class SpaceGuardTests(TestCase):
         )
         self.assertEqual(self.member["space"], 7)
 
+    def startup_app(self):
+        store = SimpleNamespace(root=self.private, get=self.store.get,
+                                put=self.store.__setitem__, put_many=self.store.update)
+        return SimpleNamespace(root=self.root, mockapi=None, s=store)
+
     def test_startup_cannot_enroll_from_a_missing_space(self):
-        self.probe.return_value = self.missing
         stop = Mock()
         stop.is_set.return_value = False
-        guard.startup(SimpleNamespace(root=self.root, mockapi=None), stop)
-        self.probe.assert_called_once_with("fake-cli", self.name)
+        stop.wait.side_effect = lambda seconds: seconds == 30
+        with patch("ego_recovery.query", return_value=dict(
+            states=["missing"], fingerprint="c" * 64
+        )) as batch:
+            guard.startup(self.startup_app(), stop)
+        self.assertEqual(batch.call_count, 3)
+        self.assertTrue(all(not c.kwargs for c in batch.call_args_list))
         self.assertFalse(self.pin.exists())
-        stop.wait.assert_not_called()
+        self.assertFalse(self.store.get("desktop:ego-restart:processed:v1"))
 
     def test_startup_checks_once_and_skips_disabled_or_retired_members(self):
         self.pin.write_text(self.live[0], encoding="ascii")
         self.team["members"]["old"] = dict(ready=True, retired=True)
         self.team["members"]["new"] = dict(ready=False)
-        app = SimpleNamespace(root=self.root, mockapi=None)
+        app = self.startup_app()
         stop = Mock()
         stop.is_set.return_value = False
-        stop.wait.return_value = True
-        app.demo = True
-        guard.startup(app, stop)
-        self.probe.assert_not_called()
-        app.demo = False
-        guard.startup(app, stop)
-        self.probe.assert_called_once_with("fake-cli", self.name)
-        stop.wait.assert_not_called()
+        stop.wait.side_effect = lambda seconds: seconds == 30
+        with patch("ego_recovery.query", return_value=dict(
+            states=["present"], fingerprint="d" * 64
+        )) as batch:
+            app.demo = True
+            guard.startup(app, stop)
+            batch.assert_not_called()
+            app.demo = False
+            guard.startup(app, stop)
+            guard.startup(app, stop)
+        self.assertEqual(batch.call_count, 3)
+        for call in batch.call_args_list:
+            self.assertEqual(call.args, (self.live, [self.name]))
+            self.assertFalse(call.kwargs)
+        self.assertEqual(self.store.get("desktop:ego-restart:processed:v1"), self.live[1])

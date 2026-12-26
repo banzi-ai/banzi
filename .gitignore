@@ -42,11 +42,11 @@ auth.json
 !/app/tests/test_*.cjs
 .安装标记
 desktop-rules.txt
-shared_read.py
-scoped_browser.py
-metric_tool.py
-skill_clients.py
-# Optional adapters and local automation
+# Never publish a host's approved providers, policies, or pin.
+.local-api/
+banzi-local/
+installed_skills.sha256
+# Private provider implementations and local automation
 *_api.py
 !/skill_api.py
 !/app/skill_api.py
@@ -57,7 +57,6 @@ skill_clients.py
 *_bridge.py
 !/app/tests/test_unified_bridge.py
 *_worker.py
-guest_browser.mjs
 readonly_python/
 /skills/member-*/
 /skills/banzi-*/

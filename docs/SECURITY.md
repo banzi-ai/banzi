@@ -2,15 +2,22 @@
 
 ## 适用范围
 
-班子 Banzi **0.2.0-alpha.34** 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
+班子 Banzi 供可信的本机操作者试用。服务仅绑定回环地址。请勿通过公网隧道、反向代理或端口转发共享本机管理页面。每次核对桌面提示中的端口和数字，拒绝未经本人发起的登录。在共享设备上使用独立的系统用户和浏览器配置。
 
-两种安装共用源码。独立安装使用专属数据目录，工作文件与原有项目分开。原桌面安装使用原入口、原工作区和本机已有的扩展。两种安装升级时都保留原登录和会话，不自动迁移。发布包不含原桌面团队的任何数据、账号凭据、私有技能或业务扩展。**不要把真实工作区、数据库、安装标记或扩展复制进解压目录。** 数据库中的绝对路径可能仍指向正在使用的文件。独立测试应使用合成数据。
+两种安装共用源码和通用工具。独立安装使用专属数据目录，工作文件与原有项目分开。原桌面安装继续使用原入口、工作区和已登记的本机工具。两种安装升级时都保留原登录和会话，不自动迁移。发布包包含工具加载、权限校验和空间恢复代码。各自的工作数据、凭据、私有技能、接口程序和登记文件只留在本机。**不要把真实工作区、数据库、安装标记或扩展复制进解压目录。** 数据库中的绝对路径可能仍指向正在使用的文件。独立测试应使用合成数据。
 
 SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAPI。macOS 通过钥匙串保存随机密钥，数据目录内的 keychain.id 用于定位密钥。附件、交付文件、工作记录、Codex 登录与会话资料另存本地，不属于 SQLite 值的加密范围。请按敏感数据管理整个目录及备份。勿把运行目录、令牌、登录二维码、用户标识、截图或真实消息提交到公开仓库。
 
 真实模式下，发给模型的任务和相关文件可能交给模型服务。Ego 会在同一浏览器安装中创建单独命名的工作空间。请自行确认其中登录的账号。
 
 班子运行时，协作请求和答复以明文 JSON 文件保存在发起会话的 `.banzi-help` 目录。班子会处理该目录中符合格式的请求。请把写入权限留给本会话，不向其中解压附件或同步外部文件。协作只转交必要的文字，沿用原发起人的身份。接收成员忙时单独排队，结果由原成员核实后回复。
+
+## 班友工具和信任范围
+
+- 默认不共享网页。已有的 `banzi_page` 只读配置只允许查看指定区域。站点交互、命名 API 和专用读工具需要管理员另行登记，并绑定对应的本机 Skill。请先看[配置示例和撤销方法](browser.md)。
+- 从 GitHub、内推包或聊天中导入同名 Skill 不会继承登记。登记的 Python 程序按本机服务权限运行，可能访问账号、修改数据或产生费用。SHA-256 用于核对文件完整性，不能证明程序安全。只登记审查过的文件，限制登记清单、校验文件和程序目录的写入权限。
+- 网页交互授权可能覆盖同一 HTTPS 来源的多个页面。请选择最小范围的账号和站点，避免私人账号。撤销工具不会取消已提交的操作，也不会清除会话中已分享的内容。
+- Ego 晚于班子启动时，班子会识别新进程，待稳定后核对空间。不会定时巡检标签页。补建空白空间无法恢复登录和标签，也不会重放任务。
 
 ## Codex 登录与本机确认
 
@@ -49,13 +56,20 @@ Use the repository's private **Report a vulnerability** feature if the maintaine
 
 Run locally under a trusted OS account. Never expose the administrative UI over a tunnel or a shared reverse proxy. Accept only login prompts you initiated and check the port and digits. Use a separate OS account and browser profile on shared machines.
 
-Banzi **0.2.0-alpha.34** uses the same code for both installation types. Standalone setup keeps work files in a dedicated data folder, separate from existing projects. Original desktop installations use their existing launcher, workspace and locally installed extensions. Upgrades preserve sign-ins and chats for both installation types without automatic migration. Releases exclude private data, credentials, custom skills and business extensions. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
+Banzi uses the same code and shared tools for both installation types. Standalone setup keeps work files in a dedicated data folder, separate from existing projects. Original desktop installations use their existing launcher, workspace and previously registered tools. Upgrades preserve sign-ins and chats for both installation types without automatic migration. Releases include provider loading, access checks and space recovery. Private data, credentials, custom Skills, provider programs and registrations stay local. **Never copy a live workspace, database, installation marker or extension into an extracted release.** Stored paths can still point to the original files. Use synthetic data for testing.
 
 Windows protects SQLite values with per-user DPAPI. On macOS the encryption key lives in Keychain and keychain.id identifies it. Attachments, outputs, work logs and the separate Codex sign-in and thread files are outside that protection. Treat the entire data folder and backups as sensitive.
 
 In live mode, model providers may process task content and files. Ego creates separate named spaces inside the local browser installation. Verify each signed-in account.
 
 While Banzi runs, it processes requests in the initiating chat's `.banzi-help` directory. Requests and replies are local, plain-text JSON files. Limit write access to that chat. Never extract attachments or sync external files into this directory. Share only necessary text. The helper works under the same requester's identity in a separate turn. The requesting agent checks the result and replies to the user.
+
+## Teammate tools and trust
+
+- Fresh installations share no pages. Existing `banzi_page` settings allow read-only access to selected sections. Site interactions, named APIs and dedicated readers require separate local registration and assignment of the matching Skill. See [setup and revocation](browser.md).
+- Importing a same-name Skill from GitHub, a referral or a chat never transfers a registration. Registered Python providers run with the local service account’s privileges. They may access accounts, change data or incur charges. SHA-256 checks file integrity but cannot establish safety. Review each provider and restrict write access to the registry, pin and program directories.
+- Site access may include multiple pages on the same HTTPS origin. Use narrowly scoped accounts and sites. Avoid personal accounts. Revoking access cannot cancel submitted operations or erase content already shared in chats.
+- When Ego starts later, Banzi detects the new process and checks spaces after it settles. There are no periodic inspections of tabs. Recreating an empty space cannot restore tabs or sign-in and never replays a task.
 
 ## Codex sign-in and local access
 

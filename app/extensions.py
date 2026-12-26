@@ -1,8 +1,4 @@
-"""Compatibility boundary for a pre-existing desktop installation.
-
-Local adapters are supplied by the installation. A standalone service never
-loads them. The public package contains neither the adapters nor their data.
-"""
+"""Shared connectors. Only operator-approved bindings and data are host-local."""
 
 import logging
 from functools import lru_cache
@@ -13,32 +9,30 @@ import settings
 from native import Rejected
 
 BASE = Path(__file__).resolve().parent
-_LOCAL = ("shared_read", "scoped_browser", "metric_tool", "skill_clients", "ego_recovery")
+_BUNDLED = ("shared_read", "scoped_browser", "metric_tool", "skill_clients", "ego_recovery")
 
 
 @lru_cache
 def _load(name):
-    if name not in _LOCAL:
+    if name not in _BUNDLED:
         raise Rejected("Unknown local adapter")
     path = BASE / (name + ".py")
     if not path.is_file() or path.resolve() != path or path.stat().st_nlink != 1:
-        raise Rejected("桌面扩展缺失，已停止对应操作")
+        raise Rejected("班子组件缺失，已停止对应操作")
     from importlib.util import find_spec
 
     spec = find_spec(name)
     if not spec or not spec.origin or Path(spec.origin) != path:
-        raise Rejected("桌面扩展路径不符")
+        raise Rejected("班子组件路径不符")
     return import_module(name)
 
 
 def _adapter(name):
-    if not settings.desktop():
-        raise Rejected("Local adapter unavailable")
     return _load(name)
 
 
 def start_recovery(team, stop):
-    """Optional on existing desktops. Missing adapters must not block chat."""
+    """Existing launcher. New installs start the same watcher under the update gate."""
     if not settings.desktop() or team.mockapi:
         return None
     try:
@@ -51,7 +45,7 @@ def start_recovery(team, stop):
 
 def long_read(operation, args):
     """Only the installed read adapter can opt an operation into a longer wait."""
-    if not settings.desktop() or not (BASE / "metric_tool.py").is_file():
+    if not (BASE / "metric_tool.py").is_file():
         return False
     match = getattr(_adapter("metric_tool"), "long_read", None)
     return bool(match and match(operation, args) is True)
@@ -59,6 +53,8 @@ def long_read(operation, args):
 
 def approved_servers():
     # Verify the exact programs, arguments and allowed tools in guest_config.
+    if not settings.desktop():
+        raise Rejected("Only existing desktop projects use a persisted config")
     return {
         "banziread": ("metric_tool.py", _adapter("metric_tool").NAMES),
         "ego_browser": ("browser_tool.py", ["browser"]),
@@ -77,6 +73,18 @@ def sync_access(team, c):
         and visitor.profile.get("name") == c["verifiedProfile"]
     ):
         visitor.profile["desktopTools"] = guest_servers(team, c)
+
+
+def enabled(team):
+    """Clients cannot opt in via a request. Demos and test stores have no grants."""
+    if (not settings.is_guest_enabled() or getattr(team, "mockapi", None)
+            or getattr(team, "demo", False)):
+        return False
+    if settings.desktop():
+        return True
+    import installed_skills
+
+    return getattr(team, "root", None) == settings.runtime_root() and installed_skills.enabled()
 
 
 def browser_registration(team, c):
@@ -107,12 +115,22 @@ def serve_skill(team, bridge, profile, nonce, op, args):
 
 
 def guest_servers(team, c):
-    if not settings.desktop() or team.mockapi or c["uid"] == "owner":
+    if c["uid"] == "owner" or not enabled(team):
         return {}
     return {
         **_adapter("shared_read").registration(team, c),
         **browser_registration(team, c),
     }
+
+
+def combined_servers(pages, registered):
+    """Both tools can coexist. Never silently replace an existing shared reader."""
+    if "ego_browser" in registered and "ego_browser" in pages:
+        pages = dict(pages)
+        pages["banzi_shared_page"] = pages.pop("ego_browser")
+    if registered.keys() & pages.keys():
+        raise Rejected("Conflicting guest tools")
+    return {**pages, **registered}
 
 
 def refresh_tools(team, c):
@@ -123,8 +141,6 @@ def refresh_tools(team, c):
     from team import ensure
 
     servers = guest_servers(team, c)
-    if "banziapi" not in servers:
-        return
     p = team.s.get("isolate:" + c["cid"])
     ensure(p and p["name"] == c["verifiedProfile"] and p["cwd"] == c["cwd"])
     return install(p, servers=servers)
@@ -187,19 +203,19 @@ def desktop_profile(team, m, c):
 
 
 def instructions(team, c):
-    if not settings.desktop() or team.mockapi:
+    if not enabled(team):
         return []
     result = []
     if c["uid"] != "owner":
-        for key in ("shared_read", "scoped_browser"):
-            mod = _adapter(key)
-            if mod.registration(team, c):
-                result.append(mod.HELP)
-        if "banziapi" in browser_registration(team, c):
+        servers = guest_servers(team, c)
+        for key, service in (("shared_read", "banziread"), ("scoped_browser", "ego_browser")):
+            if service in servers:
+                result.append(_adapter(key).HELP)
+        if "banziapi" in servers:
             from skill_api_tool import HELP
 
             result.append(HELP)
     rule = BASE / "desktop-rules.txt"
-    if rule.is_file() and rule.resolve() == rule and rule.stat().st_nlink == 1:
+    if settings.desktop() and rule.is_file() and rule.resolve() == rule and rule.stat().st_nlink == 1:
         result.append(rule.read_text("utf-8-sig").strip())
     return result
