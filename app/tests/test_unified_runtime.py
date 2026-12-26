@@ -6,6 +6,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from datetime import date
 from pathlib import Path
@@ -716,6 +717,143 @@ class InstalledRuntime(unittest.TestCase):
             self.desktop.return_value = False
             self.assertFalse(api.desktop_steer(*args, ["【飞书】test"]))
         self.run.assert_called_once()
+
+    def _desktop_batch(self, *channels):
+        api = Mock()
+        team = Team(
+            self.workspace, api=api, codec=SimpleNamespace(protect=bytes, unprotect=bytes)
+        )
+        self.addCleanup(team.s.db.close)
+        chat = dict(
+            uid="owner", member="deputy", cid="owner:deputy", thread="t",
+            cwd=str(self.owner), project="p",
+        )
+        state = team.get()
+        state["members"]["deputy"] = dict(id="deputy", name="Test", ready=True)
+        state["chats"][chat["cid"]] = chat
+        state["apps"]["deputy"] = dict(version="v")
+        team.save(state)
+        turn = dict(id="active", status="interrupted", completedAt=None, items=[])
+        api.read.return_value = dict(name="Test", turns=[turn])
+        api.send.return_value = ("queued", "已入原队列")
+        api.desktop_steer.return_value = True
+        d = messages.Dispatcher(team)
+        d.check = lambda _: True
+        for n, channel in enumerate(channels):
+            origin = None
+            if channel == "飞书":
+                origin = dict(person="owner", version="v", chat="chat", message=str(n),
+                              **{"from": "sender"})
+            d.accept(chat, str(n), f"note {n}", via=channel, origin=origin)
+        d.pump(chat["cid"])
+        api.send.assert_called_once()
+        _, _, payload, client = api.send.call_args.args
+        expected = [f"【{channel}】note {i}" for i, channel in enumerate(channels)]
+        self.assertEqual([item["text"] for item in payload], expected)
+        d.pump(chat["cid"])
+        api.desktop_steer.assert_called_once_with(chat, "Test", "queued", client, "active", expected)
+        return d, api, chat, turn, client, payload
+
+    def test_desktop_web_guide_waits_for_a_matching_turn_item(self):
+        d, api, chat, turn, client, payload = self._desktop_batch("web")
+        turn["items"].append(dict(type="userMessage", clientId="another", content=payload))
+        d.pump(chat["cid"])
+        (waiting,) = d.batch()
+        self.assertFalse(waiting.get("guided") or waiting.get("turn"))
+        turn["items"].append(dict(type="userMessage", clientId=client, content=payload))
+        d.pump(chat["cid"])
+        (accepted,) = d.batch()
+        self.assertTrue(accepted["guided"])
+        self.assertEqual(accepted["turn"], "active")
+        api.send.assert_called_once()
+        api.desktop_steer.assert_called_once()
+
+    def test_desktop_mixed_batch_never_steers_a_later_turn(self):
+        d, api, chat, turn, *_ = self._desktop_batch("飞书", "web")
+        turn.update(status="completed", completedAt=10)
+        api.read.return_value["turns"].append(dict(id="next", status="inProgress", items=[]))
+        with patch("messages.time.time", return_value=time.time() + 60):
+            d.pump(chat["cid"])
+        self.assertFalse(any(b.get("turn") or b.get("guided") for b in d.batch()))
+        api.send.assert_called_once()
+        api.desktop_steer.assert_called_once()
+
+    def test_mixed_queue_confirms_both_from_one_matching_receipt(self):
+        d, api, chat, turn, client, payload = self._desktop_batch("web", "飞书")
+        self.assertEqual(len(d.batch()), 2)
+        self.assertTrue(all(b.get("targetTurn") == turn["id"] for b in d.batch()))
+        turn["items"].append(dict(type="userMessage", clientId=client, content=payload))
+        d.pump(chat["cid"])
+        self.assertTrue(all(b.get("guided") and b.get("turn") == turn["id"] for b in d.batch()))
+        api.send.assert_called_once()
+        api.desktop_steer.assert_called_once()
+
+    def test_desktop_queue_pins_the_original_turn_before_add(self):
+        chat = dict(uid="owner", member="deputy", cid="owner:deputy", thread="t")
+        payload = [dict(type="text", text="【web】note")]
+        for data, expected in (
+            ([dict(id="one", status="interrupted", completedAt=None)], "one"),
+            ([dict(id="one", status="inProgress")], "one"),
+            ([dict(id="one", status="completed", completedAt=7)], None),
+            ([dict(id="one", status="interrupted")], None),
+            ([], None),
+        ):
+            with self.subTest(data=data):
+                api = native.Native(self.workspace)
+                source = Mock()
+                source.send.side_effect = native.OtherWriter("thread/resume")
+                api._connect = Mock(return_value=source)
+                api.reader.read = Mock(return_value={})
+                pins = []
+
+                def request(method, **kw):
+                    self.assertEqual(kw["threadId"], "t")
+                    if method == "thread/turns/list":
+                        self.assertEqual((kw["limit"], kw["sortDirection"]), (1, "desc"))
+                        return dict(data=data)
+                    self.assertEqual(method, "thread/queue/add")
+                    self.assertEqual(pins, [expected])
+                    return dict(queuedSubmission=dict(id="q", clientUserMessageId="id"))
+
+                api.reader.call = request
+                self.assertEqual(api.send_channel({}, chat, payload, "id", pins.append),
+                                 ("q", "已入原队列"))
+                source.close.assert_called_once()
+
+    def test_desktop_web_and_mixed_queue_require_exact_messages_and_active_turn(self):
+        api = native.Native(self.workspace)
+        chat = dict(uid="owner", member="deputy", cid="owner:deputy", thread="t")
+        turn = dict(id="turn", status="inProgress")
+        api.reader.read = Mock(return_value=dict(name="Test", turns=[turn]))
+        row = dict(id="queued", clientUserMessageId="client")
+        api.reader.rows = Mock(return_value=[row])
+        self.run.side_effect = None
+        self.run.return_value = subprocess.CompletedProcess([], 0, stdout=b"invoked")
+
+        def invoke(*texts, target="turn"):
+            return api.desktop_steer(chat, "Test", "queued", "client", target, list(texts))
+
+        web, feishu = "【web】note", "【飞书】more"
+        with patch.object(native.os, "name", "nt"), patch.object(native, "Path", type(self.root)):
+            for texts in ((web,), (web, feishu), (feishu, web)):
+                row["input"] = [dict(type="text", text=t) for t in texts]
+                self.assertTrue(invoke(*texts))
+            self.assertEqual(self.run.call_count, 3)
+            self.run.reset_mock()
+            self.assertFalse(invoke(web, feishu))
+            self.assertFalse(invoke(feishu, web, target="another"))
+            self.assertFalse(invoke(feishu, web + " changed"))
+            for invalid in (dict(type="image", text=web), dict(type="text", text="【协作】note"),
+                            dict(type="text", text=None), {}):
+                row["input"] = [dict(type="text", text=web), invalid]
+                self.assertFalse(invoke(web, invalid.get("text")))
+            prefix = web + "x" * 80
+            row["input"] = [dict(type="text", text=prefix + "A")]
+            api.reader.rows.return_value.append(dict(
+                id="other", clientUserMessageId="other", input=[dict(type="text", text=prefix + "B")]
+            ))
+            self.assertFalse(invoke(prefix + "A"))
+            self.run.assert_not_called()
 
     def test_browser_profiles_do_not_cross_modes(self):
         profile = "banzi_" + "f" * 16

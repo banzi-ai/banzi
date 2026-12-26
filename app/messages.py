@@ -1028,7 +1028,8 @@ class Dispatcher:
             not settings.desktop()
             or not b.get("queue_id")
             or c["uid"] != "owner"
-            or b["via"] != "飞书"
+            or b["via"] not in ("飞书", "web")
+            or not b.get("client")
         ):
             return
         if (
@@ -1038,11 +1039,15 @@ class Dispatcher:
         ):
             return
         group = [x for x in todo if x.get("client") == b.get("client")]
-        if group[0] is not b or any(x["via"] != "飞书" for x in group):
+        if not group or group[0] is not b or any(
+            x["via"] not in ("飞书", "web") or x.get("thread") != c["thread"]
+            or x.get("cid") != c["cid"] for x in group
+        ):
             return
         if any(x.get("queue_id") != b["queue_id"] or x.get("turn") for x in group):
             return
-        if b.get("targetTurn", turns[-1]["id"]) != turns[-1]["id"]:
+        target = turns[-1]["id"]
+        if not target or any(x.get("targetTurn", target) != target for x in group):
             return
         # The desktop can take a moment to render a new queue row. Never add a
         # second submission, even if this attempt times out or a user steers first.
@@ -1051,6 +1056,13 @@ class Dispatcher:
             self.valid(self.team.get(), x) and self.check_access(x) for x in group
         ):
             return
+        expected = [self.note(c, x) for x in group]
+        if any(not isinstance(text, str) or not text.startswith("【" + x["via"] + "】")
+               for x, text in zip(group, expected, strict=True)):
+            return
+        for x in group[1:]:
+            if "targetTurn" not in x:
+                self.change(x, x["status"], targetTurn=target)
         self.change(
             b,
             b["status"],
@@ -1066,7 +1078,7 @@ class Dispatcher:
                 b["queue_id"],
                 b["client"],
                 turns[-1]["id"],
-                [self.note(c, x) for x in group],
+                expected,
             )
         except GuidePending as e:
             reason = str(e)
@@ -1648,6 +1660,15 @@ class Dispatcher:
                         raise Unknown("Unconfirmed collaboration queue receipt")
                 elif action != "已提交" or not isinstance(tid, str) or not tid.strip():
                     raise Unknown("Unconfirmed collaboration")
+            elif (settings.desktop() and c["uid"] == "owner"
+                  and getattr(type(api), "send_channel", None)):
+                # Capture before queue/add. Persist with the receipt (or the
+                # unknown state) after releasing the native thread gate.
+                def pin_target(target):
+                    for job in pending:
+                        job["targetTurn"] = target
+
+                tid, action = api.send_channel(m, c, payload, client, pin_target)
             else:
                 tid, action = api.send(m, c, payload, client)
         except Busy:
@@ -1674,7 +1695,7 @@ class Dispatcher:
                     self.change(b, "核实中", queue_id=tid, queue_text=item["text"])
                 else:
                     self.change(b, action, turn=tid)
-            if action == "已入原队列" and pending[0]["via"] == "飞书":
+            if action == "已入原队列" and pending[0]["via"] in ("飞书", "web"):
                 self.wake.set()
 
     def service(self, stopping=None):

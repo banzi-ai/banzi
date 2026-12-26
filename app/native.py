@@ -1740,7 +1740,7 @@ class Native:
             or last.get("error")
         ):
             return False
-        if last["status"] not in ("interrupted", "inProgress"):
+        if not in_progress(last):
             return False
         queue = list(self.reader.rows("thread/queue/list", threadId=c["thread"]))
         matches = [
@@ -1748,12 +1748,17 @@ class Native:
             for i, q in enumerate(queue, 1)
             if q.get("id") == queue_id and q.get("clientUserMessageId") == client_id
         ]
-        if len(matches) != 1:
+        if len(matches) != 1 or any(
+            (q.get("id") == queue_id) != (q.get("clientUserMessageId") == client_id)
+            for q in queue
+        ):
             return False
         index, q = matches[0]
         items = q.get("input", [])
-        if not items or any(
-            x["type"] != "text" or not x["text"].startswith("【飞书】") for x in items
+        if not isinstance(items, list) or not items or any(
+            not isinstance(x, dict) or x.get("type") != "text"
+            or not isinstance(x.get("text"), str)
+            or not x["text"].startswith(("【飞书】", "【web】")) for x in items
         ):
             return False
         if [x["text"] for x in items] != expected:
@@ -1784,7 +1789,21 @@ class Native:
             return True
         raise GuidePending(code)
 
-    def _enqueue(self, c, payload, client_id):
+    def _desktop_turn(self, c):
+        # The desktop, not this reader, owns the writer. Only the newest
+        # persisted header can be live. Never infer a turn from the title.
+        try:
+            page = self.reader.call("thread/turns/list", threadId=c["thread"],
+                                    cursor=None, limit=1, sortDirection="desc", itemsView="notLoaded")
+            row, = page["data"]
+            if (isinstance(row.get("id"), str) and in_progress(row)
+                    and row.get("completedAt") is None and not row.get("error")):
+                return row["id"]
+        except (Rejected, Unknown, OSError, KeyError, TypeError, AttributeError, ValueError):
+            pass
+        return None
+
+    def _enqueue(self, c, payload, client_id, *, pin_target=None):
         self._queue_target(c)
         if self.guest and (
             not payload
@@ -1794,6 +1813,8 @@ class Native:
             )
         ):
             raise Busy("等待原工作环境可用")
+        if pin_target is not None and not self.guest:
+            pin_target(self._desktop_turn(c))
         # Only an explicit writer conflict on resume gets here. Never queue after
         # an uncertain turn/start or steer, which could already have succeeded.
         result = self.reader.call(
@@ -1833,12 +1854,17 @@ class Native:
         return None
 
     def send(self, m, c, payload, client_id):
+        return self.send_channel(m, c, payload, client_id, None)
+
+    def send_channel(self, m, c, payload, client_id, pin_target):
         tid = c["thread"]
         with self._gate(tid):
             api = self._submission_writer(c)
             if api:
                 return api.send(m, c, payload, client_id)
-            return self._new_writer(m, c, payload, client_id)
+            if pin_target is None:
+                return self._new_writer(m, c, payload, client_id)
+            return self._new_writer(m, c, payload, client_id, pin_target=pin_target)
 
     def _collaboration_target(self, m, c, client_id):
         uid, mid, tid = c.get("uid"), c.get("member"), c.get("thread")
@@ -1933,7 +1959,7 @@ class Native:
             # the original item was not accepted. Reconcile by client ID only.
             raise Unknown("Unconfirmed collaboration") from error
 
-    def _new_writer(self, m, c, payload, client_id, *, collaboration=False):
+    def _new_writer(self, m, c, payload, client_id, *, collaboration=False, pin_target=None):
         tid = c["thread"]
         connection = _task_connection.get()
         api = (self._connect() if connection is None or connection is _Connection
@@ -1950,7 +1976,7 @@ class Native:
                     raise
                 with api.history_process():
                     return self._idle_handoff(api, m, c, payload, client_id)
-            return self._enqueue(c, payload, client_id)
+            return self._enqueue(c, payload, client_id, pin_target=pin_target)
         except Rejected:
             # A post-resume check may have observed new activity. Let the
             # watcher prove it is safe to release this writer before closing.

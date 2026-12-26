@@ -1,4 +1,4 @@
-# From the native queue, invoke only the exact matching Feishu row.
+# From the native queue, invoke only the exact matching Feishu or web row.
 # Do not change the focused chat, type into a composer or delete a row.
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 
@@ -97,7 +97,9 @@ if ($MyInvocation.InvocationName -ne '.') {
     [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
     try {
         $request = [Console]::ReadLine() | ConvertFrom-Json
-        if (!$request.text -or !$request.text.StartsWith('【飞书】',[StringComparison]::Ordinal)) {exit 1}
+        if ($request.text -isnot [string] -or
+            !($request.text.StartsWith('【飞书】',[StringComparison]::Ordinal) -or
+              $request.text.StartsWith('【web】',[StringComparison]::Ordinal))) {exit 1}
         $apps = @(Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue | Where-Object {
             $_.Path -match '\\WindowsApps\\OpenAI\.Codex_[^\\]+\\app\\(ChatGPT|Codex)\.exe$'
         })
