@@ -115,11 +115,14 @@ def sync_access(team, c):
     # Only run for an authenticated Feishu sender after the visibility check.
     import scoped_browser as web
 
-    if c["uid"] == "owner" or team.mockapi or not settings.is_guest_enabled():
+    if (c["uid"] == "owner" or team.mockapi or getattr(team, "demo", False)
+            or not settings.is_guest_enabled()):
         return
     t = team.get()
     m = t["members"][c["member"]]
     profile = c["verifiedProfile"]
+    ensure(t["chats"].get(c["cid"]) == c and c["cid"] not in t["revoked"]
+           and profile == settings.profile_name(c["cwd"]))
     slot = "readgrant:" + profile
     current = team.s.get(slot)
     g = None
@@ -130,8 +133,11 @@ def sync_access(team, c):
     prior = team.s.get(webslot)
     browser = None
     if web.available(m) and connector_recipient(t, c):
-        browser = prior if web.eligible(t, c, prior) else web.grant_for(t, c)
-        ensure(web.eligible(t, c, browser))
+        candidate = prior if web.eligible(t, c, prior) else web.grant_for(t, c)
+        # A missing or ambiguous space must not block the verified inbox.
+        # Clear any previous grant and advertise no browser until it is safe.
+        if web.eligible(t, c, candidate):
+            browser = candidate
     if not settings.desktop() and current == g and prior == browser:
         return
     p = team.s.get("isolate:" + c["cid"])

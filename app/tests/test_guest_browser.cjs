@@ -41,6 +41,170 @@ test('registered origins are exact, require rules and exclude account or payment
   assert.equal(landing(origin+'/',{[origin]:{landing:'/start'}}),url);
 });
 
+const publicOrigin='https://articles.example.org';
+const article=publicOrigin+'/条目/文档?category=技术&language=zh-CN';
+const temporary={...policy,sites:[url,publicOrigin+'/'],browseOrigin:publicOrigin};
+
+test('temporary access is for one exact public origin, not a registration', async () => {
+  const {permitted}=await guest;
+  const ok=(raw,grant=temporary)=>permitted(raw,grant.sites,grant.business,grant.rules,grant.browseOrigin);
+  assert.ok(ok(article));
+  assert.ok(ok(new URL(article).href));
+  assert.ok(ok('https://Articles.Example.org/path'));
+  assert.ok(ok(publicOrigin+'/search?term=hello%20world&filter_by=time&page=2#results'));
+  assert.ok(ok(publicOrigin+'/post/1234567?author_id=7'));
+  assert.ok(ok(publicOrigin+'/user/profile/abcdefabcdef'));
+  assert.ok(ok(publicOrigin+'/search?q=API%20文档'));
+  assert.equal(ok(article,{...temporary,sites:[url]}),false);
+  assert.equal(ok(url,{...temporary,browseOrigin:origin}),false);
+  assert.equal(ok(article,{...temporary,rules:{[publicOrigin]:{}}}),false);
+  for(const forbidden of [url, 'https://articles.example.org.other.org/', 'http://articles.example.org/',
+    'https://user:pass@articles.example.org/',publicOrigin+':443/',publicOrigin+':1234/']) {
+    assert.equal(ok(forbidden),false);
+  }
+  for(const host of ['localhost','private.local','app.lan','192.168.1.1','[::1]','0177.0.0.1']) {
+    const hostOrigin='https://'+host;
+    assert.equal(ok(hostOrigin+'/',{...temporary,browseOrigin:hostOrigin,sites:[hostOrigin]}),false);
+  }
+  for(const suffix of ['/oauth/start','/登录','/publish','/upload','/delete','/admin','/购买',
+    '/%64ownload','/x%2fsecret','/x%5csecret','/export.csv','/file.zip?view=1',
+    '/?token=abc','/?api_key=abc','/?pass%77ord=abc','/?action=edit','/?q=javascript%3Aexample',
+    '/?redirect=https://other.example.org','/?continue=//other.example.org','/#access_token=abc',
+    '/#code=abc','/#/results?%61uth=abc']) {
+    assert.equal(ok(publicOrigin+suffix),false,suffix);
+  }
+});
+
+// Use only synthetic tabs, including a pre-existing user page and a standby
+// tab that a public task must leave untouched.
+function publicFixture(work) {
+  const calls=[], tabs=[
+    {label:'user',openedBy:'user',targetId:'user',url:article},
+    {label:'spare',openedBy:'agent',targetId:'spare',url:'about:blank#banzi-web'}
+  ];
+  const task={
+    async tabs(){return tabs;},
+    async newPage(){
+      const n=tabs.length;
+      const tab={label:'p'+n,openedBy:'agent',targetId:'id'+n,url:'about:blank',stamp:n};
+      const page={label:tab.label,targetId:tab.targetId,openedBy:'agent',
+        async url(){return tab.url;},
+        async cdp(method,{urls}){calls.push([method,urls]);},
+        async goto(path){
+          calls.push(['goto',path]);
+          tab.url=task.redirect||new URL(path).href;
+          tab.stamp++;
+        },
+        async waitForFunction(){calls.push(['wait']);},
+        async evaluate(fn,args){
+          if(!args) return tab.stamp;
+          if(args.direction){calls.push(['scroll',args.direction]);return true;}
+          calls.push(['read',tab.url]);
+          return {url:task.race||tab.url,stamp:tab.stamp,text:'Article test@example.org',more:false,
+            controls:[
+              {name:'Next',action:'click',href:task.link||publicOrigin+'/next'},
+              {name:'Submit',action:'click'},
+              {name:'Upload',action:'upload',href:publicOrigin+'/files'},
+              {name:'Edit',action:'click',href:publicOrigin+'/edit'},
+              {name:'Outside',action:'click',href:url},
+              {name:'Other',action:'click',href:'https://other.example.org/'},
+              {name:'Query',action:'fill',field:true},
+            ]};
+        }
+      };
+      tab.page=page;
+      tabs.push(tab);
+      return page;
+    }
+  };
+  const state={};
+  const perform=(args,grant=temporary)=>work(task,{...grant,tab:state.tab,args},state);
+  return {task,calls,tabs,state,perform};
+}
+
+test('public pages use fresh scoped tabs and navigate only by verified href', async () => {
+  const {work}=await guest;
+  const {task,calls,tabs,state,perform}=publicFixture(work);
+  const initial=await perform({action:'open',url:article});
+  assert.equal(tabs.length,3);
+  assert.equal(state.tab.browseOrigin,publicOrigin);
+  assert.equal(state.tab.label,'p2');
+  assert.doesNotMatch(initial.text,/test@example/);
+  assert.deepEqual(initial.controls,[['@1','click','Next']]);
+  assert.deepEqual((await perform({action:'read'})).controls,initial.controls);
+  await perform({action:'scroll',direction:'down'});
+  for(const action of ['fill','upload','press','hover','select','back']){
+    assert.equal((await perform({action,ref:'@1'})).unavailable,true);
+  }
+  task.link=publicOrigin+'/changed';
+  assert.equal((await perform({action:'click',ref:'@1'})).unavailable,true);
+  task.link=null;
+  await perform({action:'click',ref:'@1'});
+  assert.equal(tabs.length,3);
+  assert.deepEqual(calls.filter(([k])=>k==='goto'||k==='scroll'),
+    [['goto',article],['scroll','down'],['goto',publicOrigin+'/next']]);
+  assert.equal((await perform({action:'read'},policy)).unavailable,true);
+  await perform({action:'open',url},policy);
+  assert.equal(tabs.length,4);
+  assert.equal(state.tab.browseOrigin,undefined);
+  assert.equal((await perform({action:'read'})).unavailable,true);
+  await perform({action:'open',url:article});
+  assert.equal(tabs.length,5);
+  assert.equal(tabs[2].url,publicOrigin+'/next');
+  assert.equal(tabs[3].url,url);
+});
+
+test('public tab proof must survive every access', async () => {
+  const {work}=await guest;
+  for(const changed of [{openedBy:'user'},{targetId:'replacement'},{stamp:101},
+                         {url:publicOrigin+'/other'},{url:'https://other.example.org/'}]){
+    const {tabs,calls,perform}=publicFixture(work);
+    await perform({action:'open',url:article});
+    Object.assign(tabs[2],changed);
+    calls.length=0;
+    assert.equal((await perform({action:'read'})).unavailable,true);
+    assert.equal((await perform({action:'scroll',direction:'up'})).unavailable,true);
+    assert.deepEqual(calls,[]);
+  }
+});
+
+test('public navigation stops before reading outside pages and drops raced results', async () => {
+  const {work}=await guest;
+  for(const jump of [url,'https://192.168.1.1/','http://articles.example.org/',publicOrigin+'/signin']){
+    const {task,calls,perform,state}=publicFixture(work);
+    task.redirect=jump;
+    const result=await perform({action:'open',url:article});
+    assert.equal(result.unavailable,true);
+    assert.equal(state.tab,null);
+    assert.equal(calls.some(([k])=>k==='read'||k==='wait'),false);
+    assert.equal(calls[0][0],'Network.setBlockedURLs');
+    assert.ok(calls[0][1].includes('*://127.*/*'));
+    assert.deepEqual(calls.at(-1),['Network.setBlockedURLs',[]]);
+  }
+  const {task,perform}=publicFixture(work);
+  task.race='https://outside.example.org/';
+  const raced=await perform({action:'open',url:article});
+  assert.equal(raced.unavailable,true);
+  assert.equal(raced.text,undefined);
+});
+
+test('public navigation rejects changed tabs and releases temporary filters on failure', async () => {
+  const {work}=await guest;
+  const {task,perform,calls,tabs}=publicFixture(work);
+  const open=()=>perform({action:'open',url:article});
+  const create=task.newPage;
+  task.newPage=async()=>({...tabs[0],openedBy:'agent'});
+  assert.equal((await open()).unavailable,true);
+  assert.deepEqual(calls,[]);
+  task.newPage=async()=>{
+    const page=await create();
+    page.goto=async()=>{throw Error('navigation failed');};
+    return page;
+  };
+  await assert.rejects(open,/navigation failed/);
+  assert.deepEqual(calls.at(-1),['Network.setBlockedURLs',[]]);
+});
+
 test('native controls exclude private, duplicate, unavailable and embedded buttons', async () => {
   const {nativeButtons} = await guest;
   const snap = [

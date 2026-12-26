@@ -66,9 +66,11 @@ def approved_servers():
 
 
 def sync_access(team, c):
+    if c["uid"] == "owner" or getattr(team, "demo", False) or getattr(team, "mockapi", None):
+        return
     _adapter("shared_read").sync_access(team, c)
-    # The first verified DM creates its Native reader before a sender grant exists.
-    # Future writers must use this DM's new registrations, without closing a turn.
+    # A first DM or group mention can create the Native reader before its
+    # grant exists. Refresh subsequent writers without closing an active turn.
     visitor = team.visitors.get(c["cid"])
     if (
         visitor
@@ -80,16 +82,23 @@ def sync_access(team, c):
         sync_local_guest(team, c)
 
 
-def enabled(team):
-    """Clients cannot opt in via a request. Demos and test stores have no grants."""
+def browser_enabled(team):
+    """Only the installed service can register its built-in browser helper."""
     if (not settings.is_guest_enabled() or getattr(team, "mockapi", None)
             or getattr(team, "demo", False)):
+        return False
+    return settings.desktop() or getattr(team, "root", None) == settings.runtime_root()
+
+
+def enabled(team):
+    """Private HTTP adapters still require the operator's pinned registry."""
+    if not browser_enabled(team):
         return False
     if settings.desktop():
         return True
     import installed_skills
 
-    return getattr(team, "root", None) == settings.runtime_root() and installed_skills.enabled()
+    return installed_skills.enabled()
 
 
 def browser_registration(team, c):
@@ -120,11 +129,15 @@ def serve_skill(team, bridge, profile, nonce, op, args):
 
 
 def guest_servers(team, c):
-    if c["uid"] == "owner" or not enabled(team):
+    if c["uid"] == "owner" or not browser_enabled(team):
         return {}
+    registered = browser_registration(team, c)
+    if not enabled(team):
+        # A browser grant is not a Skill API or read-provider grant.
+        return {name: tool for name, tool in registered.items() if name == "ego_browser"}
     return {
         **_adapter("shared_read").registration(team, c),
-        **browser_registration(team, c),
+        **registered,
     }
 
 
@@ -262,7 +275,7 @@ def desktop_profile(team, m, c):
 
 
 def instructions(team, c):
-    if not enabled(team):
+    if not browser_enabled(team):
         return []
     result = []
     if c["uid"] != "owner":

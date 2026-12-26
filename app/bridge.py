@@ -1178,9 +1178,9 @@ class Bridge:
             c = self.team.chat(t, m, uid)
             ensure(group_origin(t, c, origin))
             if c.get("verifiedProfile"):
-                from extensions import enabled, sync_access
+                from extensions import browser_enabled, sync_access
 
-                if enabled(self.team):
+                if browser_enabled(self.team):
                     sync_access(self.team, c)
                 elif not settings.desktop():
                     from extensions import sync_local_guest
@@ -1301,9 +1301,9 @@ class Bridge:
             m = self.team.member(t, mid)
             c = self.team.chat(t, m, uid)
             if not owner and c.get("verifiedProfile"):
-                from extensions import enabled, sync_access
+                from extensions import browser_enabled, sync_access
 
-                if enabled(self.team):
+                if browser_enabled(self.team):
                     sync_access(self.team, c)
                 elif not settings.desktop():
                     from extensions import sync_local_guest

@@ -642,7 +642,8 @@ class Collaboration:
                 import extensions
 
                 parent = self.s.get(request_slot(c))
-                if parent and extensions.enabled(self.team):
+                if parent and (extensions.enabled(self.team) or
+                               (c.get("group") and extensions.browser_enabled(self.team))):
                     parent_context(self.s, t, c, parent)
                     # An old file left in the mailbox cannot use a new sender.
                     if written is not None:

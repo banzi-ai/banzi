@@ -43,7 +43,8 @@ class UnifiedBridgeTest(TestCase):
         self.sync_local = Mock()
         self.enterContext(
             patch.dict(sys.modules, extensions=SimpleNamespace(
-                enabled=lambda team: True, sync_access=self.sync, sync_local_guest=self.sync_local
+                enabled=lambda team: False, browser_enabled=lambda team: True,
+                sync_access=self.sync, sync_local_guest=self.sync_local
             ))
         )
         self.binding = dict(

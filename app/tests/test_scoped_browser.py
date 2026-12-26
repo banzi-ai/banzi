@@ -138,18 +138,20 @@ class BrowserAccess(TestCase):
         )
         self.policy = None
         self.register(api=True)
-        self.assertEqual(set(web.servers(self.profile, self.member)), {"banziapi"})
-        with self.assertRaises(Rejected):
-            web.direct(self.profile, self.save(), "browser", dict(action="sites"))
+        self.assertEqual(set(web.servers(self.profile, self.member)), {"ego_browser", "banziapi"})
+        self.assertEqual(web.direct(self.profile, self.save(), "browser", dict(action="sites"))["sites"], [])
         self.visit.assert_not_called()
 
     def test_no_rule_no_implicit_authority(self):
+        def ordinary(member):
+            self.assertEqual(set(web.servers(self.profile, member)), {"ego_browser"})
+            self.assertEqual(web.business_sites(member), [])
+
         self.pin.unlink()
-        self.assertFalse(web.available(self.member))
-        self.assertEqual(web.servers(self.profile, self.member), {})
+        ordinary(self.member)
         self.register()
         self.sites.write_bytes(b"{}")
-        self.assertFalse(web.available(self.member))
+        ordinary(self.member)
         self.register()
         for source in (
             self.home / "imported-skills" / self.slug / "SKILL.md",
@@ -157,10 +159,84 @@ class BrowserAccess(TestCase):
         ):
             source.parent.mkdir(parents=True)
             source.write_bytes(self.source.read_bytes())
-            self.assertFalse(web.available(dict(business={self.slug: str(source)})))
+            ordinary(dict(self.member, business={self.slug: str(source)}))
         self.policy["rules"] = {}
         self.register()
-        self.assertFalse(web.available(self.member))
+        ordinary(self.member)
+        for invalid in (dict(ready=False), dict(space=-1), dict(space=True),
+                        dict(spaceName=""), dict(retired=True)):
+            self.assertFalse(web.available(dict(self.member, **invalid)))
+
+    def test_clean_install_public_tab_belongs_only_to_current_conversation(self):
+        self.pin.unlink()
+        self.registry.unlink()
+        self.member["business"] = {}
+        nonce = self.save()
+        origin = "https://docs.example.org"
+        url = origin + "/manual/教程?q=report"
+        self.visit.return_value = dict(result=dict(visible=True), tab=dict(browseOrigin=origin))
+        address = (2, 1, 6, "", ("93.184.216.34", 443))
+
+        def invoke(action, **kw):
+            return web.direct(self.profile, nonce, "browser", dict(action=action, **kw))
+
+        with patch("browser_tool.socket.getaddrinfo", return_value=[address]) as lookup:
+            self.assertEqual(invoke("sites")["sites"], [])
+            self.assertTrue(invoke("open", url=url)["visible"])
+            self.assertTrue(invoke("read")["visible"])
+            self.assertTrue(invoke("scroll", direction="down")["visible"])
+            self.assertTrue(invoke("click", ref="@1")["visible"])
+            self.assertEqual(lookup.call_count, 4)
+            for call in self.visit.call_args_list:
+                request = call.args[0]
+                self.assertEqual(request["sites"], [origin + "/"])
+                self.assertEqual(request["browseOrigin"], origin)
+                self.assertEqual(request["business"], [])
+                self.assertEqual(request["name"], self.member["spaceName"])
+                self.assertEqual(request["id"], 0)
+            self.assertFalse(self.store.get("webtab:" + self.profile))
+            self.assertEqual(self.store.get("webgrant:" + self.profile)["sites"], [])
+            with self.assertRaises(Rejected):
+                invoke("fill", ref="@1", text="change")
+            lookup.return_value = [address, (2, 1, 6, "", ("127.0.0.1", 443))]
+            with self.assertRaises(Rejected):
+                invoke("read")
+            lookup.return_value = [address]
+            self.pipe.call.return_value = dict(principal="owner", ok=False)
+            with self.assertRaises(Rejected):
+                invoke("read")
+            self.assertEqual(self.visit.call_count, 4)
+
+    def test_public_entry_cannot_open_local_credential_or_ambiguous_destinations(self):
+        self.member["business"] = {}
+        nonce = self.save()
+        for url in ("http://docs.example.org/", "https://localhost/", "https://127.0.0.1/",
+                    "https://a.local/", "https://x@docs.example.org/", "https://docs.example.org:9443/",
+                    "https://docs.example.org/?access_token=bad", "https://docs.example.org/#token=bad",
+                    "https://docs.example.org/?next=https://other.example.org/"):
+            with self.subTest(url=url), self.assertRaises(Rejected):
+                web.direct(self.profile, nonce, "browser", dict(action="open", url=url))
+        for result in ([], [(2, 1, 6, "", ("10.0.0.1", 443))], OSError("offline")):
+            with patch("browser_tool.socket.getaddrinfo", return_value=result,
+                       side_effect=result if isinstance(result, OSError) else None), self.assertRaises(Rejected):
+                web.direct(self.profile, nonce, "browser", dict(action="open", url=self.url))
+        self.visit.assert_not_called()
+
+    def test_synthetic_dns_is_for_consistent_browser_proxies_only(self):
+        url = "https://example.com/"
+        def rows(*ips):
+            return [(2, 1, 6, "", (ip, 443)) for ip in ips]
+
+        a, b, c = [rows("198.18.0." + str(i)) for i in (2, 3, 4)]
+        with patch("browser_tool.socket.getaddrinfo", side_effect=[a, b, c]):
+            self.assertTrue(browser_tool.permitted_host(url, browser=True))
+        with patch("browser_tool.socket.getaddrinfo", return_value=a):
+            self.assertFalse(browser_tool.permitted_host(url))
+            self.assertFalse(browser_tool.permitted_host(url, browser=True))
+        for bad in ([a, b, rows("93.184.216.34")], [a, b, a], [a, b, []],
+                    [a + b], [a + rows("10.1.1.2")], [a, rows("127.0.0.1")]):
+            with patch("browser_tool.socket.getaddrinfo", side_effect=bad):
+                self.assertFalse(browser_tool.permitted_host(url, browser=True))
 
     def test_direct_uses_local_reader_and_live_sender(self):
         nonce = self.save()

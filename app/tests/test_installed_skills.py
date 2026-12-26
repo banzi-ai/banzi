@@ -212,7 +212,7 @@ class Providers(TestCase):
         self.conversation(existing=True)
         self.install.assert_called_once()
         servers = self.install.call_args.kwargs["servers"]
-        self.assertEqual(set(servers), {"banziread", "banziapi"})
+        self.assertEqual(set(servers), {"banziread", "banziapi", "ego_browser"})
         self.assertEqual(len(self.profile), len("banzi_") + 16)
         for config in servers.values():
             self.assertEqual(config["args"][-1], self.profile)
@@ -272,13 +272,19 @@ class Providers(TestCase):
             invoke()
         shared_read.sync_access(self.team, self.chat)
         self.assertIsNone(self.store.get(self.readslot))
-        self.assertIsNone(self.store.get(self.webslot))
+        fresh = self.store.get(self.webslot)
+        self.assertNotEqual(fresh["nonce"], nonce)
+        self.assertEqual(fresh["sites"], [])
+        self.assertEqual(shared_read.registration(self.team, self.chat), {})
+        self.assertEqual(set(scoped_browser.registration(self.team, self.chat)), {"ego_browser"})
+        with self.assertRaises(Rejected):
+            invoke()
 
     def test_reader_without_api_and_rollback_on_failed_guide(self):
         self.catalog["entries"].clear()
         self.enroll()
         self.conversation()
-        self.assertIsNone(self.store.get(self.webslot))
+        self.assertEqual(self.store.get(self.webslot)["sites"], [])
         original = self.store.get(self.readslot)
         self.assertTrue(shared_read.eligible(self.data, self.chat, original))
         self.chat["thread"] = "replaced"

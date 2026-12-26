@@ -1,4 +1,4 @@
-"""Check the actual clean-install binding path with a synthetic operator registry."""
+"""Exercise verified chats on a clean install, with and without a local registry."""
 
 import hashlib
 import importlib.util
@@ -79,7 +79,7 @@ class ConnectorParity(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.check_install(root, payload)
 
-    def _pinned_skill(self, *, metrics=False):
+    def _clean_install(self):
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         home, root = tmp / "home", tmp / "state"
         self.enterContext(patch.object(Path, "home", return_value=home))
@@ -91,6 +91,14 @@ class ConnectorParity(unittest.TestCase):
             )
         )
         self.enterContext(patch("provider_config._local", None))
+        t = team.Team(root, codec=SimpleNamespace(protect=bytes, unprotect=bytes))
+        self.addCleanup(t.s.db.close)
+        (root / ".codex-community").mkdir()
+        self.enterContext(patch.dict(os.environ, CODEX_HOME=str(root / ".codex-community")))
+        return t, home
+
+    def _pinned_skill(self, *, metrics=False):
+        t, home = self._clean_install()
         slug = "fixture"
         skill = home / ".codex" / "skills" / slug / "SKILL.md"
         api = skill.parent / ".local-api"
@@ -128,12 +136,6 @@ class ConnectorParity(unittest.TestCase):
         manifest = home / ".codex" / "banzi-local" / "registry.json"
         manifest.parent.mkdir()
         manifest.write_bytes(json.dumps(catalog).encode())
-        t = team.Team(root, codec=SimpleNamespace(protect=bytes, unprotect=bytes))
-        self.addCleanup(t.s.db.close)
-        (root / ".codex-community").mkdir()
-        self.enterContext(
-            patch.dict(os.environ, CODEX_HOME=str(root / ".codex-community"))
-        )
         self.assertNotIn(str(skill), t.available_skills())
         self.assertFalse(extensions.enabled(t))
         pin = t.s.root / "installed_skills.sha256"
@@ -144,6 +146,149 @@ class ConnectorParity(unittest.TestCase):
         self.assertEqual(t.available_skills()[str(skill)], slug)
         self.assertEqual(t.assigned_skill(skill), str(skill))
         return t, skill, site, pin
+
+    def _receive_fixture(self, *, imported=False):
+        from bridge import Bridge
+
+        t, home = self._clean_install()
+        self.enterContext(patch("isolation.test"))
+        self.enterContext(patch.object(native.Native, "create", side_effect=["direct", "room"]))
+        self.enterContext(patch.object(native.Native, "send", return_value=("turn", "已提交")))
+        binding = dict(version="one", principal="on_owner",
+                       app=dict(client_id="cli_sample", user_info=dict(open_id="ou_owner")))
+        mid = "1" * 32
+        state = t.get()
+        state["members"][mid] = dict(
+            id=mid, name="Example", ready=True, kind="牛", role="Test", duty="Test",
+            personal="member-" + mid, business={}, model="sample", effort="medium",
+            space=0, spaceName="Banzi · Example · abcdef123456",
+        )
+        state["apps"][mid] = binding
+        if imported:
+            for slug, folder in (("external", "imported-skills"),
+                                 ("referred", "imported-skills/.referrals/" + mid)):
+                skill = t.root / folder / slug / "SKILL.md"
+                skill.parent.mkdir(parents=True)
+                skill.write_text(f"---\nname: {slug}\ndescription: Sample\n---\n", encoding="utf8")
+                state["members"][mid]["business"][slug] = str(skill)
+        t.save(state)
+        d = messages.Dispatcher(t)
+        d.check = Mock(return_value=True)
+        bridge = Bridge(t, d, pipe=Mock)
+        pipe = bridge.pipes[mid] = Mock()
+
+        def receive(number, *, room=False, ok=True):
+            event = dict(type="in", union="on_sample", files=[], text="Hello",
+                         chat="oc_room" if room else "oc_direct", at=100 + number,
+                         message=f"om_post{number}", **{"from": "ou_sample"})
+            if room:
+                event.update(group=True, groupProof="a" * 64)
+            pipe.call.return_value = {"ok": ok, "direct": not room, "group": room}
+            bridge.receive(mid, binding, event)
+            return next((c for c in t.get()["chats"].values() if bool(c.get("group")) == room), None)
+
+        return t, home, bridge, receive
+
+    def test_clean_install_verified_dm_and_group_get_only_their_browser(self):
+        import skill_api_tool
+
+        t, home, bridge, receive = self._receive_fixture()
+        home.mkdir(exist_ok=True)
+        self.enterContext(patch("provider_config._local", (t.root / ".codex-community", home)))
+        self.assertFalse(extensions.enabled(t))
+        self.assertTrue(extensions.browser_enabled(t))
+        dm, room = receive(1), receive(2, room=True)
+        self.assertNotEqual(dm["verifiedProfile"], room["verifiedProfile"])
+        slots = []
+        for chat in (dm, room):
+            profile = chat["verifiedProfile"]
+            tools = t.client(chat).profile["desktopTools"]
+            self.assertEqual(set(tools), {"ego_browser"})
+            self.assertEqual(tools["ego_browser"]["args"][-1], profile)
+            self.assertEqual(tools["ego_browser"]["enabled_tools"], ["browser"])
+            self.assertEqual(t.client(chat)._connect().config(
+                t.get()["members"][chat["member"]], chat
+            )["config"]["mcp_servers"], tools)
+            path = Path(chat["cwd"]) / ".codex" / "config.toml"
+            config = tomllib.loads(path.read_text(encoding="utf8"))
+            self.assertEqual(config["mcp_servers"], tools)
+            self.assertFalse(config["permissions"][profile]["network"]["enabled"])
+            self.assertFalse(skill_api_tool.servers(profile))
+            self.assertIsNone(t.s.get("readgrant:" + profile))
+            grant = t.s.get("webgrant:" + profile)
+            self.assertNotIn(grant["nonce"], str(config))
+            self.assertTrue(scoped_browser.eligible(t.get(), chat, grant))
+            self.assertEqual((grant["cid"], grant["thread"]), (chat["cid"], chat["thread"]))
+            guide = (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
+            self.assertIn(scoped_browser.HELP, guide)
+            self.assertNotIn(grant["nonce"], guide)
+            slots.append(grant)
+        self.assertNotEqual(slots[0]["nonce"], slots[1]["nonce"])
+        self.assertFalse(scoped_browser.eligible(t.get(), dm, slots[1]))
+        # An assigned group tool alone does not prove a live mention.
+        with self.assertRaises(native.Rejected):
+            scoped_browser.serve(t, bridge, room["verifiedProfile"], slots[1]["nonce"],
+                                 "browser", {"action": "sites"})
+        state = t.get()
+        state["revoked"].append(dm["cid"])
+        t.save(state)
+        self.assertFalse(extensions.guest_servers(t, dm))
+        self.assertFalse(extensions.sync_local_guest(t, dm))
+        self.assertFalse((Path(dm["cwd"]) / ".codex" / "config.toml").exists())
+        self.assertTrue((Path(room["cwd"]) / ".codex" / "config.toml").exists())
+        self.assertEqual(set(extensions.guest_servers(t, room)), {"ego_browser"})
+
+    def test_duplicate_space_revokes_browser_without_losing_mentions(self):
+        t, _, bridge, receive = self._receive_fixture()
+        room = receive(1, room=True)
+        slot = "webgrant:" + room["verifiedProfile"]
+        before = t.s.get(slot)
+        client = t.client(room)
+        state = t.get()
+        other = "2" * 32
+        state["members"][other] = dict(state["members"][room["member"]], id=other, name="Other")
+        t.save(state)
+        self.assertEqual(receive(2, room=True)["thread"], room["thread"])
+        self.assertIsNone(t.s.get(slot))
+        self.assertFalse(client.profile["desktopTools"])
+        self.assertEqual(len(bridge.d.batch(room["cid"])), 2)
+        state = t.get()
+        state["members"].pop(other)
+        t.save(state)
+        self.assertEqual(receive(3, room=True)["thread"], room["thread"])
+        self.assertNotEqual(t.s.get(slot)["nonce"], before["nonce"])
+        self.assertEqual(set(client.profile["desktopTools"]), {"ego_browser"})
+
+    def test_existing_room_upgrades_without_trusting_imported_files_or_a_broken_registry(self):
+        t, home, _, receive = self._receive_fixture(imported=True)
+        # Simulate the pre-upgrade path: a verified room exists without a browser.
+        with patch("extensions.browser_enabled", return_value=False):
+            room = receive(1, room=True)
+        cached = t.client(room)
+        self.assertEqual(cached.profile["desktopTools"], {})
+        profile = room["verifiedProfile"]
+        self.assertIsNone(t.s.get("webgrant:" + profile))
+        self.assertIsNone(receive(2, ok=False))
+        pin = t.s.root / "installed_skills.sha256"
+        manifest = home / ".codex/banzi-local/registry.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_bytes(b"malformed")
+        pin.write_text(hashlib.sha256(manifest.read_bytes()).hexdigest(), encoding="ascii")
+        self.assertFalse(extensions.enabled(t))
+        self.assertEqual(receive(3, room=True)["thread"], room["thread"])
+        self.assertEqual(set(cached.profile["desktopTools"]), {"ego_browser"})
+        grant = t.s.get("webgrant:" + profile)
+        self.assertTrue(scoped_browser.eligible(t.get(), room, grant))
+        self.assertFalse(t.s.get("readgrant:" + profile))
+        self.assertEqual(receive(4, room=True)["thread"], room["thread"])
+        self.assertEqual(t.s.get("webgrant:" + profile), grant)
+        for attribute, value in (("demo", True), ("mockapi", Mock()), ("root", home)):
+            with patch.object(t, attribute, value, create=True):
+                self.assertFalse(extensions.browser_enabled(t))
+                self.assertFalse(extensions.guest_servers(t, room))
+        with patch.dict(os.environ, BANZI_ALLOW_GUESTS="0"):
+            self.assertFalse(extensions.browser_enabled(t))
+            self.assertFalse(extensions.guest_servers(t, room))
 
     def test_fresh_install_pinned_skill_first_dm_and_read_only_page(self):
         t, skill, site, pin = self._pinned_skill()
@@ -319,8 +464,7 @@ class ConnectorParity(unittest.TestCase):
         with self.assertRaises(native.Rejected):
             query()
 
-    def test_group_help_uses_target_tools_and_only_the_live_source_mention(self):
-        t, skill, site, _ = self._pinned_skill(metrics=True)
+    def _prepare_group_help(self, t, skill=None):
         # Exercise the real store, workspace profiles, dispatcher and tool registry.
         # Replace Codex transport, filesystem sandbox probes and Feishu RPCs.
         t.guide = Mock()
@@ -347,7 +491,7 @@ class ConnectorParity(unittest.TestCase):
             state["members"][mid] = dict(
                 id=mid, name=name, ready=True, model="sample", effort="medium",
                 space=int(mid[0]), spaceName="Banzi · " + name + " · " + mid[:12],
-                business={skill.parent.name: str(skill)} if mid == helper else {},
+                business={skill.parent.name: str(skill)} if skill and mid == helper else {},
             )
             state["apps"][mid] = dict(version=version, principal="test", app={"name": name})
         t.save(state)
@@ -387,7 +531,40 @@ class ConnectorParity(unittest.TestCase):
         self.assertIsNone(team.recipient_id(t.get(), dest))
         with self.assertRaises(native.Rejected):
             team.sender_context(t.s, t.get(), dest)
-        self.assertFalse(extensions.guest_servers(t, source))
+        self.assertEqual(set(extensions.guest_servers(t, source)), {"ego_browser"})
+        return source, dest, parent, job, origin, start, helper
+
+    def test_clean_install_group_help_uses_only_the_helpers_own_browser(self):
+        t, _ = self._clean_install()
+        source, dest, parent, job, origin, start, _ = self._prepare_group_help(t)
+        self.assertEqual(set(t.client(dest).profile["desktopTools"]), {"ego_browser"})
+        profile = dest["verifiedProfile"]
+        grant = t.s.get("webgrant:" + profile)
+        self.assertIsNone(t.s.get("readgrant:" + profile))
+        self.assertEqual((grant["cid"], grant["space"]), (dest["cid"], 2))
+        self.assertFalse(scoped_browser.eligible(t.get(), source, grant))
+        pipe = Mock()
+        pipe.call.return_value = {"ok": True}
+        bridge = SimpleNamespace(pipes={start: pipe})
+
+        def sites():
+            return scoped_browser.serve(
+                t, bridge, profile, grant["nonce"], "browser", {"action": "sites"}
+            )
+
+        self.assertFalse(sites()["business"])
+        pipe.call.assert_called_with("access", timeout=8, **team.group_fields(origin))
+        for record in (parent, job):
+            t.s.put(record["id"], dict(record, status="完成"))
+            try:
+                with self.assertRaises(native.Rejected):
+                    sites()
+            finally:
+                t.s.put(record["id"], record)
+
+    def test_group_help_uses_target_tools_and_only_the_live_source_mention(self):
+        t, skill, site, _ = self._pinned_skill(metrics=True)
+        source, dest, parent, job, origin, start, helper = self._prepare_group_help(t, skill)
         self.assertEqual(
             set(t.client(dest).profile["desktopTools"]), {"ego_browser", "banziapi", "banziread"}
         )
@@ -431,7 +608,7 @@ class ConnectorParity(unittest.TestCase):
             pipe.call.return_value = dict(principal="test", ok=True)
             info = extensions.direct_ego(profile, grant["nonce"], "browser", {"action": "sites"})
             self.assertEqual(info["business"], [site + "/team"])
-            lease.assert_called_once_with(state["members"][helper]["spaceName"])
+            lease.assert_called_once_with(t.get()["members"][helper]["spaceName"])
             pipe.call.assert_any_call("verify", timeout=12, app=dict(name="First"), principal="test")
 
         # A new mention in the same room cannot implicitly reauthorize a prior job.

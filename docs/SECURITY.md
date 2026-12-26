@@ -14,7 +14,9 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 ## 班友工具和信任范围
 
-- 默认不共享网页。已有的 `banzi_page` 只读配置只允许查看指定区域。站点交互、命名 API 和专用读工具需要管理员另行登记，并绑定对应的本机 Skill。请先看[配置示例和撤销方法](browser.md)。
+- 在真实安装中，班友通过飞书私聊或群内点名就能让牛马打开、读取普通公网 HTTPS 网页，无需登记站点。`sites` 只列已配置的快捷入口。请勿访问本机、内网地址或其他牛马的空间。
+- 同一位牛马的固定 Ego 空间沿用已有登录状态。班友可能读到共用账号可见的数据，群内回复和文件全群可见。请使用专门的工作账号，核对飞书应用可见范围，切勿在聊天中发送登录凭据。
+- 已有的 `banzi_page` 仍只读指定区域。点击、填表、上传、私有 API 和专用读工具仍需管理员登记，并绑定对应的本机 Skill。详见[配置示例和撤销方法](browser.md)。
 - 从 GitHub、内推包或聊天中导入同名 Skill 不会继承登记。登记的 Python 程序按本机服务权限运行，可能访问账号、修改数据或产生费用。SHA-256 用于核对文件完整性，不能证明程序安全。只登记审查过的文件，限制登记清单、校验文件和程序目录的写入权限。
 - 网页交互授权可能覆盖同一 HTTPS 来源的多个页面。请选择最小范围的账号和站点，避免私人账号。撤销工具不会取消已提交的操作，也不会清除会话中已分享的内容。
 - Ego 晚于班子启动时，班子会识别新进程，待稳定后核对空间。不会定时巡检标签页。补建空白空间无法恢复登录和标签，也不会重放任务。
@@ -76,7 +78,9 @@ While Banzi runs, it processes requests in the initiating chat's `.banzi-help` d
 
 ## Teammate tools and trust
 
-- Fresh installations share no pages. Existing `banzi_page` settings allow read-only access to selected sections. Site interactions, named APIs and dedicated readers require separate local registration and assignment of the matching Skill. See [setup and revocation](browser.md).
+- In a live installation, teammates can ask an agent by Feishu DM or group mention to open and read public HTTPS pages without registering a site. `sites` lists configured shortcuts only. Keep requests within the agent’s own space and away from local or private network addresses.
+- Each agent’s assigned Ego space keeps its existing sign-in. Teammates may see data available to the shared account. Everyone in a group can see replies and files sent there. Use a dedicated work account, check Feishu app visibility and never send credentials in chat.
+- Existing `banzi_page` settings still provide read-only access to selected sections. Clicks, form entry, uploads, private APIs and dedicated readers still require local registration and assignment of the matching Skill. See [setup and revocation](browser.md).
 - Importing a same-name Skill from GitHub, a referral or a chat never transfers a registration. Registered Python providers run with the local service account’s privileges. They may access accounts, change data or incur charges. SHA-256 checks file integrity but cannot establish safety. Review each provider and restrict write access to the registry, pin and program directories.
 - Site access may include multiple pages on the same HTTPS origin. Use narrowly scoped accounts and sites. Avoid personal accounts. Revoking access cannot cancel submitted operations or erase content already shared in chats.
 - When Ego starts later, Banzi detects the new process and checks spaces after it settles. There are no periodic inspections of tabs. Recreating an empty space cannot restore tabs or sign-in and never replays a task.

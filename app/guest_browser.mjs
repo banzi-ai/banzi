@@ -20,11 +20,40 @@ function assigned(raw,business=[]) {
   return business.some(s=>new URL(s).origin===origin);
 }
 const privateAction=/(?:\b(?:sign[- ]?(?:in|out|up)|log[- ]?(?:in|out)|logout|oauth|admin|settings|passport|account[-_]?settings|password|security|credential|cookie|csrf|secret|token|apikey|api|__proxy__|third-party|webhook|callback|redirect|billing|wallet|checkout|payment|inbox)\b|登录|登出|退出|注册|验证码|密码|密钥|支付|结算|充值|钱包|个人信息|个人中心|隐私|私信|通讯录|切换账号|账号管理|账户管理|权限管理|账号设置|账户设置|授权管理|解绑|注销|修改手机号|清空数据)/i;
-export function permitted(raw, sites, business=[], rules={}) {
+// The service checks DNS before every call. The temporary grant is for
+// exactly one origin. Never apply a business site's rules or publicPath to it.
+function publicPage(raw,u,origin,business,rules) {
+  if(origin!==u.origin || u.port || assigned(raw,business) || Object.hasOwn(rules,origin) ||
+     raw.match(/^https:\/\/[^/?#]*/)?.[0].toLowerCase()!==origin ||
+     !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(u.hostname) ||
+     /\.(?:localhost|local|internal|lan|home|arpa)$/.test(u.hostname)) return false;
+  const route=decodeURIComponent(u.pathname+u.hash).normalize('NFKC').replaceAll('_','-');
+  const unsafe=/(?:[\x00-\x1f\x7f\\]|\/\/|[a-z][\w+.-]*:|(?:bearer|basic)\s+\S+|(?:password|secret|credential|cookie|token|api[-_]?key|signature|session|auth)\s*=)/i;
+  const file=/\.(?:exe|msi|dmg|pkg|deb|rpm|apk|iso|cmd|ps1|bat|sh|jar|zip|tar|gz|rar|7z|pdf|docx?|xlsx?|pptx?|csv|mp[34]|mov|avi)(?:$|[#;/])/i;
+  const action=/\b(?:auth|sso|session|reset|unsubscribe|deactivate|edit|update|create|add|destroy|purchase|submit|action|run|invoke)\b/i;
+  // A public article or a creator's profile can contain the same words as
+  // controls on an editor. Match action paths separately from article IDs.
+  const path=route.replace(/^\/(?:post|user\/profile)\/(?=[\da-f]{5,}(?:[/?#]|$))/i,'/');
+  if(unsafe.test(route) || file.test(route) || action.test(path) || blocked.test(path)) return false;
+  const fragment=u.hash.slice(1).split('?').at(-1);
+  const params=fragment.includes('=') ? [...u.searchParams,...new URLSearchParams(fragment)] : u.searchParams;
+  for(const [k,v] of params) {
+    const key=k.normalize('NFKC').replace(/[_.-]/g,'');
+    if(!/^[\p{L}\p{N}]{1,64}$/u.test(key) ||
+       /token|secret|passwd|password|session|credential|csrf|auth(?!or(?:id)?$)|cookie|apikey|signature|redirect|callback|returnto|download|^(?:url|next|target|key|sig|sid|code|jwt|cmd|method|do|op)$/i.test(key) ||
+       blocked.test(key) || action.test(key) || unsafe.test(v.normalize('NFKC')) ||
+       file.test(v) || (!/^(?:q|query|keyword|search|wd)$/i.test(key) &&
+          (blocked.test(v) || action.test(v)))) return false;
+  }
+  return true;
+}
+
+export function permitted(raw, sites, business=[], rules={}, browseOrigin=null) {
   try {
     if (typeof raw !== 'string' || raw.length>2048 || /[\x00-\x20\\]|%(?:25|2f|5c|0a|0d)/i.test(raw)) return false;
     const u = new URL(raw);
     if (u.protocol !== 'https:' || u.username || u.password || !sites.some(s=>new URL(s).origin===u.origin)) return false;
+    if (browseOrigin!==null) return publicPage(raw,u,browseOrigin,business,rules);
     const edit=assigned(raw,business), rule=rules[u.origin];
     if (edit && !rule) return false;
     if (rule?.reportPaths) {
@@ -55,12 +84,16 @@ function redact(value) {
 
 // View-only extraction. No credentials, hidden controls, HTML, hrefs or input values
 // are sent back. A ref only resolves to the same control on the same document.
-function inspect({offset,origins}) {
+function inspect({offset,origins,expected,stamp}) {
+  // Validate the document again inside the read. The tab may have navigated
+  // between the preceding page.url() call and this evaluation.
+  if(expected && (location.href!==expected || window!==window.top ||
+     (stamp!=null && performance.timeOrigin!==stamp) || document.querySelector('input[type=password]'))) return null;
   const out=[];
   const edit=origins.includes(location.origin);
   const selector='a[href],button,input,[role="link"],[role="button"],[role="menuitem"],[role="tab"],[role="option"],[role="combobox"],.el-menu-item,.el-sub-menu__title,.el-select__wrapper,.el-select-dropdown__item,.ant-menu-item,.ant-menu-submenu-title,.ant-select-selector,.ant-select-item-option'+
     (edit?',textarea,select,label,[contenteditable="true"],[role="switch"],[role="radio"],[role="checkbox"],[role="gridcell"],[tabindex],td,li,div,span,i,svg':'');
-  for(const el of document.querySelectorAll(selector)){
+  for(const el of document.querySelectorAll(expected?'a[href]':selector)){
     if (out.length>=500) break;
     const file=edit && el.matches('input[type=file]');
     if (el.matches(':disabled,[aria-disabled=true]') || el.closest('[inert]') ||
@@ -281,8 +314,103 @@ async function readPage(page,sites,offset,business,rules){
   return {...view,text:text.slice(offset,offset+10000),more:view.more||text.length>offset+10000,items:list};
 }
 
+// Apply only to the dedicated public tab and only during this operation.
+// Legacy CDP wildcards cover common literal private hosts; they do not check
+// DNS or replace the origin and document checks below. Leave CDN assets alone.
+const localHosts=['localhost','*.localhost','*.local','*.internal','*.lan','*.home',
+  '0.*','127.*','10.*','169.254.*','192.168.*','[::1]','[fc*','[fd*','[fe8*',
+  ...Array.from({length:16},(_,i)=>'172.'+(16+i)+'.*')];
+const localPatterns=localHosts.flatMap(h=>['*://'+h+'/*','*://'+h+':*/*']);
+
+async function browse(task,{args:a,sites,tab,business=[],rules={},browseOrigin:origin},out) {
+  const allowed=url=>permitted(url,sites,business,rules,origin);
+  const denied=()=>problem('普通网页仅支持读取、滚动和访问当前网站的安全链接。请用 open 打开所需页面。');
+  const lost=()=>problem('未能核实普通网页或专用标签，请用 open 重新打开。');
+  if(!['open','read','scroll','click'].includes(a.action) ||
+     (a.action==='open' && !allowed(a.url)) || (a.action==='click' ? !a.ref : a.ref) ||
+     (a.action==='scroll' && !['up','down'].includes(a.direction))) return denied();
+  const tabs=[...await task.tabs()];
+  const matching=tab?.browseOrigin===origin ? tabs.filter(t=>t.label===tab.label) : [];
+  let p, previous;
+  if(matching.length===1) {
+    const t=matching[0];
+    if(t.openedBy==='agent' && t.targetId && digest(t.targetId)===tab.target &&
+       digest(t.url)===tab.url && allowed(t.url) && t.page.openedBy==='agent' &&
+       t.page.label===t.label && t.page.targetId===t.targetId && await t.page.url()===t.url &&
+       await t.page.evaluate(()=>performance.timeOrigin)===tab.stamp) {
+      p=t.page;
+      previous=t.url;
+    }
+  }
+  if(!p) {
+    if(a.action!=='open') return lost();
+    p=await task.newPage();
+    if(!p.label || !p.targetId || p.openedBy!=='agent' ||
+       tabs.some(t=>t.label===p.label || t.targetId===p.targetId)) return lost();
+  }
+  let filtering=false;
+  try {
+    if(p.cdp) {
+      await p.cdp('Network.setBlockedURLs',{urls:localPatterns});
+      filtering=true;
+    }
+    const read=async (expected,stamp,offset=0)=>{
+      if(!allowed(expected) || await p.url()!==expected) return null;
+      const view=await p.evaluate(inspect,{expected,stamp,offset,origins:[]});
+      if(!view || view.url!==expected || !Number.isFinite(view.stamp) ||
+         (stamp!=null && view.stamp!==stamp) || await p.url()!==expected) return null;
+      const links=view.controls.filter(c=>c.action==='click' && !c.field && c.href &&
+        !blocked.test(c.name) && allowed(c.href));
+      return {...view,links};
+    };
+    let next=a.action==='open'?a.url:null;
+    if(a.action==='click'){
+      const page=await read(previous,tab.stamp);
+      const links=page?.links.filter(c=>digest(c)===tab.refs?.[a.ref]);
+      if(links?.length!==1) return denied();
+      next=links[0].href;
+    }
+    if(next){
+      // Never invoke a page script, submit a form or follow a target window.
+      out.tab=null;
+      await p.goto(next);
+      const url=await p.url();
+      if(!allowed(url)) return lost();
+      await p.waitForFunction(expected=>location.href===expected &&
+        document.body?.innerText.trim().length>32,url,{timeout:5000}).catch(()=>{});
+    } else if(a.action==='scroll'){
+      const moved=await p.evaluate(({url,stamp,direction})=>{
+        if(location.href!==url || performance.timeOrigin!==stamp || window.top!==window) return false;
+        window.scrollBy(0,(direction==='down'?1:-1)*innerHeight*0.8);
+        return true;
+      },{url:previous,stamp:tab.stamp,direction:a.direction});
+      if(!moved) return lost();
+    }
+    const offset=a.offset||0;
+    const view=await read(next?await p.url():previous,next?undefined:tab.stamp,offset);
+    if(!view) return lost();
+    const refs={};
+    const controls=view.links.map((c,i)=>{
+      const ref='@'+(i+1);
+      refs[ref]=digest(c);
+      return [ref,'click',redact(c.name)];
+    });
+    out.tab={label:p.label,target:digest(p.targetId),url:digest(view.url),stamp:view.stamp,refs,browseOrigin:origin};
+    return {site:new URL(view.url).hostname,text:redact(view.text),controls,nextOffset:view.more?offset+10000:null};
+  } finally {
+    if(filtering) await p.cdp('Network.setBlockedURLs',{urls:[]});
+  }
+}
+
 export async function work(task,req,out) {
-  const {args:a,sites,tab,business=[],rules={}}=req;
+  const {args:a,sites,business=[],rules={}}=req;
+  if (a.action==='finish') {
+    out.tab=null;
+    return {finished:true};
+  }
+  if(req.browseOrigin!=null) return browse(task,req,out);
+  // Changing between a public and a registered site never promotes a tab.
+  const tab=req.tab?.browseOrigin ? null : req.tab;
   const allowed=url=>permitted(url,sites,business,rules);
   const ruleFor=url=>assigned(url,business)?rules[new URL(url).origin]:undefined;
   const tabs=await task.tabs();
@@ -296,13 +424,9 @@ export async function work(task,req,out) {
       else {tab.refs={};tab.stamp=await current.page.evaluate(()=>performance.timeOrigin);}
     }
   }
-  if (a.action==='finish') {
-    out.tab=null;
-    return {finished:true};
-  }
   if (!current && a.action!=='open') return problem('请先用 open 打开业务网站，当前操作没有对应的工作标签。');
   if (a.action==='open' && !allowed(a.url)) return problem('请从 sites 列出的正式网页入口进入。');
-  const spare=!current && tabs.find(t=>t.openedBy==='agent' && t.url===standby);
+  const spare=!current && !req.tab?.browseOrigin && tabs.find(t=>t.openedBy==='agent' && t.url===standby);
   let p=current?.page || spare?.page;
   if (!p) p=await task.newPage();
   if (!p.label || p.openedBy!=='agent') return problem('未能核实专用工作标签。');
