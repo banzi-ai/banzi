@@ -10,6 +10,7 @@ import tomllib
 import uuid
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 from queue import Empty, Queue
 
@@ -460,8 +461,8 @@ class _Connection:
                 self.started, self.completed = turn, None
             elif self.started in (None, turn):
                 self.completed = turn
-                # A watcher blocked on its own read holds the per-thread gate.
-                # Wake only that probe, never a send, steer or delivery receipt.
+                # A read holding the per-thread gate can delay desktop handoff.
+                # Wake only that read, never a submission, steer or send receipt.
                 if self._watch_waiter is not None and self.confirmed(self.resumed):
                     self._watch_waiter.put(None)
                 self.wake.set()
@@ -1220,6 +1221,22 @@ def task_writer(connection):
 _HostConnection = _Connection
 
 
+class _ReadAfterRelease(Unknown):
+    """A terminal notification interrupted a read on the previous writer."""
+
+
+def _retry_history(method):
+    # Only idempotent reads with replayable arguments. Repeat the whole
+    # lookup, including thread, cwd and project checks, never a partial page.
+    @wraps(method)
+    def read(*args, **kw):
+        try:
+            return method(*args, **kw)
+        except _ReadAfterRelease:
+            return method(*args, **kw)
+    return read
+
+
 class Native:
     """Only a writer may resume a thread. Unsubscribe alone can leave its OS lock held."""
 
@@ -1292,6 +1309,29 @@ class Native:
             finally:
                 del self.writers[tid]
 
+    def _live_writer(self, tid):
+        # All callers hold the thread gate. A new request can beat the
+        # watcher to it, even though the matching completion already arrived.
+        api = self.writers.get(tid)
+        if isinstance(api, _HostConnection) and api.confirmed(tid) is True:
+            self._release(tid, api)
+            return None
+        return api
+
+    @contextmanager
+    def _writer_read(self, tid, api):
+        if not isinstance(api, _HostConnection):
+            yield
+            return
+        try:
+            with api.history_process(api.proc, watching=True):
+                yield
+        except Unknown as exc:
+            if self.writers.get(tid) is api and api.confirmed(tid) is True:
+                self._release(tid, api)
+                raise _ReadAfterRelease() from exc
+            raise
+
     def _finished(self, api, t):
         if t["status"]["type"] not in ("idle", "systemError", "notLoaded"):
             return False
@@ -1322,13 +1362,15 @@ class Native:
             and not in_progress(found)
         )
 
+    @_retry_history
     def read(self, c, full=True):
         tid = c["thread"]
         with self._gate(tid):
-            api = self.writers.get(tid)
+            api = self._live_writer(tid)
             if not api:
                 return self.reader.read(c, full)
-            t = api.read(c, full)
+            with self._writer_read(tid, api):
+                t = api.read(c, full)
             if full and self._finished(api, t):
                 self._release(tid, api)
             return t
@@ -1369,8 +1411,12 @@ class Native:
         # A second request for the same thread must not occupy a free
         # reader while waiting for the first. Writers never need a slot.
         with self._gate(tid):
-            writer = self.writers.get(tid)
-            slot = nullcontext(writer or self.reader) if writer or delivery else self._history_slot()
+            writer = self._live_writer(tid)
+            if writer:
+                with self._writer_read(tid, writer):
+                    yield writer, writer.read(c, False)
+                return
+            slot = nullcontext(self.reader) if delivery else self._history_slot()
             with slot as api:
                 # turns/list lacks cwd/project. Always verify the same thread
                 # and app-server process, including for unchanged responses.
@@ -1406,6 +1452,7 @@ class Native:
             return None, None
         return key(page["itemsRevision"], meta.get("updatedAt"), head), head
 
+    @_retry_history
     def history_revision(self, c):
         with self._history_scope(c) as (api, meta):
             return self._history_stamp(api, c["thread"], meta)[0]
@@ -1423,6 +1470,11 @@ class Native:
                 return False
         if not missing:
             return False
+        return self._contains_turns(c, missing)
+
+    @_retry_history
+    def _contains_turns(self, c, ids):
+        missing = ids.copy()
         with self._history_scope(c) as (api, _):
             cursor, seen = None, set()
             for _ in range(5):
@@ -1471,6 +1523,7 @@ class Native:
             return None
         return page
 
+    @_retry_history
     def history_head(self, c, *, limit=21):
         """Get a first page and the same stamp used by history_revision."""
         tid = c["thread"]
@@ -1488,6 +1541,7 @@ class Native:
                 revision = None
             return dict(page, revision=revision)
 
+    @_retry_history
     def history_turns(self, c, *, cursor=None, limit=21):
         """Read-only, newest first. Never resume or release a writer on a partial page."""
         with self._history_scope(c) as (api, _):
@@ -1505,6 +1559,11 @@ class Native:
         ids = {j["turn"] for j in jobs}
         if len(ids) > 5:
             return self.read(c)["turns"]
+        return self._delivery_page(c, ids)
+
+    @_retry_history
+    def _delivery_page(self, c, ids):
+        tid = c["thread"]
         with self._gate(tid):
             with self._history_scope(c, delivery=True) as (api, meta):
                 state = self._history_status(meta)
@@ -1753,7 +1812,7 @@ class Native:
     def _submission_writer(self, c, *, collaboration=False):
         """Under the thread gate, close a superseded writer only on proven completion."""
         tid = c["thread"]
-        api = self.writers.get(tid)
+        api = self._live_writer(tid)
         if api is None:
             return None
         connection = _task_connection.get()

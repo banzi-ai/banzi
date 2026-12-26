@@ -1468,6 +1468,65 @@ class WriterLifecycleTests(unittest.TestCase):
                 api.close.assert_called_once_with()
                 self.assertNotIn(self.chat["thread"], self.client.writers)
 
+    def test_completed_writer_yields_before_next_send_even_on_same_version(self):
+        api = self.writer()
+        api.completed = api.turn
+        api.send = Mock()
+        receipt = ("q", "已入原队列")
+        def handoff(*args):
+            api.close.assert_called_once()
+            self.assertNotIn(self.chat["thread"], self.client.writers)
+            return receipt
+        with patch.object(self.client, "_new_writer", side_effect=handoff) as send:
+            self.assertEqual(self.client.send({}, self.chat, [], "next"), receipt)
+            send.assert_called_once_with({}, self.chat, [], "next")
+        api.send.assert_not_called()
+        api.read.assert_not_called()
+
+    def test_completed_writer_releases_before_slow_delivery_read(self):
+        api = self.writer()
+        api.completed = api.turn
+        api.call = Mock(side_effect=AssertionError("completed writer was reused"))
+        row = dict(id=api.turn, status="completed", items=[])
+        def read(*args):
+            api.close.assert_called_once()
+            return dict(status=dict(type="notLoaded"))
+        self.client.reader.read = Mock(side_effect=read)
+        self.client.reader.call = Mock(return_value=dict(data=[row]))
+        self.assertEqual(self.client.delivery_turns(self.chat, iter([dict(turn=api.turn)])), [row])
+        api.read.assert_not_called()
+        api.close.assert_called_once()
+
+    def test_completion_unblocks_only_pinned_history_reads_and_rechecks_scope(self):
+        tid = self.chat["thread"]
+        for page in (True, False):
+            with self.subTest(page=page):
+                api = self.writer()
+                api.wait["submit"] = submit = native.Queue()
+                api.start = Mock()
+                api.read.side_effect = lambda *args: (
+                    dict(status=dict(type="active")) if page else api.call("thread/read", threadId=tid)
+                )
+                def write(p, request):
+                    waiter = api.wait[request["id"]]
+                    for turn in ("older", api.turn):
+                        self.assertTrue(waiter.empty())
+                        api._notice(p, dict(method="turn/completed",
+                                            params=dict(threadId=tid, turn=dict(id=turn))))
+                    self.assertFalse(waiter.empty())
+                    self.assertTrue(submit.empty())
+                api._write = Mock(side_effect=write)
+                self.client.reader.read = Mock(side_effect=native.Rejected("wrong project"))
+                with self.assertRaisesRegex(native.Rejected, "wrong project"):
+                    if page:
+                        self.client.delivery_turns(self.chat, iter([dict(turn=api.turn)]))
+                    else:
+                        self.client.read(self.chat)
+                self.client.reader.read.assert_called_once_with(self.chat, not page)
+                api.close.assert_called_once()
+                self.assertNotIn(tid, self.client.writers)
+                self.assertEqual(list(api.wait), ["submit"])
+
     def test_idle_notification_wakes_but_never_proves_completion(self):
         api = self.writer()
         tid = self.chat["thread"]
