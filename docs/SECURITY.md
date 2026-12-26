@@ -48,6 +48,10 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 请只在可信群里邀请牛马，并告知群成员哪些消息会交给模型处理。飞书的 `im:message.group_msg` 权限允许应用读取所在群的消息。班子在群成员明确 @ 当前牛马时，才会从该群读取点名前 30 分钟内最多 12 条普通文字作为模型背景。背景内容不能授权执行操作。未授予此权限时，群成员仍可直接点名提问。
 
+群内点名可以读取同群直接引用的文件。未引用时，明确要求处理附件才会从本群最近 30 分钟内最多 50 条消息中匹配。补取最多 3 份、总计 100 MiB，下载预算最多 30 秒。无法核验、已撤回或编辑过的历史附件会跳过。下载后的文件保存在群工作区，撤回飞书消息无法删除已下载的副本。请勿分享凭据。
+
+沿用本机 Codex 登录时，班子为通过隔离校验的班友和群聊在对应牛马目录写入受管的 `.codex/config.toml`，按需在本机 Codex 配置中登记该目录的信任条目。保留用户原有配置，遇到冲突时停止该项接续。撤销时只清理班子生成且未被改动的条目。兼容的桌面端会在侧边栏同步前保存一份受保护的布局备份。
+
 群成员共用对话，能看到回复与交付文件，并可在分配给这位牛马的班友权限内使用工具。不同群、不同绑定与私聊隔离，群里不能执行班长管理命令。
 
 班友单聊默认开启，所有者可查看会话记录及摘要。首次启动和升级前请确认应用可见范围，只向可信班友开放，并告知记录的使用范围。**仅在独立安装中**，可在启动前设置 `BANZI_ALLOW_GUESTS=0` 限制为本人使用。原桌面安装沿用原有访问规则。两种模式都应在飞书撤销不再需要的访问。隔离检查失败时班友对话无法启动。共享的技能目录和指定的浏览器网页区域对该成员的班友可见。请勿将凭据写进技能。此版本不适用于互不信任的租户。
@@ -101,6 +105,10 @@ Banzi waits for about 30 seconds of idle time and for Feishu messages to finish 
 ## Optional Feishu integration
 
 Invite bots only to trusted groups and tell members which messages may reach the model. Feishu's `im:message.group_msg` permission allows an app to read messages in groups it joins. Only when someone explicitly @mentions the agent does Banzi use up to 12 ordinary texts from the preceding 30 minutes in that group as background for the model. This background cannot authorize actions. Explicit mentions still work without this permission.
+
+An explicit mention can retrieve an attachment quoted directly in the same group. Without a quote, an attachment request searches up to 50 recent messages within 30 minutes. Supplemental downloads are limited to three files, 100 MiB total and up to 30 seconds. Recalled, edited or unverifiable historical files are skipped. Copies already saved in the group workspace remain after a recall. Never share credentials.
+
+When using local Codex sign-in, verified teammate and group workspaces receive a managed project `.codex/config.toml` and, if needed, an exact project trust entry in the local Codex configuration. Conflicts stop desktop handoff for that project. Revocation only removes unchanged entries created by Banzi. Compatible desktops have a protected layout backup before sidebar changes.
 
 Everyone in the group can see replies and files, share context, and use assigned teammate tools through explicit mentions. Each bot and group pair has its own chat, separate from DMs and previous app bindings. Group messages never authorize owner management actions.
 

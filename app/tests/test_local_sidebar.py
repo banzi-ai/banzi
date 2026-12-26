@@ -1,5 +1,7 @@
 """Isolated owner and visitor chats. No desktop preferences or live Codex calls."""
 
+import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -13,7 +15,8 @@ import local_sidebar as sidebar
 import native
 import provider_config
 import site_app
-from team import Team
+import sidebar as layout
+from team import Team, group_uid
 
 
 class StandaloneSidebar(unittest.TestCase):
@@ -83,13 +86,18 @@ class StandaloneSidebar(unittest.TestCase):
             return dict(section=self.sections[-1])
         if method == "project/create":
             self.assertTrue(p["idempotencyKey"])
-            self.projects.append(dict(id="p", roots=p["roots"], name=p["name"]))
+            pid = "p" if not self.projects else "p" + str(len(self.projects))
+            self.projects.append(dict(id=pid, roots=p["roots"], name=p["name"]))
             return dict(project=self.projects[-1])
+        if method == "project/update":
+            (project,) = [x for x in self.projects if x["id"] == p["projectId"]]
+            project["name"] = p["name"]
+            return dict(project=project)
         row = self.meta[p["threadId"]]
         if method == "thread/metadata/update":
             row["projectId"] = p["projectId"]
         elif method == "thread/section/move":
-            row["section"] = dict(id=p["sectionId"])
+            row["section"] = dict(id=p["sectionId"]) if p["sectionId"] else None
         else:
             self.fail(method)
 
@@ -262,6 +270,343 @@ class StandaloneSidebar(unittest.TestCase):
             all(c.args[0]["uid"] == "owner" for c in self.api.read.call_args_list)
         )
 
+    def desktop(self, items=()):
+        self.enterContext(patch("settings.tr", side_effect=lambda zh, en: zh))
+        self.enterContext(patch("team.tr", side_effect=lambda zh, en: zh))
+        self.guest_ok = self.enterContext(
+            patch("extensions.sync_local_guest", return_value=True)
+        )
+        home = self.binding[1]
+        self.host = "local:" + str(home)
+        self.db = sqlite3.connect(home / ".codex-global-state.sqlite")
+        self.addCleanup(self.db.close)
+        self.db.execute("create table settings(scope text, key text, value text)")
+        section = dict(name="班子", hostSectionIds={"local": "s"}, itemKeys=list(items))
+        unrelated = dict(
+            name="Custom", hostSectionIds={"local": "z"}, itemKeys=["keep"]
+        )
+        data = {
+            layout.PROJECTS: {},
+            layout.MAPPING: {self.host: {"other": "other-server"}},
+            layout.ASSIGN: {},
+            layout.HOSTS: {},
+            layout.ORDER: ["other"],
+            "projectless-thread-ids": [],
+            layout.SECTIONS: {"example": dict(sections=[section, unrelated])},
+        }
+        for k, v in data.items():
+            self.write(k, v)
+
+    def write(self, key, value):
+        scope = "account" if key == layout.SECTIONS else "global"
+        with self.db:
+            self.db.execute("delete from settings where key=?", (key,))
+            self.db.execute(
+                "insert into settings values (?,?,?)",
+                (scope, key, layout.encode(value)),
+            )
+
+    def state(self):
+        return {
+            k: json.loads(v)
+            for k, v in self.db.execute("select key, value from settings")
+        }
+
+    def visitor(self, room=None):
+        t = self.team.get()
+        mid = self.m["id"]
+        t["apps"][mid] = dict(version="test")
+        if room:
+            uid = group_uid(mid, "test", room)
+            t["people"][uid] = dict(
+                group=True, member=mid, room=room, binding="test", name="Planning"
+            )
+        else:
+            uid = "a" * 64
+            t["people"][uid] = {mid: "ou_sample", "name": "A"}
+            t.setdefault("viewNames", {})[uid] = "Alias"
+        cwd = self.team.root / "项目" / uid / mid
+        cwd.mkdir(parents=True)
+        c = dict(
+            self.c,
+            cid=uid + ":" + mid,
+            uid=uid,
+            cwd=str(cwd),
+            group=bool(room),
+            project="local-" + native.key(str(cwd.parent)),
+            thread=str(uuid.uuid4()),
+            verifiedProfile="banzi_" + native.key(str(cwd))[:20],
+        )
+        t["chats"][c["cid"]] = c
+        self.team.save(t)
+        self.create(self.m, c)
+        api = Mock()
+        api.rows.side_effect = self.rows
+        api.call.side_effect = self.call
+        api.read.side_effect = lambda chat, full: self.meta[chat["thread"]].copy()
+        self.team.visitors[c["cid"]] = SimpleNamespace(writers={}, _connect=lambda: api)
+        return c
+
+    def test_late_desktop_waits_for_host_before_first_project(self):
+        self.assertFalse(self.reconcile())
+        self.assertIsNotNone(self.service.pending_desktop)
+        self.desktop()
+        self.write(layout.MAPPING, {})
+        with self.db:
+            self.db.execute("delete from settings where key in (?,?)",
+                            (layout.PROJECTS, layout.ORDER))
+        before = self.state()
+        for _ in range(6):
+            self.assertTrue(self.reconcile())
+        self.assertFalse(self.reconcile())
+        self.assertTrue(self.service.metadata_missing)
+        self.assertEqual(before, self.state())
+        self.write(layout.MAPPING, {self.host: {}})
+        self.assertFalse(self.reconcile())
+        self.assertFalse(self.service.metadata_missing)
+        state = self.state()
+        self.assertEqual(len(state[layout.PROJECTS]), 1)
+        self.assertEqual(state[layout.ORDER], list(state[layout.PROJECTS]))
+
+    def test_project_tree_for_owner_alias_and_same_name_rooms(self):
+        self.desktop()
+        guest, a, b = self.visitor(), self.visitor("oc_one"), self.visitor("oc_two")
+        child = dialogs.create(self.team, self.c, title="Second")
+        before = self.team.get()
+        self.assertFalse(self.reconcile())
+        state = self.state()
+        sections = state[layout.SECTIONS]["example"]["sections"]
+        self.assertEqual(sections[1]["itemKeys"], ["keep"])
+        self.assertEqual(len(sections[0]["itemKeys"]), 4)
+        self.assertEqual(len(state[layout.PROJECTS]), 4)
+        for c, name in (
+            (self.c, "班长"),
+            (child, "班长"),
+            (guest, "Alias"),
+            (a, "群聊 · Planning"),
+            (b, "群聊 · Planning 02"),
+        ):
+            tid = c["thread"]
+            pid = state[layout.ASSIGN][tid]["projectId"]
+            self.assertEqual(state[layout.PROJECTS][pid]["name"], name)
+            self.assertEqual(
+                state[layout.PROJECTS][pid]["rootPaths"], [str(Path(c["cwd"]).parent)]
+            )
+            self.assertEqual(
+                state[layout.MAPPING][self.host][pid], self.meta[tid]["projectId"]
+            )
+            self.assertIsNone(self.meta[tid]["section"])
+            self.assertIn("codex:project:" + pid, sections[0]["itemKeys"])
+            self.assertEqual(state[layout.HOSTS][tid], "local")
+        self.assertEqual(self.team.get(), before)
+        self.assertTrue(
+            all(c.args[0]["uid"] == "owner" for c in self.api.read.call_args_list)
+        )
+        self.assertIsNone(self.service.link(a))
+        self.assertIsNone(self.service.link(guest))
+        backups = list(self.team.s.root.glob("*.bak"))
+        self.reconcile()
+        self.assertEqual(self.state(), state)
+        self.assertCountEqual(backups, self.team.s.root.glob("*.bak"))
+
+    def test_migrate_known_flat_owner_and_restore_backup(self):
+        self.enterContext(patch("settings.tr", side_effect=lambda zh, en: zh))
+        self.reconcile()
+        tid = self.c["thread"]
+        self.assertEqual(self.team.s.get(sidebar._slot(self.c)), "done")
+        self.desktop(["keep", "codex:thread:local:" + tid])
+        old = self.state()
+        self.reconcile()
+        state = self.state()
+        pid = state[layout.ASSIGN][tid]["projectId"]
+        self.assertEqual(
+            state[layout.SECTIONS]["example"]["sections"][0]["itemKeys"],
+            ["codex:project:" + pid, "keep"],
+        )
+        self.assertIsNone(self.meta[tid]["section"])
+        (backup,) = self.team.s.root.glob("local-sidebar-*.bak")
+        self.write(layout.ORDER, ["other", pid, "manual"])
+        with self.assertRaises(layout.LayoutError):
+            layout.restore_local(self.team, backup)
+        self.assertEqual(self.state()[layout.PROJECTS], state[layout.PROJECTS])
+        self.write(layout.ORDER, state[layout.ORDER])
+        layout.restore_local(self.team, backup)
+        self.assertEqual(self.state(), old)
+
+    def test_unrecognized_flat_owner_not_migrated(self):
+        self.desktop(["codex:thread:local:" + self.c["thread"]])
+        self.team.s.put(sidebar._slot(self.c), "done")
+        self.team.s.put(sidebar.SECTION, {"id": "s", "name": "班子"})
+        self.sections.append(dict(id="s", name="班子"))
+        self.projects.append(
+            dict(id="p", name="班长", roots=[dict(path=str(self.cwd.parent))])
+        )
+        row = self.meta[self.c["thread"]]
+        for section, project in (("z", "p"), ("s", "user"), (None, "p"), ("s", None)):
+            row.update(projectId=project, section=dict(id=section) if section else None)
+            self.reconcile()
+            self.api.call.assert_not_called()
+        self.assertFalse(self.state()[layout.PROJECTS])
+
+    def test_binding_and_profile_failures_are_independent(self):
+        self.desktop()
+        guest = self.visitor()
+        lost = self.visitor("oc_lost")
+        allowed = self.visitor("oc_ok")
+        t = self.team.get()
+        t["people"][lost["uid"]]["binding"] = "different"
+        self.team.save(t)
+        self.guest_ok.side_effect = lambda team, c: c["uid"] != guest["uid"]
+        self.reconcile()
+        self.assertEqual(
+            set(self.state()[layout.ASSIGN]), {self.c["thread"], allowed["thread"]}
+        )
+        self.assertIsNone(self.service.link(allowed))
+        self.assertIsNone(self.meta[lost["thread"]]["projectId"])
+        self.assertIsNone(self.meta[guest["thread"]]["projectId"])
+
+    def test_managed_alias_changes_but_custom_titles_and_moves_stay(self):
+        self.desktop()
+        guest = self.visitor()
+        self.reconcile()
+        pid = self.state()[layout.ASSIGN][guest["thread"]]["projectId"]
+
+        def rename(name):
+            t = self.team.get()
+            t["viewNames"][guest["uid"]] = name
+            self.team.save(t)
+            self.reconcile()
+
+        rename("Revised")
+        self.assertEqual(self.state()[layout.PROJECTS][pid]["name"], "Revised")
+        self.assertEqual(self.projects[1]["name"], "Revised")
+        changes = self.state()[layout.PROJECTS]
+        changes[pid]["name"] = "Custom"
+        self.write(layout.PROJECTS, changes)
+        rename("Later")
+        self.assertEqual(self.state()[layout.PROJECTS][pid]["name"], "Custom")
+        self.assertEqual(self.projects[1]["name"], "Revised")
+        value = self.state()[layout.SECTIONS]
+        mine, other = value["example"]["sections"]
+        item = "codex:project:" + pid
+        mine["itemKeys"].remove(item)
+        other["itemKeys"].append(item)
+        self.write(layout.SECTIONS, value)
+        self.reconcile()
+        self.assertEqual(self.state()[layout.SECTIONS], value)
+
+    def test_unknown_host_conflicting_assignments_and_custom_direct_entries(self):
+        self.desktop()
+        tid = self.c["thread"]
+        original = self.state()
+        other = self.state()[layout.SECTIONS]
+        other["example"]["sections"][1]["itemKeys"].append("codex:thread:local:" + tid)
+        for k, value in (
+            (layout.MAPPING, {"wrong": {}}),
+            (layout.SECTIONS, other),
+            (layout.ASSIGN, {tid: {"projectKind": "local", "projectId": "another"}}),
+            (layout.HOSTS, {tid: "remote"}),
+            ("projectless-thread-ids", [tid]),
+        ):
+            with self.subTest(key=k):
+                self.write(k, value)
+                before = self.state()
+                self.reconcile()
+                self.assertEqual(self.state(), before)
+                self.assertIsNone(self.meta[tid]["projectId"])
+                self.assertFalse(list(self.team.s.root.glob("*.bak")))
+                self.write(k, original[k])
+
     def test_no_work_after_update_gate_closes(self):
         self.service.serve(self.stop, SimpleNamespace(enter=lambda: False))
         self.team.api._connect.assert_not_called()
+
+    def test_wait_for_desktop_to_save_new_section_then_attach(self):
+        self.desktop()
+        existing = self.state()[layout.SECTIONS]
+        self.write(layout.SECTIONS, {})
+        self.assertTrue(self.reconcile())
+        self.assertFalse(self.state()[layout.PROJECTS])
+        self.assertEqual(len(self.sections), 1)
+        self.write(layout.SECTIONS, existing)
+        self.assertFalse(self.reconcile())
+        self.assertEqual(len(self.sections), 1)
+        self.assertEqual(len(self.state()[layout.PROJECTS]), 1)
+        self.assertIsNotNone(self.service.link(self.c))
+
+    def test_failed_backup_does_not_remove_flat_placement(self):
+        self.enterContext(patch("settings.tr", side_effect=lambda zh, en: zh))
+        self.reconcile()
+        tid = self.c["thread"]
+        self.desktop(["codex:thread:local:" + tid])
+        old = self.state()
+        with patch("sidebar.os.fsync", side_effect=OSError):
+            with self.assertRaises(OSError):
+                self.reconcile()
+        self.assertEqual(self.state(), old)
+        self.assertEqual(self.meta[tid]["section"], dict(id="s"))
+        self.assertEqual(self.service.link(self.c), tid)
+        self.reconcile()
+        self.assertIsNone(self.meta[tid]["section"])
+
+    def test_lost_detach_receipt_is_not_replayed(self):
+        self.enterContext(patch("settings.tr", side_effect=lambda zh, en: zh))
+        self.reconcile()
+        tid = self.c["thread"]
+        self.desktop(["codex:thread:local:" + tid])
+
+        def uncertain(method, **params):
+            result = self.call(method, **params)
+            if method == "thread/section/move" and params["sectionId"] is None:
+                raise native.Unknown()
+            return result
+
+        self.api.call.side_effect = uncertain
+        with self.assertRaises(native.Unknown):
+            self.reconcile()
+        self.api.call.reset_mock()
+        self.assertIsNone(self.meta[tid]["section"])
+        self.assertFalse(self.reconcile())
+        self.api.call.assert_not_called()
+        self.assertEqual(len(self.state()[layout.PROJECTS]), 1)
+
+    def test_moved_project_not_pulled_back_and_explicit_collapse_retained(self):
+        self.desktop()
+        self.reconcile()
+        pid = self.state()[layout.ASSIGN][self.c["thread"]]["projectId"]
+        sections = self.state()[layout.SECTIONS]
+        mine, other = sections["example"]["sections"]
+        item = "codex:project:" + pid
+        mine["itemKeys"].remove(item)
+        other["itemKeys"].append(item)
+        self.write(layout.SECTIONS, sections)
+        self.write(layout.EXPAND + pid, False)
+        before = self.state()
+        self.service = sidebar.LocalSidebar(self.team)
+        self.reconcile()
+        self.assertEqual(self.state(), before)
+
+    def test_only_exact_local_account_and_root_are_eligible(self):
+        self.desktop()
+        sections = self.state()[layout.SECTIONS]
+        sections["different"] = dict(sections=sections["example"]["sections"])
+        self.write(layout.SECTIONS, sections)
+        before = self.state()
+        self.reconcile()
+        self.assertEqual(self.state(), before)
+        self.assertIsNone(self.meta[self.c["thread"]]["projectId"])
+        self.assertEqual(self.service.link(self.c), self.c["thread"])
+
+    def test_preassigned_child_of_managed_project_gets_local_membership(self):
+        self.desktop()
+        self.reconcile()
+        child = dialogs.create(self.team, self.c, title="Another")
+        self.meta[child["thread"]]["projectId"] = "p"
+        self.api.call.reset_mock()
+        self.reconcile()
+        self.api.call.assert_not_called()
+        state = self.state()
+        self.assertEqual(
+            state[layout.ASSIGN][child["thread"]],
+            state[layout.ASSIGN][self.c["thread"]],
+        )

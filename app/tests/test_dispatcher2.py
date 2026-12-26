@@ -335,6 +335,85 @@ class DispatcherTest(TestCase):
         self.assertNotIn(c["cid"], self.team.get()["revoked"])
         self.assertFalse(self.sent())
 
+    def test_verified_group_quote_uses_original_file_only_in_this_room(self):
+        from messages import without_channel_hint
+        from uuid import uuid4
+        stage = self.team.s.root / "接收" / self.binding["version"]
+        stage.mkdir(parents=True, exist_ok=True)
+        f = str(uuid4()) + ".zip"
+        (stage / f).write_bytes(b"sample archive")
+        quote = {"message": "om_original", "proof": "a" * 64}
+        trusted = dict(ok=True, group=True, groupFileSource="quoted", groupFiles=[f],
+                       groupFileNames={f: "example.zip"},
+                       groupContext=[dict(at=2995, speaker="Guest", text="Prior discussion")])
+        with patch.object(self.b.pipes["deputy"], "call", return_value=trusted) as pipe:
+            c = self.group_message(3, text="Review this archive", groupQuote=quote)
+            self.group_message(3, text="Review this archive", groupQuote=quote)
+        self.assertEqual(pipe.call_count, 1)
+        self.assertEqual(pipe.call_args.kwargs["groupQuote"], quote)
+        b, = self.d.batch(c["cid"])
+        self.assertNotIn("groupQuote", b["origin"])
+        original, = b["files"]
+        self.assertEqual(Path(original).name, "example.zip")
+        self.assertEqual((Path(c["cwd"]) / "附件" / original).read_bytes(), b"sample archive")
+        note = self.d.note(c, b)
+        self.assertIn("本群引用", note)
+        self.assertIn("Prior discussion", note)
+        self.assertNotIn("本群引用", without_channel_hint(note))
+        other = self.group_message(4, room="elsewhere", groupFiles=[f], groupFileSource="quoted")
+        other_job, = self.d.batch(other["cid"])
+        self.assertFalse(other_job["files"])
+        self.assertNotIn("example.zip", self.d.note(other, other_job))
+        self.start_dispatcher()
+        self.pump(c)
+        self.assertEqual(self.sent()[0]["message"], "om_group3")
+        self.assertNotIn("groupQuote", self.sent()[0])
+
+    def test_group_supplement_failure_preserves_mention_and_cleans_unverified_staging(self):
+        from uuid import uuid4
+        stage = self.team.s.root / "接收" / self.binding["version"]
+        stage.mkdir(parents=True, exist_ok=True)
+        name = str(uuid4()) + ".png"
+        (stage / name).write_bytes(b"sample image")
+        with patch.object(self.b.pipes["deputy"], "call", return_value=dict(
+                ok=False, groupFiles=[name], groupFileSource="recent")):
+            self.assertIsNone(self.group_message(5))
+        self.assertFalse((stage / name).exists())
+        with patch.object(self.b.pipes["deputy"], "call", return_value=dict(
+                ok=True, group=True, groupFileIssue="timeout")):
+            chat = self.group_message(6, text="Review this file")
+        job, = self.d.batch(chat["cid"])
+        self.assertEqual(job["text"], "Review this file")
+        self.assertFalse(job["files"])
+        self.assertIn("群附件下载超时", self.d.note(chat, job))
+
+    def test_group_download_does_not_block_dm_or_overtake_next_room_message(self):
+        from queue import Queue
+        started, release = threading.Event(), threading.Event()
+        lane, order = Queue(), []
+        def receive(mid, app, event):
+            if event["message"] == "first":
+                started.set()
+                release.wait(5)
+            order.append(event["message"])
+        worker = threading.Thread(target=self.b._room_worker, args=(lane,), daemon=True)
+        worker.start()
+        with patch.object(self.b, "receive", side_effect=receive):
+            try:
+                for name in ("first", "second", "direct"):
+                    event = dict(type="in", chat="oc_example", group=name != "direct", message=name)
+                    self.b.inbox.put(("deputy", self.binding, event))
+                    self.b._consume([lane])
+                self.assertTrue(started.wait(2))
+                self.assertEqual(order, ["direct"])
+                self.assertEqual(self.b.inbox.unfinished_tasks, 2)
+            finally:
+                release.set()
+                lane.put(None)
+                worker.join(3)
+        self.assertEqual(order, ["direct", "first", "second"])
+        self.assertEqual(self.b.inbox.unfinished_tasks, 0)
+
     def test_group_file_reply_stays_in_room_and_requires_mention_proof(self):
         stage = self.team.s.root / "接收" / self.binding["version"]
         stage.mkdir(parents=True, exist_ok=True)

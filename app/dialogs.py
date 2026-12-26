@@ -156,7 +156,7 @@ def create(team, base, title="", *, request=None):
             thread=tid, title=title, updated=time.time(), nativeTitle=title
         )
         team.s.put(_slot(base), data)
-        if base.get("uid") == "owner" and getattr(team, "local_sidebar", None):
+        if getattr(team, "local_sidebar", None):
             team.local_sidebar.wake.set()
     return target
 

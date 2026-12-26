@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.55 | 在隔离的 Windows 环境中用真实 Codex 进程复现并验证群聊续聊、权限范围和撤销，用模拟侧栏库核对旧分组迁移。飞书收件测试使用模拟消息与资源，覆盖群附件直接引用、近期匹配、跨群拒绝和重复投递。尚未实测 Mac 桌面显示。 |
 | 班子 Banzi 0.2.0-alpha.54 | 模拟验证普通群聊不触发回复，点名时只参考本群前 30 分钟内最多 12 条普通文字，未获群消息读取权限时仍能处理点名。 |
 | 班子 Banzi 0.2.0-alpha.53 | 模拟验证飞书回查时以应用标识返回的群聊点名，核对原文和点名对象，拒绝内容或对象不符的消息。 |
 | 班子 Banzi 0.2.0-alpha.52 | 模拟验证群内点名、原消息引用回复、同名群隔离、多人接续、附件、撤回及私聊手动切换。 |
@@ -69,6 +70,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.55** exercises group resume and revocation with real Windows Codex processes and synthetic chats. Project migration uses a simulated desktop store. Feishu fixtures cover quoted attachments, recent files, duplicate events and cross-group rejection. Mac desktop rendering remains unverified.
 
 **Banzi 0.2.0-alpha.54** simulates silent group discussion, an explicit mention using up to 12 ordinary texts from the same group in the previous 30 minutes, and a mention when group history is unavailable.
 

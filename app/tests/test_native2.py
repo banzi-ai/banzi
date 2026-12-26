@@ -15,8 +15,186 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import browser_tool as pages
+import extensions
+import guest_config
 import isolation
 import native
+import provider_config
+import settings
+import team
+
+
+class DesktopResume(unittest.TestCase):
+    """A second Codex process does not see the launcher's temporary -c options."""
+
+    def setUp(self):
+        path = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.root = path / "Banzi's 项目"
+        self.home = path / "local"
+        self.home.mkdir()
+        self.config = self.home / "config.toml"
+        self.original = b'model = "sample"\r\n[mcp_servers.personal]\r\ncommand = "private-program"'
+        self.config.write_bytes(self.original)
+        self.enterContext(patch.object(settings, "_standalone", True))
+        self.enterContext(patch.object(settings, "runtime_root", return_value=self.root))
+        self.enterContext(patch.dict(os.environ, BANZI_ALLOW_GUESTS="1"))
+        self.enterContext(patch.object(provider_config, "_local", (
+            self.root / ".codex-community", self.home)))
+        self.enterContext(patch.object(extensions, "guest_servers", return_value={}))
+        self.mid = "b" * 32
+        self.skill = self.root / "skills" / "sample"
+        (self.skill / ".local-api").mkdir(parents=True)
+        self.member = dict(id=self.mid, ready=True,
+                           business={"sample": str(self.skill / "SKILL.md")})
+        self.state = dict(chats={}, owners=[], people={}, revoked=[],
+                          apps={self.mid: {"version": "active"}}, members={self.mid: self.member})
+        self.records = {}
+        self.t = team.Team.__new__(team.Team)
+        self.t.mockapi = None
+        self.t.root, self.t.lock = self.root, threading.RLock()
+        self.t.s = SimpleNamespace(get=self.records.get)
+        self.t.get = lambda: self.state
+
+    def make(self, group=False):
+        uid = team.group_uid(self.mid, "active", "oc_example") if group else "a" * 64
+        self.state["people"][uid] = (
+            dict(group=True, member=self.mid, binding="active", room="oc_example")
+            if group else {self.mid: "sender"})
+        cwd = self.root / "项目" / uid / self.mid
+        cwd.mkdir(parents=True)
+        p = isolation.profile(cwd, [team.GUIDES / "banzi-common", self.skill], member=self.member)
+        cid = uid + ":" + self.mid
+        c = dict(cid=cid, uid=uid, member=self.mid, group=group, cwd=str(cwd),
+                 project="local-" + native.key(str(cwd.parent)), verifiedProfile=p["name"],
+                 thread="thread-" + uid[:6])
+        self.records["isolate:" + cid] = p
+        self.state["chats"][cid] = c
+        return c, cwd / ".codex" / "config.toml"
+
+    def test_group_and_dm_open_with_the_original_profile_and_no_global_default(self):
+        dm, one = self.make()
+        group, two = self.make(group=True)
+        for c, path in ((dm, one), (group, two)):
+            self.assertTrue(extensions.sync_local_guest(self.t, c))
+            cfg = tomllib.loads(path.read_text(encoding="utf8"))
+            self.assertNotIn(b"private-program", path.read_bytes())
+            self.assertEqual(cfg["mcp_servers"], {"personal": {"enabled": False}})
+            self.assertFalse(cfg["features"]["hooks"])
+            self.assertTrue(cfg["features"]["skip_host_skill_discovery"])
+            profile = self.records["isolate:" + c["cid"]]
+            cli = tomllib.loads("\n".join(profile["args"][1::2]))
+            self.assertEqual(cfg["default_permissions"], c["verifiedProfile"])
+            self.assertEqual(cfg["permissions"], cli["permissions"])
+            policy = cfg["permissions"][c["verifiedProfile"]]
+            self.assertFalse(policy["network"]["enabled"])
+            self.assertEqual(policy["filesystem"][str(self.skill / ".local-api")], "none")
+            self.assertEqual(cfg["approval_policy"], native.thread_permissions(c, True)["approvalPolicy"])
+            with patch("guest_config._replace", side_effect=AssertionError("duplicate write")):
+                self.assertTrue(extensions.sync_local_guest(self.t, dict(c)))
+        self.assertNotEqual(dm["verifiedProfile"], group["verifiedProfile"])
+        self.assertTrue(self.config.read_bytes().startswith(self.original))
+        user = tomllib.loads(self.config.read_text(encoding="utf8"))
+        self.assertNotIn("default_permissions", user)
+        self.assertEqual(set(user["projects"]), {dm["cwd"], group["cwd"]})
+        self.state["revoked"].append(dm["cid"])
+        self.assertFalse(extensions.sync_local_guest(self.t, dm))
+        self.assertFalse(one.exists())
+        self.assertTrue(two.is_file())
+        self.state["apps"][self.mid]["version"] = "replaced"
+        self.assertFalse(extensions.sync_local_guest(self.t, group))
+        self.assertFalse(two.exists())
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_manual_settings_foreign_home_and_conflicting_grants_stay_untouched(self):
+        c, path = self.make()
+        with patch.object(provider_config, "_local", None):
+            self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertFalse(path.exists())
+        self.assertFalse(extensions.sync_local_guest(self.t, dict(c, cwd=str(self.home))))
+        for key in [c["cwd"], str(path.parents[2])]:
+            denied = ('[projects.' + json.dumps(key, ensure_ascii=False)
+                      + ']\ntrust_level="untrusted"\n').encode()
+            self.config.write_bytes(denied)
+            self.assertFalse(extensions.sync_local_guest(self.t, c))
+            self.assertFalse(path.exists())
+            self.assertEqual(self.config.read_bytes(), denied)
+        self.config.write_bytes(self.original)
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b'model="custom"')
+        self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertEqual(path.read_bytes(), b'model="custom"')
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_recheck_skill_changes_and_never_restore_saved_argv(self):
+        c, path = self.make()
+        key = "isolate:" + c["cid"]
+        self.assertTrue(extensions.sync_local_guest(self.t, c))
+        self.member["business"] = {}
+        self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertFalse(path.exists())
+        self.records[key] = isolation.profile(Path(c["cwd"]), [team.GUIDES / "banzi-common"])
+        self.assertTrue(extensions.sync_local_guest(self.t, c))
+        self.assertNotIn(str(self.skill), tomllib.loads(path.read_text("utf8"))[
+            "permissions"][c["verifiedProfile"]]["filesystem"])
+        self.records[key]["args"] += ["-c", "features.hooks=true"]
+        self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertFalse(path.exists())
+        self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_only_the_active_scoped_connector_can_reopen_in_a_project(self):
+        c, path = self.make(group=True)
+        self.config.write_bytes(self.original + b'\n[mcp_servers.ego_browser]\ncommand="other"')
+        profile = c["verifiedProfile"]
+        self.records["isolate:" + c["cid"]]["desktopTools"] = {"rogue": {}}
+        approved = pages.servers(profile)
+        with patch.object(extensions, "guest_servers", return_value=approved):
+            self.assertTrue(extensions.sync_local_guest(self.t, c))
+        tools = tomllib.loads(path.read_text("utf8"))["mcp_servers"]
+        self.assertEqual(tools, {
+            "ego_browser": {"enabled": False}, "personal": {"enabled": False},
+            "banzi_ego_browser": approved["ego_browser"]})
+        self.assertEqual(tools["banzi_ego_browser"]["args"][-1], profile)
+        approved["ego_browser"]["args"][0:1] = ["-c", "invalid"]
+        with patch.object(extensions, "guest_servers", return_value=approved):
+            self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertFalse(path.exists())
+
+    def test_edited_file_and_user_permissions_take_precedence(self):
+        c, path = self.make()
+        collision = self.original + ("\n[permissions." + c["verifiedProfile"]
+                                     + "]\nnetwork.enabled=false\n").encode()
+        self.config.write_bytes(collision)
+        self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertFalse(path.exists())
+        self.assertEqual(self.config.read_bytes(), collision)
+        self.config.write_bytes(self.original)
+        self.assertTrue(extensions.sync_local_guest(self.t, c))
+        custom = path.read_bytes() + b"# edited by user\n"
+        path.write_bytes(custom)
+        self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertEqual(path.read_bytes(), custom)
+
+    def test_existing_trust_survives_revoke_and_partial_write_rolls_back(self):
+        c, path = self.make(group=True)
+        real = guest_config._replace
+
+        def broken(file, old, new):
+            if file == self.config:
+                raise OSError
+            return real(file, old, new)
+
+        with patch.object(guest_config, "_replace", side_effect=broken):
+            self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertFalse(path.exists())
+        self.assertEqual(self.config.read_bytes(), self.original)
+        original = self.original + ('\n[projects.' + json.dumps(c["cwd"], ensure_ascii=False)
+                                    + ']\ntrust_level="trusted"\n').encode()
+        self.config.write_bytes(original)
+        self.assertTrue(extensions.sync_local_guest(self.t, c))
+        self.member["retired"] = True
+        self.assertFalse(extensions.sync_local_guest(self.t, c))
+        self.assertFalse(path.exists())
+        self.assertEqual(self.config.read_bytes(), original)
 
 
 class Fixture(unittest.TestCase):

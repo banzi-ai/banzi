@@ -7,6 +7,7 @@ import subprocess
 import threading
 import time
 import unicodedata
+from contextlib import ExitStack
 from pathlib import Path
 from queue import Empty, Queue
 from urllib.parse import quote, urlsplit
@@ -580,6 +581,8 @@ class Bridge:
             if person.get("name") != name:
                 person["name"] = name
                 self.team.save(t)
+                if getattr(self.team, "local_sidebar", None):
+                    self.team.local_sidebar.wake.set()
         # Existing desktop projects can still carry an old placeholder, even
         # when the web label already matches. Keep desktop I/O outside the lock.
         if settings.desktop() and not self.team.mockapi:
@@ -717,6 +720,11 @@ class Bridge:
             ensure(mid in t["apps"])
             t["apps"].pop(mid)
             self.team.save(t)
+            if not settings.desktop():
+                from extensions import sync_local_guest
+                for chat in t["chats"].values():
+                    if chat["member"] == mid and chat["uid"] != "owner":
+                        sync_local_guest(self.team, chat)
             p = self.pipes.pop(mid, None)
             self.status.pop(mid, None)
         if p:
@@ -731,6 +739,9 @@ class Bridge:
         self.team.save(t)
         self.d.stop(cid)
         c = t["chats"].get(cid)
+        if c and c["uid"] != "owner" and not settings.desktop():
+            from extensions import sync_local_guest
+            sync_local_guest(self.team, c)
         if c and c.get("thread"):
             if c.get("verifiedProfile"):
                 for prefix in ("readgrant:", "webgrant:", "webtab:"):
@@ -872,6 +883,13 @@ class Bridge:
     def listener(self):
         names = threading.Thread(target=self.name_worker, daemon=True)
         names.start()
+        # A quoted video may take seconds to arrive. Keep DMs and other
+        # rooms moving, but never overtake another event from the same room.
+        lanes = [Queue() for _ in range(4)]
+        workers = [threading.Thread(target=self._room_worker, args=(q,), daemon=True)
+                   for q in lanes]
+        for worker in workers:
+            worker.start()
         for mid, a in self.team.get()["apps"].items():
             self.connect(mid, a)
         for k in self.s.keys("media-pending:"):
@@ -880,8 +898,20 @@ class Bridge:
                 self._media_due[k] = item["due"]
         while not self.stopping.is_set():
             self._retry_media()
-            self._consume()
+            self._consume(lanes)
+        for lane in lanes:
+            lane.put(None)
+        for worker in workers:
+            worker.join()
         names.join()
+
+    def _room_worker(self, lane):
+        while (item := lane.get()) is not None:
+            try:
+                self._dispatch(*item)
+            finally:
+                # Keep the updater fenced until acceptance or a durable retry.
+                self.inbox.task_done()
 
     def _retry_media(self):
         # The initial access check precedes chat creation. Persist transient
@@ -922,11 +952,12 @@ class Bridge:
         )
         discard_duplicates(self.s.root / "接收" / version, event["files"])
 
-    def _consume(self):
+    def _consume(self, lanes=None):
         try:
-            item = self.inbox.get(timeout=1 if self._media_due else None)
+            item = self.inbox.get(timeout=1 if lanes or self._media_due else None)
         except Empty:
             return
+        assigned = False
         try:
             if isinstance(item, threading.Event):
                 return
@@ -936,22 +967,32 @@ class Bridge:
             if x["type"] == "reconnected":
                 self.reconnected(mid, a, x["pipe"])
                 return
-            try:
-                self.receive(mid, a, x)
-            except Exception:
-                self.s.put(
-                    "hold:" + key(mid, x["message"]),
-                    dict(mid=mid, event=x, version=a["version"]),
-                )
-                self.status[mid] = dict(state="消息待核验，请检查飞书连接")
-            if x.get("files") or x.get("group"):
-                k = "media-pending:" + key(mid, a["version"], x["message"])
-                if k not in self._media_due and (self.s.get(k) or {}).get("event") == x:
-                    self.s.put(k, None)
+            if lanes and x.get("group") is True:
+                index = int(key(mid, a["version"], x.get("chat"))[:8], 16) % len(lanes)
+                lanes[index].put(item)
+                assigned = True
+            else:
+                self._dispatch(mid, a, x)
         finally:
-            self.inbox.task_done()
+            if not assigned:
+                self.inbox.task_done()
             if isinstance(item, threading.Event):
                 item.set()
+
+    def _dispatch(self, mid, a, x):
+        try:
+            self.receive(mid, a, x)
+        except Exception:
+            self.s.put(
+                "hold:" + key(mid, x["message"]),
+                dict(mid=mid, event=x, version=a["version"]),
+            )
+            self.status[mid] = dict(state="消息待核验，请检查飞书连接")
+        if x.get("files") or x.get("group"):
+            k = "media-pending:" + key(mid, a["version"], x["message"])
+            with self.s.lock:
+                if k not in self._media_due and (self.s.get(k) or {}).get("event") == x:
+                    self.s.put(k, None)
 
     def recover_direct(self, mid, handle):
         # Management can select a stored event, never supply a new recipient or body.
@@ -1030,12 +1071,24 @@ class Bridge:
             discard_duplicates(stage, x["files"])
             return
         pipe = self.pipes.get(mid)
+        fields = group_fields(origin)
+        if x.get("groupQuote"):
+            fields["groupQuote"] = x["groupQuote"]
         try:
-            result = (pipe.call("access", timeout=12, includeName=True, **group_fields(origin))
+            result = (pipe.call("access", timeout=45, includeName=True, **fields)
                       if pipe else {})
         except (Unknown, Rejected, OSError):
             result = {}
-        with self.s.lock:
+        # Only trust the receiving transport's response to this exact mention.
+        # Do not persist supplemental staging paths in the replayable event.
+        extras = result.get("groupFiles") or []
+        ensure(isinstance(extras, list) and len(extras) <= 3 and all(
+            isinstance(f, str) and re.fullmatch(
+                r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[a-z0-9]{1,12}", f
+            ) and f not in x["files"] for f in extras))
+        with ExitStack() as cleanup, self.s.lock:
+            # Files accepted by receive_files have already left staging.
+            cleanup.callback(discard_duplicates, stage, extras)
             t = self.team.get()
             if blocked(t):
                 discard_duplicates(stage, x["files"])
@@ -1064,6 +1117,8 @@ class Bridge:
                 room_info["name"] = title
                 if cid in t["chats"] and settings.desktop():
                     self.s.put("sidebar:pending", True)
+                if getattr(self.team, "local_sidebar", None):
+                    self.team.local_sidebar.wake.set()
             speakers = room_info.setdefault("speakers", {})
             number = speakers.setdefault(key(x["from"]), len(speakers) + 1)
             name = sender_name(result.get("name")) if result.get("from") == x["from"] else ""
@@ -1076,11 +1131,21 @@ class Bridge:
 
                 if enabled(self.team):
                     sync_access(self.team, c)
-            paths = receive_files(c, stage, x["files"], x.get("fileNames"))
+                elif not settings.desktop():
+                    from extensions import sync_local_guest
+                    sync_local_guest(self.team, c)
+            source = result.get("groupFileSource")
+            ensure(not extras or (not x["files"] and source in ("quoted", "recent")))
+            if extras:
+                paths = receive_files(c, stage, extras, result.get("groupFileNames"))
+            else:
+                paths = receive_files(c, stage, x["files"], x.get("fileNames"))
             # Only the reply from this verified pipe can supply background.
             # Do not take it from the event, a direct chat or a later send.
             self.d.accept(c, x["message"], x["text"], paths, "飞书", origin,
-                          group_context=result.get("groupContext"))
+                          group_context=result.get("groupContext"),
+                          group_source=source if extras else None,
+                          group_issue=result.get("groupFileIssue"))
 
     def receive(self, mid, a, x):
         # Directory requests and direct-message verification can block. Do not
@@ -1173,8 +1238,10 @@ class Bridge:
                     else ""
                 )
                 name = name or sender_name(x.get("name"))
-                if name:
+                if name and person.get("name") != name:
                     person["name"] = name
+                    if getattr(self.team, "local_sidebar", None):
+                        self.team.local_sidebar.wake.set()
                 person[mid] = x["from"]
                 self.team.save(t)
             m = self.team.member(t, mid)
@@ -1184,6 +1251,9 @@ class Bridge:
 
                 if enabled(self.team):
                     sync_access(self.team, c)
+                elif not settings.desktop():
+                    from extensions import sync_local_guest
+                    sync_local_guest(self.team, c)
             origin = {
                 "version": a["version"],
                 "person": uid,

@@ -17,6 +17,7 @@ import tomllib
 BASE = Path(__file__).resolve().parent
 _LOCK = threading.RLock()
 _TAG = b'# managed by banzi guest-config v1 '
+_LOCAL = b'# managed by banzi local-guest v1 '
 _MISSING = None
 
 
@@ -258,3 +259,154 @@ def install(profile, home=None, servers=None):
         except BaseException:
             receipt.rollback()
             raise
+
+
+def _local_paths(cwd, home, name):
+    import provider_config
+    import settings
+
+    root = settings.runtime_root()
+    _check(not settings.desktop() and cwd.parent.parent == root / '项目'
+           and home == provider_config.local_home(root / '.codex-community')
+           and not cwd.is_relative_to(home) and not home.is_relative_to(cwd)
+           and re.fullmatch('[a-f0-9]{64}', cwd.parent.name)
+           and re.fullmatch('(?:[a-f0-9]{32}|deputy)', cwd.name)
+           and name == settings.profile_name(cwd))
+    _directory(cwd)
+    _directory(home)
+    local = cwd / '.codex'
+    file = local / 'config.toml'
+    if os.path.lexists(local):
+        _directory(local)
+        _check(all(item.name == 'config.toml' for item in local.iterdir()))
+    old = _read(file)
+    if old is not None:
+        header, _, body = old.partition(b'\n')
+        _check(header == _LOCAL + _digest(body).encode()
+               and _toml(body).get('default_permissions') == name)
+    return file, old, home / 'config.toml'
+
+
+def _local_trust(raw, cwd, name, enable):
+    """Only own the exact trust entry we added. Respect explicit user decisions."""
+    cfg = _toml(raw)
+    projects = cfg.get('projects', {})
+    _check(isinstance(projects, dict))
+    eol = b'\r\n' if b'\r\n' in raw else b'\n'
+    marker = _LOCAL + name.encode()
+    block = eol.join((b'', marker, ('[projects.' + _quote(str(cwd)) + ']').encode(),
+                      b'trust_level = "trusted"', b''))
+    if not enable:
+        if block not in raw:
+            return raw
+        result = raw.replace(block, b'', 1)
+        remaining = dict(projects)
+        _check(remaining.pop(str(cwd), None) == {'trust_level': 'trusted'})
+        expected = dict(cfg, projects=remaining)
+        after = _toml(result)
+        if not remaining and 'projects' not in after:
+            expected.pop('projects')
+        _check(after == expected)
+        return result
+    for path, rule in projects.items():
+        if Path(_norm(path)) in cwd.parents:
+            _check(isinstance(rule, dict) and rule.get('trust_level') != 'untrusted')
+    trusted = _trust(raw, cfg, cwd)
+    if trusted == raw:
+        return raw
+    _check(marker not in raw and _toml(raw + block) == _toml(trusted))
+    return raw + block
+
+
+def _local_tool(tool, name):
+    """Accept only the bundled isolated Python connectors and disabled entries."""
+    from browser_tool import TOOL
+
+    if tool == {'enabled': False}:
+        return
+    args = tool['args']
+    _check(set(tool) <= {'command', 'args', 'cwd', 'enabled_tools', 'tool_timeout_sec', 'tools'}
+           and tool['command'] == sys.executable and tool['cwd'] == str(BASE)
+           and isinstance(args, list) and len(args) >= 2)
+    helper = Path(args[-2])
+    _check(helper.parent == BASE
+           and helper.name in ('browser_tool.py', 'metric_tool.py', 'skill_api_tool.py'))
+    _regular(helper)
+    page = helper.name == 'browser_tool.py' and tool['enabled_tools'] == [TOOL]
+    _check(args[:-2] == ['-I', *(['-S'] if page or sys.platform != 'darwin' else []),
+                         '-B', '-X', 'utf8'])
+    _check((page and re.fullmatch('[a-zA-Z0-9+/]+=*', args[-1]))
+           or (not page and args[-1] == name))
+
+
+def _local_config(cwd, name, fs, servers):
+    from isolation import inline
+
+    _check(fs.get(str(cwd)) == 'write' and fs.get(':minimal') == 'read'
+           and fs.get(str(cwd / '.codex')) == 'none'
+           and all(v in ('none', 'read') for k, v in fs.items() if k != str(cwd)))
+    # No provider, token, notification command, or inherited personal tool is copied.
+    parts = [
+        'default_permissions = ' + _quote(name),
+        'approvals_reviewer = "auto_review"',
+        'approval_policy = {granular={sandbox_approval=false,rules=true,skill_approval=false,request_permissions=false,mcp_elicitations=false}}',
+        'web_search = "disabled"', 'notify = []',
+        '[memories]', 'use_memories = false', 'generate_memories = false',
+        '[shell_environment_policy]', 'inherit = "core"',
+        '[features]', 'apps = false', 'plugins = false', 'memories = false',
+        'hooks = false', 'skip_host_skill_discovery = true', 'multi_agent_v2 = false',
+        '[agents]', 'enabled = false',
+        '[permissions.' + name + ']', 'filesystem = ' + inline(fs), 'network.enabled = false',
+    ]
+    if os.name == 'nt':
+        parts += ['[windows]', 'sandbox = "mxc"']
+    for key, tool in sorted(servers.items()):
+        parts.append('[mcp_servers.' + _quote(key) + ']')
+        _local_tool(tool, name)
+        parts += [k + ' = ' + inline(v) for k, v in tool.items()]
+    body = ('\n'.join(parts) + '\n').encode()
+    parsed = _toml(body)
+    _check(parsed.get('mcp_servers', {}) == servers and parsed['permissions'] == {
+        name: dict(filesystem=fs, network=dict(enabled=False))})
+    return _LOCAL + _digest(body).encode() + b'\n' + body
+
+
+def install_local(cwd, home, name, fs, servers):
+    """Persist the verified policy for a separate desktop process without CLI flags."""
+    import provider_config
+
+    with _LOCK:
+        file, old, user = _local_paths(cwd, home, name)
+        previous = _read(user)
+        raw = previous or b''
+        for config in (_toml(raw), provider_config._config(home)):
+            _check(isinstance(config.get('permissions', {}), dict)
+                   and name not in config.get('permissions', {}))
+        scoped = provider_config.scoped_servers(servers)
+        managed = _local_config(cwd, name, fs, scoped)
+        trusted = _local_trust(raw, cwd, name, True)
+        receipt = _Receipt()
+        try:
+            if not file.parent.exists():
+                file.parent.mkdir()
+                receipt._created = file.parent
+            receipt._update(file, old, managed)
+            receipt._update(user, previous, trusted)
+            _check(_read(file) == managed and _read(user) == trusted)
+            return receipt
+        except BaseException:
+            receipt.rollback()
+            raise
+
+
+def remove_local(cwd, home, name):
+    """On revocation remove only the unchanged generated config and our own trust."""
+    with _LOCK:
+        file, old, user = _local_paths(cwd, home, name)
+        if old is not None:
+            _replace(file, old, None)
+        raw = _read(user)
+        if raw:
+            updated = _local_trust(raw, cwd, name, False)
+            if raw != updated:
+                _replace(user, raw, updated)

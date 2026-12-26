@@ -505,6 +505,8 @@ class App:
                 else:
                     names.pop(uid, None)
                 team.save(latest)
+                if getattr(team, "local_sidebar", None):
+                    team.local_sidebar.wake.set()
             if self.desktop and not team.mockapi:
                 # Do not hold up incoming messages during a desktop RPC.
                 from sidebar import repair_saved_labels

@@ -99,7 +99,7 @@ Choose a Horse in **My team** to see its **Autonomous work** status and next che
 
 **Receive plans in Feishu.** Each Horse reports from its own bot to the owner account used for pairing. From that account, message the Horse “Send plans to Alex” to redirect its plans to a teammate. Use a unique alias or Feishu name for someone with a verified direct chat with that Horse. Say “Send plans to owner” to switch back or “Disable plan reports” to stop receiving updates from this Horse without pausing its work.
 
-When you use your local Codex login, Banzi checks your owner chats on startup and after a chat is created. On supported Codex versions, it assigns the Banzi section and the Owner project, preserving existing custom groups. If a chat is missing from the sidebar, select your own conversation in the Banzi web app and click **↗ Open in Codex**. This shortcut appears only for your verified local chats.
+**Continue in Codex.** With a local Codex login, compatible desktop versions group chats under **Banzi → Owner, teammate alias or group name → agent**. Banzi keeps existing threads and respects manual placements. Group and teammate chats keep their own permissions. If an old window still reports a missing profile after an upgrade, let the current reply finish, then close and reopen the conversation. Owners can also select their own verified web chat and click **↗ Open in Codex**.
 
 If Codex says the chat is open in another app, check whether Banzi is still working on that turn. Send follow-ups in the original web or Feishu chat. Once Banzi confirms the turn has ended and releases the chat, select **Retry** in Codex to continue in the same thread without creating a branch.
 
@@ -108,6 +108,7 @@ If Codex says the chat is open in another app, check whether Banzi is still work
 Invite the same agent to two Feishu groups. In Spring Campaign, @mention the agent and ask for a launch checklist. In Weekly Meeting, @mention it to prepare an agenda. Each group has its own conversation with the agent. Both can run at the same time. Replies and files go back to the original post.
 
 - **Mention the agents you need.** Select one or more bots from Feishu's @ list, including on follow-ups. Ordinary conversation and @everyone do not trigger replies. Include a picture and the mention in the same rich-text message.
+- **Share a file.** Reply directly to the original file and @mention the agent, or send a file first and say “@Atlas, check the ZIP I just uploaded.” Without a quote, Banzi looks for matching files, images or videos in the last 30 minutes of this group. Quote the original when several files could match.
 - **Discuss first, then ask.** Once the group has agreed on dates and responsibilities, try “@Old Ox, turn our decisions into a checklist.” With permission to read group messages, the agent can use up to 12 ordinary text messages from the same group in the 30 minutes before the mention. Those messages provide context and never start work on their own.
 - **Share context within a group.** People in the same group can continue the conversation. DMs and other groups have separate histories. The owner can review group conversations in the web app. Manage your team in an owner DM or in the web app.
 - **DMs stay in the current chat.** Banzi no longer guesses when to create a chat. Quote a previous message to follow up. You can still switch chats manually or use **＋** in the web app.
@@ -129,7 +130,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.54/Banzi-Community-0.2.0-alpha.54.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.55/Banzi-Community-0.2.0-alpha.55.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

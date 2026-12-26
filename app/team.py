@@ -1727,8 +1727,11 @@ class Team:
                     self.s.put("desktop-proof:" + cid, proof)
                     api.profile["desktopProof"] = proof
             self.sidebar([cid])
-        elif owner and self.local_sidebar and m.get("ready"):
-            self.local_sidebar.wake.set()
+        else:
+            if not owner:
+                extensions.sync_local_guest(self, c)
+            if self.local_sidebar and m.get("ready"):
+                self.local_sidebar.wake.set()
         return c
 
     def sidebar(self, channels):
@@ -2001,6 +2004,8 @@ class Team:
         for c in t["chats"].values():
             if profile_mid is not None and c["member"] != profile_mid:
                 continue
+            if not settings.desktop() and c["uid"] != "owner":
+                extensions.sync_local_guest(self, c)
             m = t["members"][c["member"]]
             if (
                 not m.get("retired")
@@ -2013,6 +2018,8 @@ class Team:
 
         if settings.desktop():
             _roster(t)
+        elif self.local_sidebar:
+            self.local_sidebar.wake.set()
 
     def edit(self, mid, values):
         with self.lock:

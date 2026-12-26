@@ -1,19 +1,25 @@
-"""Link standalone owner chats to the local Codex sidebar via app-server.
+"""Mirror verified standalone chats into their own local Codex projects.
 
 The Banzi project key and the original thread never change. The server owns
-project and section metadata. Never edit desktop preferences or resume a chat.
+project and section metadata. Only the desktop owns project-in-section layout.
+Never resume a chat or give a visitor an owner connection.
 """
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import logging
 from pathlib import Path
 import re
+import sqlite3
 import threading
+import time
 
 import dialogs
+import extensions
 from native import Busy, Rejected, key
 import provider_config
 import settings
+import sidebar
+from team import recipient_id, teammate_name
 
 LOG = logging.getLogger(__name__)
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -50,7 +56,7 @@ def _list(api, method):
         return None
 
 
-def _project(api, root):
+def _project(api, root, title, *, create=True):
     """Reuse only the unique Banzi root. Never change a user's project."""
 
     def existing(rows):
@@ -59,7 +65,7 @@ def _project(api, root):
             return None
         if len(found) != 1 or len(found[0]["roots"]) != 1:
             raise Rejected()
-        return found[0]["id"]
+        return found[0]
 
     rows = _list(api, "project/list")
     if rows is None:
@@ -67,16 +73,20 @@ def _project(api, root):
     project = existing(rows)
     if project:
         return project
+    if not create:
+        raise Rejected()
     result = api.call(
         "project/create",
-        name=settings.tr("班长", "Owner"),
+        name=title,
         roots=[dict(path=str(root))],
-        idempotencyKey="banzi-owner-" + key(str(root))[:32],
+        idempotencyKey=("banzi-owner-" if root.name == "班长" else "banzi-chat-")
+        + key(str(root))[:32],
     )
     project = result["project"]["id"]
-    if not project or existing(api.rows("project/list")) != project:
+    verified = existing(api.rows("project/list"))
+    if not project or not verified or verified["id"] != project:
         raise Rejected()
-    return project
+    return verified
 
 
 def _section(api, store):
@@ -88,7 +98,7 @@ def _section(api, store):
         matches = [
             row["id"]
             for row in rows
-            if (row["id"] == saved["id"] if saved.get("id") else row["name"] == name)
+            if row["name"] == name and (not saved.get("id") or row["id"] == saved["id"])
         ]
         if len(matches) > 1 or (saved.get("id") and not matches):
             raise Rejected()
@@ -115,28 +125,38 @@ class LocalSidebar:
         self.team = team
         self.wake = threading.Event()
         self.verified = set()
+        self.layout_wait = {}
+        self.pending_desktop = None
+        self.metadata_missing = False
 
     def link(self, chat):
         # No RPC in the web menu. Only show IDs read back for this exact binding.
         if chat.get("uid") == "owner" and _slot(chat) in self.verified:
             return chat["thread"]
 
-    def _current(self, chat):
+    def _current(self, chat, client):
         team = self.team
         t = team.get()
         base = t["chats"].get(chat["cid"])
         member = t["members"].get(chat["member"], {})
         return (
-            chat["uid"] == "owner"
-            and chat["cid"] not in t["revoked"]
+            chat["cid"] not in t["revoked"]
             and member.get("ready")
             and not member.get("retired")
             and dialogs.matches(team, base, chat)
-            and chat["thread"] not in team.api.writers
+            and chat["thread"] not in client.writers
+            and (
+                chat["uid"] == "owner"
+                or (
+                    chat["uid"] not in t.get("owners", {})
+                    and recipient_id(t, chat)
+                    and team.visitors.get(chat["cid"]) is client
+                )
+            )
         )
 
-    def _read(self, api, chat, stop):
-        if stop.is_set() or not self._current(chat):
+    def _read(self, api, chat, client, stop):
+        if stop.is_set() or not self._current(chat, client):
             raise Busy()
         self.team.check_path(chat)
         row = api.read(chat, False)
@@ -148,104 +168,280 @@ class LocalSidebar:
             or "archived_sessions" in Path(row.get("path") or "").parts
         ):
             raise Rejected()
-        if stop.is_set() or not self._current(chat):
+        if stop.is_set() or not self._current(chat, client):
             raise Busy()
-        self.verified.add(_slot(chat))
+        if chat["uid"] == "owner":
+            self.verified.add(_slot(chat))
         if row["status"]["type"] not in ("idle", "notLoaded"):
             raise Busy()
         return row
+
+    def _place(self, chat, client, api, stop, desktop):
+        team = self.team
+        uid, tid = chat["uid"], chat["thread"]
+        owner = uid == "owner"
+        slot = _slot(chat)
+        done = team.s.get(slot)
+        if done == "manual" and slot in self.verified:
+            return
+
+        def read():
+            return self._read(api, chat, client, stop)
+
+        row = read()
+        if done == "manual":
+            return
+        saved = team.s.get(SECTION, {})
+        section_id = (row.get("section") or {}).get("id")
+        assigned = row.get("projectId")
+        root = Path(chat["cwd"]).parent
+        # .46-.54 also wrote "done" for an existing manual placement. Only
+        # migrate the exact owner root + project + saved section combination.
+        tracked = done if isinstance(done, dict) else {}
+        flat = done == "done"
+        if flat:
+            if not (
+                owner
+                and desktop
+                and assigned
+                and section_id
+                and section_id == saved.get("id")
+            ):
+                return
+        elif tracked:
+            if (
+                tracked["section"] != saved.get("id")
+                or assigned != tracked["project"]
+                or section_id
+                and not (tracked.get("flat") and section_id == tracked["section"])
+            ):
+                return
+        elif row.get("section") or (
+            assigned
+            and assigned != done
+            and not (
+                desktop
+                and team.s.get(
+                    "local-sidebar:project:" + key(str(root), assigned), {}
+                ).get("local_id")
+            )
+        ):
+            team.s.put(slot, "manual")
+            return
+
+        def label():
+            return (
+                settings.tr("班长", "Owner")
+                if owner
+                else teammate_name(team.get(), uid, project=True)
+            )
+
+        title = label()
+        record = (
+            _project(api, root, title, create=not (tracked or flat or assigned))
+            if "projectId" in row
+            else None
+        )
+        pid = record["id"] if record else None
+        if assigned and assigned != pid:
+            return
+        if stop.is_set() or not self._current(chat, client):
+            raise Busy()
+        sid = _section(api, team.s) if "section" in row else None
+        if not (pid or sid):
+            return
+        section = team.s.get(SECTION, {})
+        layout = desktop and pid and sid
+        if not layout and (tracked or flat or not owner):
+            return
+
+        if layout:
+            # A separate ID is recorded for each actual server project. This
+            # allows alias updates but never adopts a title manually edited later.
+            marker = "local-sidebar:project:" + key(str(root), pid)
+            prior = team.s.get(marker, {})
+            project = dict(
+                id=pid,
+                root=root,
+                uid=uid,
+                name=title,
+                threads=[tid],
+                flat=flat or tracked.get("flat", False),
+                local_id=prior.get("local_id"),
+                label_digest=prior.get("label_digest"),
+            )
+            if (
+                record["name"] != title
+                and sidebar._title_digest(pid, uid, record["name"])
+                != project["label_digest"]
+            ):
+                return
+            sidebar.mirror_local(team, section, project, dry=True)
+            self.layout_wait.pop(slot, None)
+
+        # No writes after an intervening move, active turn or identity change.
+        latest = read()
+        if (
+            latest.get("section") != row.get("section")
+            or latest.get("projectId") != assigned
+            or label() != title
+        ):
+            raise Busy()
+        if pid and not assigned:
+            team.s.put(slot, pid)
+            api.call("thread/metadata/update", threadId=tid, projectId=pid)
+            latest = read()
+            if latest.get("projectId") != pid or latest.get("section"):
+                raise Rejected()
+
+        if not layout:
+            # No desktop database / old CLI. Retain the owner-only shortcut
+            # and the previous section fallback pending a compatible desktop.
+            if sid:
+                api.call("thread/section/move", threadId=tid, sectionId=sid)
+                latest = read()
+                if (latest.get("section") or {}).get("id") != sid:
+                    raise Rejected()
+            team.s.put(slot, "done")
+            return
+
+        if stop.is_set():
+            raise Busy()
+        existing = _project(api, root, title, create=False)
+        if (
+            not existing
+            or existing["id"] != pid
+            or existing["name"] != record["name"]
+            or label() != title
+            or stop.is_set()
+            or not self._current(chat, client)
+        ):
+            raise Busy()
+        if record["name"] != title:
+            api.call("project/update", projectId=pid, name=title)
+            updated = _project(api, root, title, create=False)
+            if not updated or updated["id"] != pid or updated["name"] != title:
+                raise Rejected()
+
+        with team.lock:
+            if stop.is_set() or not self._current(chat, client) or label() != title:
+                raise Busy()
+            result = sidebar.mirror_local(team, section, project)
+            # Verify persisted membership without changing the original local-
+            # key used by Banzi to validate all subsequent API calls.
+            if sidebar.mirror_local(team, section, project, dry=True)["changes"]:
+                raise Busy()
+            placement = dict(project=pid, section=sid)
+            updates = {
+                marker: dict(
+                    local_id=result["ids"][0],
+                    label_digest=sidebar._title_digest(pid, uid, title),
+                ),
+                slot: dict(placement, flat=True) if project["flat"] else placement,
+            }
+            if updates[marker] != prior or updates[slot] != done:
+                team.s.put_many(updates)
+        if project["flat"]:
+            # Only detach the old direct thread placement after the replacement
+            # project is visible. Recover a lost receipt by reading it first.
+            latest = read()
+            if latest.get("projectId") != pid:
+                raise Rejected()
+            if (latest.get("section") or {}).get("id") == sid:
+                api.call("thread/section/move", threadId=tid, sectionId=None)
+                latest = read()
+            if latest.get("section") or latest.get("projectId") != pid:
+                raise Rejected()
+            team.s.put(slot, placement)
 
     def reconcile(self, stop):
         team = self.team
         if not enabled(team):
             return False
+        home = provider_config.local_home(team.root / ".codex-community")
+        desktop = (home / ".codex-global-state.sqlite").is_file()
+        self.pending_desktop = None if desktop else home / ".codex-global-state.sqlite"
+        self.metadata_missing = False
         t = team.get()
-        chats = [
-            c
-            for cid, base in t["chats"].items()
-            if base.get("uid") == "owner"
-            and base.get("cid") == cid
-            and base.get("thread")
-            and cid not in t["revoked"]
-            and t["members"][base["member"]].get("ready")
-            and not t["members"][base["member"]].get("retired")
-            for c in dialogs.all_chats(team, base)
-            if UUID.fullmatch(c.get("thread") or "")
-        ]
         retry = False
-        target = None
-        if not chats:
-            return False
-        # One short-lived metadata connection per batch. It owns no live turn.
-        with closing(team.api._connect()) as api:
-            for chat in chats:
+        # Owner metadata can be read in a batch. Never pass a guest or group
+        # through that connection, even for thread/read.
+        with ExitStack() as stack:
+            owner_api = None
+            for cid, base in t["chats"].items():
                 if stop.is_set():
                     break
-                slot = _slot(chat)
-                done = team.s.get(slot)
-                if done == "done" and slot in self.verified:
+                member = t["members"].get(base["member"], {})
+                if (
+                    base.get("cid") != cid
+                    or not base.get("thread")
+                    or cid in t["revoked"]
+                    or not member.get("ready")
+                    or member.get("retired")
+                ):
+                    continue
+                owner = base["uid"] == "owner"
+                if not owner and (
+                    not desktop
+                    or not base.get("verifiedProfile")
+                    or base["uid"] in t.get("owners", {})
+                    or not recipient_id(t, base)
+                ):
                     continue
                 try:
-                    row = self._read(api, chat, stop)
-                    # Leave pinned, manually grouped or subsequently moved chats alone.
-                    if done == "done":
-                        continue
-                    if row.get("section") or (
-                        row.get("projectId") and row["projectId"] != done
-                    ):
-                        team.s.put(slot, "done")
-                        continue
-                    if target is None:
-                        project = (
-                            _project(api, Path(chat["cwd"]).parent)
-                            if "projectId" in row
-                            else None
-                        )
-                        if stop.is_set() or not self._current(chat):
-                            raise Busy()
-                        section = _section(api, team.s) if "section" in row else None
-                        target = project, section
-                    project, section = target
-                    if not (project or section):
-                        continue
-                    row = self._read(api, chat, stop)
-                    if row.get("section") or row.get("projectId") not in (
-                        None,
-                        project,
-                    ):
-                        continue
-                    if project and not row.get("projectId"):
-                        # Only this pending assignment may be completed after a crash.
-                        team.s.put(slot, project)
-                        api.call(
-                            "thread/metadata/update",
-                            threadId=chat["thread"],
-                            projectId=project,
-                        )
-                        row = self._read(api, chat, stop)
-                        if row.get("projectId") != project:
-                            raise Rejected()
-                    if section and not row.get("section"):
-                        api.call(
-                            "thread/section/move",
-                            threadId=chat["thread"],
-                            sectionId=section,
-                        )
-                        row = self._read(api, chat, stop)
-                    if (
-                        not section or (row.get("section") or {}).get("id") == section
-                    ) and (not project or row.get("projectId") == project):
-                        team.s.put(slot, "done")
+                    with ExitStack() as guest:
+                        if owner:
+                            client = team.api
+                            if owner_api is None:
+                                owner_api = stack.enter_context(
+                                    closing(client._connect())
+                                )
+                            api = owner_api
+                        else:
+                            if extensions.sync_local_guest(team, base) is not True:
+                                continue
+                            client = team.client(base)
+                            api = guest.enter_context(closing(client._connect()))
+                        for chat in dialogs.all_chats(team, base):
+                            if stop.is_set():
+                                break
+                            if not UUID.fullmatch(chat.get("thread") or ""):
+                                continue
+                            try:
+                                self._place(chat, client, api, stop, desktop)
+                            except sidebar.MissingLink:
+                                # The running desktop may not have flushed its
+                                # new server section yet. Do not create a second
+                                # account/section. Back off after the initial flush.
+                                self.metadata_missing = True
+                                slot = _slot(chat)
+                                self.layout_wait[slot] = (
+                                    self.layout_wait.get(slot, 0) + 1
+                                )
+                                retry |= self.layout_wait[slot] <= 6
+                            except (Busy, sqlite3.OperationalError):
+                                retry = True
+                            except (Rejected, sidebar.LayoutError):
+                                continue
                 except Busy:
                     retry = True
                 except Rejected:
-                    # A stale or unsupported thread cannot block unrelated chats.
                     continue
         return retry
 
     def serve(self, stop, gate=None):
         retry = True
+        next_check = 0
         while not stop.is_set():
+            # The desktop may start long after Banzi. Wait for its own database
+            # before opening an RPC again. Missing host metadata gets a slow retry.
+            if not retry and time.monotonic() >= next_check:
+                if self.pending_desktop is not None:
+                    retry = self.pending_desktop.is_file()
+                    next_check = time.monotonic() + 10
+                elif self.metadata_missing:
+                    retry = True
+                    next_check = time.monotonic() + 120
             if retry or self.wake.is_set():
                 self.wake.clear()
                 if gate and not gate.enter():

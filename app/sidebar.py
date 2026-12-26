@@ -37,7 +37,7 @@ def _managed(project,title):
                  or (project.get('retired') and _title_digest(project['id'],project['label_uid'],title)
                      in project['retired'])))
 
-def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False):
+def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False,local_section=None):
     """Write only the affected settings, in one short transaction."""
     db.execute('BEGIN' if dry else 'BEGIN IMMEDIATE')
     try:
@@ -46,10 +46,17 @@ def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False):
             rows=db.execute('SELECT scope,value FROM settings WHERE key=?',(k,)).fetchall()
             if not rows and missing:
                 before[k]=(scope,None);return
+            if not rows and standalone and k in (SECTIONS,MAPPING):raise MissingLink
             require(len(rows)==1 and (scope is None or rows[0][0]==scope))
             before[k]=rows[0]
             state[k]=json.loads(rows[0][1])
-        for k in GLOBAL:read(k,'global')
+        standalone=local_section is not None
+        for k in GLOBAL:
+            # An unused desktop may not have created its lists of exclusions
+            # or assignments yet. Never invent an account, host or section.
+            optional=standalone and k in (PROJECTS,ORDER,ASSIGN,HOSTS,'projectless-thread-ids')
+            read(k,'global',optional)
+            if k not in state:state[k]=[] if k in (ORDER,'projectless-thread-ids') else {}
         read(SECTIONS)
         scope=before[SECTIONS][0]
         require(scope!='global')
@@ -57,11 +64,18 @@ def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False):
         require(isinstance(state['projectless-thread-ids'],list))
         require(all(isinstance(state[k],dict) for k in (PROJECTS,MAPPING,ASSIGN,HOSTS,SECTIONS)))
         links=state[MAPPING].get(host)
-        require(isinstance(links,dict) and links)
+        if standalone and links is None:raise MissingLink
+        require(isinstance(links,dict) and (links or standalone))
         matches=[(data,s) for data in state[SECTIONS].values() for s in data['sections']
-            if s['name']=='班子' and s.get('hostSectionIds',{}).get('local')==section_id]
+            if s.get('hostSectionIds',{}).get('local')==section_id and (standalone or s['name']=='班子')]
+        if standalone and not matches:raise MissingLink
         require(len(matches)==1)
         account,section=matches[0]
+        if standalone:
+            require(local_section in ('班子','Banzi') and section['name']==local_section)
+            require(not links_only and len(projects)==1)
+            sections=[s for data in state[SECTIONS].values() for s in data['sections']]
+            require(all(isinstance(s['itemKeys'],list) for s in sections))
         require(isinstance(section['itemKeys'],list))
         ids=[]
         for project in projects:
@@ -71,6 +85,21 @@ def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False):
             existing=[k for k,p in state[PROJECTS].items() if any(Path(r)==root for r in p['rootPaths'])]
             mapped=[k for k,v in links.items() if v==server]
             require(len(existing)<=1 and len(mapped)<=1 and (not mapped or existing==mapped))
+            if standalone:
+                # Never reclaim a moved or removed project. The recorded local
+                # ID is separate from the server's project and Banzi's key.
+                known=project.get('local_id')
+                if known:
+                    require(existing==[known] and 'codex:project:'+known in section['itemKeys'])
+                if existing:
+                    item='codex:project:'+existing[0]
+                    require(not any(item in s['itemKeys'] for s in sections if s is not section))
+                for tid in project['threads']:
+                    item='codex:thread:local:'+tid
+                    require(not any(item in s['itemKeys'] for s in sections if s is not section))
+                    if item in section['itemKeys']:
+                        require(project.get('flat') and section['itemKeys'].count(item)==1)
+                        section['itemKeys'].remove(item)
             if links_only:
                 # A background repair cannot create a project, override a move
                 # or change the user's section, sort order or expansion state.
@@ -100,6 +129,9 @@ def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False):
                 continue
             if existing:
                 pid=existing[0];p=state[PROJECTS][pid]
+                if standalone and known and p['name']!=project['name']:
+                    require(_title_digest(server,project['uid'],p['name'])==project.get('label_digest'))
+                    p.update(name=project['name'],updatedAt=int(time.time()*1000))
                 require(p['id']==pid and len(p['rootPaths'])==1 and p['name']==project['name'])
                 require(links.get(pid,server)==server)
             else:
@@ -121,6 +153,8 @@ def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False):
             if links_only:continue
             read(EXPAND+pid,scope,True)
             if EXPAND+pid not in state:state[EXPAND+pid]=True
+        if standalone and before['projectless-thread-ids'][1] is None:
+            state.pop('projectless-thread-ids')
         changes={k:encode(v) for k,v in state.items() if before[k][1] is None or json.loads(before[k][1])!=v}
         if changes and not dry:
             backup({k:[*before[k],hashlib.sha256(v.encode()).hexdigest()] for k,v in changes.items()})
@@ -149,6 +183,46 @@ def restore(db,backup):
                 db.execute('DELETE FROM settings WHERE scope=? AND key=?',(scope,k))
             else:
                 db.execute('UPDATE settings SET value=? WHERE scope=? AND key=?',(old,scope,k))
+
+def local_database(team):
+    """Use only the local login selected by this standalone installation."""
+    import provider_config
+    require(not settings.desktop() and not getattr(team,'mockapi',None)
+            and not getattr(team,'demo',False))
+    home=provider_config.local_home(team.root/'.codex-community')
+    require(home and home.is_absolute() and home.resolve(strict=True)==home)
+    path=home/'.codex-global-state.sqlite'
+    require(path.resolve(strict=True)==path and path.is_file() and path.stat().st_nlink==1)
+    return path
+
+def mirror_local(team,section,project,*,dry=False):
+    """Persist one verified project. The desktop owns every unrelated key."""
+    path=local_database(team)
+    host='local:'+str(path.parent)
+    def save(data):
+        codec=team.s.codec
+        buf=encode(dict(host=host,settings=data)).encode()
+        dest=team.s.root/('local-sidebar-'+uuid.uuid4().hex+'.bak')
+        with dest.open('xb') as f:
+            f.write(codec.protect(buf))
+            f.flush()
+            os.fsync(f.fileno())
+        require(codec.unprotect(dest.read_bytes())==buf)
+    mode='ro' if dry else 'rw'
+    with closing(sqlite3.connect(path.as_uri()+'?mode='+mode,uri=True,timeout=0.25)) as db:
+        return sync(db,host,section['id'],[project],save,
+                    dry=dry,local_section=section['name'])
+
+def restore_local(team,backup):
+    """Undo the local settings transaction only when its exact images survive."""
+    path=local_database(team)
+    backup=Path(backup)
+    require(backup.parent==team.s.root and backup.name.startswith('local-sidebar-')
+            and backup.suffix=='.bak' and backup.resolve(strict=True)==backup)
+    data=json.loads(team.s.codec.unprotect(backup.read_bytes()))
+    require(data['host']=='local:'+str(path.parent))
+    with closing(sqlite3.connect(path.as_uri()+'?mode=rw',uri=True,timeout=0.25)) as db:
+        restore(db,data['settings'])
 
 def sync_label(team,project,uid,guard,write,*,dry=False):
     """Keep deliberate custom project titles. Retry a partial rename safely."""

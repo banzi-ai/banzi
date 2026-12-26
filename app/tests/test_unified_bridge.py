@@ -40,9 +40,10 @@ class UnifiedBridgeTest(TestCase):
         self.pipe = Mock()
         self.bridge.pipes["helper"] = self.pipe
         self.sync = Mock()
+        self.sync_local = Mock()
         self.enterContext(
             patch.dict(sys.modules, extensions=SimpleNamespace(
-                enabled=lambda team: True, sync_access=self.sync
+                enabled=lambda team: True, sync_access=self.sync, sync_local_guest=self.sync_local
             ))
         )
         self.binding = dict(
@@ -172,6 +173,7 @@ class UnifiedBridgeTest(TestCase):
         for slot in ("webgrant:", "readgrant:", "webtab:"):
             self.team.s.put(slot + "test-profile", {"active": True})
         self.bridge.revoke(self.team.get(), self.cid)
+        self.sync_local.assert_called_once_with(self.team, self.team.get()["chats"][self.cid])
         for slot in ("webgrant:", "readgrant:", "webtab:"):
             self.assertIsNone(self.team.s.get(slot + "test-profile"))
 

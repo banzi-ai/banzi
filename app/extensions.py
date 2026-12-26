@@ -73,6 +73,8 @@ def sync_access(team, c):
         and visitor.profile.get("name") == c["verifiedProfile"]
     ):
         visitor.profile["desktopTools"] = guest_servers(team, c)
+    if not settings.desktop():
+        sync_local_guest(team, c)
 
 
 def enabled(team):
@@ -131,6 +133,59 @@ def combined_servers(pages, registered):
     if registered.keys() & pages.keys():
         raise Rejected("Conflicting guest tools")
     return {**pages, **registered}
+
+
+def sync_local_guest(team, c):
+    """Provide the same per-chat sandbox to Codex when it opens a saved thread."""
+    import guest_config
+    import isolation
+    import provider_config
+    from team import GUIDES, recipient_id
+
+    if (settings.desktop() or getattr(team, "mockapi", None) or getattr(team, "demo", False)
+            or not c or c.get("uid") == "owner" or not getattr(team, "root", None)):
+        return False
+    try:
+        if team.root != settings.runtime_root():
+            return False
+        home = provider_config.local_home(team.root / ".codex-community")
+        if not home:
+            return False
+        with team.lock:
+            state = team.get()
+            chat = state["chats"].get(c["cid"])
+            if not chat or any(chat.get(k) != c.get(k) for k in (
+                "cid", "uid", "member", "cwd", "thread", "verifiedProfile"
+            )):
+                return False
+            cwd = team.check_path(chat)
+            name = settings.profile_name(cwd)
+            member = state["members"].get(chat["member"], {})
+            if (not settings.is_guest_enabled() or not chat.get("thread")
+                    or chat.get("verifiedProfile") != name
+                    or chat["cid"] in state["revoked"] or chat["uid"] in state["owners"]
+                    or not member.get("ready") or member.get("retired")
+                    or member.get("id") != chat["member"]
+                    or chat["member"] not in state["apps"] or not recipient_id(state, chat)):
+                guest_config.remove_local(cwd, home, name)
+                return False
+            saved = team.s.get("isolate:" + chat["cid"])
+            try:
+                shared = [GUIDES / "banzi-common", *(
+                    Path(path).parent for path in member["business"].values()
+                )]
+                fs, pages = isolation.local_policy(saved, cwd, shared, member)
+                servers = combined_servers(pages, guest_servers(team, chat))
+                guest_config.install_local(cwd, home, name, fs, servers)
+            except Exception:
+                # A stale profile must not retain an obsolete skill or connector.
+                guest_config.remove_local(cwd, home, name)
+                raise
+            return True
+    except Exception:
+        # Never expose local configuration in logs or interrupt the Feishu inbox.
+        logging.getLogger(__name__).warning("Local Codex guest configuration unavailable")
+        return False
 
 
 def refresh_tools(team, c):

@@ -46,6 +46,9 @@ function groupProof(who,row,type,body,slots){
  const fields=[app.client_id,botId(),who,row.chat,row.message,row.at,type,body];
  return slots?signMessage(['banzi-mention-v2',...fields,slots]):signMessage(['banzi-mention-v1',...fields]);
 }
+// Some message reads omit parent_id. Bind only the direct quote from the
+// original event, never an ancestor, to the verified mention and its bot.
+const quoteProof=(proof,id)=>signMessage(['banzi-group-quote-v1',proof,id]);
 const groupCommand=j=>Object.hasOwn(j,'group')||Object.hasOwn(j,'groupProof');
 async function originalPost(j){
  const get=async params=>{
@@ -63,6 +66,7 @@ async function originalPost(j){
 // message before dispatch and every send, including after a restart or upload.
 // No DM grants, directory names, chat history or other messages prove a mention.
 async function groupAccess(who,j){
+ const startedAt=Date.now();
  const denied={ok:false},unknown={ok:null};
  if(!allowGuests||j.group!==true||typeof j.groupProof!=='string'||!/^[a-f0-9]{64}$/.test(j.groupProof)
     ||typeof who!=='string'||!/^ou_[\w-]+$/.test(who)||typeof j.chat!=='string'||!/^oc_[\w-]+$/.test(j.chat)
@@ -112,8 +116,10 @@ async function groupAccess(who,j){
  // Only the initial, verified receive requests background. Sending a reply,
  // retries of its delivery and all direct messages must never load history.
  if(j.cmd==='access'&&j.includeName===true){
-  const context=await groupBackground(j);
-  if(context.length)status.groupContext=context;
+  const history=await groupBackground(j);
+  if(history.context.length)status.groupContext=history.context;
+  try{await groupAttachments(j,item,body,history.rows,status,startedAt)}
+  catch(err){status.groupFileIssue=err?.message==='timeout'?'timeout':'unavailable'}
  }
  return status;
 }
@@ -126,7 +132,7 @@ async function groupBackground(j){
   // A tenant without the history grant can still address its bot normally.
   const result=await Promise.race([ch.rawClient.im.v1.message.list({params}),
    new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1500)})]);
-  if(result?.code!==0||!Array.isArray(result.data?.items))return [];
+  if(result?.code!==0||!Array.isArray(result.data?.items))return {context:[]};
   const seen=new Set(),context=[];
   let remaining=3200;
   const rows=result.data.items.slice(0,50).sort((a,b)=>Number(b?.create_time)-Number(a?.create_time));
@@ -151,9 +157,154 @@ async function groupBackground(j){
    remaining-=chars.length;
    if(!remaining||context.length===12)break;
   }
-  return context.reverse();
- }catch{return []}
+  return {context:context.reverse(),rows};
+ }catch{return {context:[]}}
  finally{clearTimeout(timer)}
+}
+// Look for a request in the signed mention itself, never in background text,
+// file names from history, a sender's display name or an unrelated message.
+function ignoreAttachments(text){
+ return /(?:不(?:用|要|必|需要|看|读|处理)|别|无需|忽略|跳过).{0,12}(?:附件|文件|图|视频|素材|文档|压缩包|zip|下载|读取)|只看文字|\b(?:ignore|skip|without|do not|don't)\b.{0,40}\b(?:files?|attachments?|images?|videos?|zip|download|read)\b/i.test(text);
+}
+function fileRequest(text){
+ // Asking how to upload an image or requesting a new video is not a
+ // reference to anything the other participants have sent.
+ const recent=/(?:刚(?:刚|才)?(?:上传|发|传)|(?:前面|之前|上面|刚才|刚刚|上一条|最近|最新|上个|上一个)|(?:发|传)(?:了|过|来|的|给你)|[这那](?:些|个|份|张|段|条|幅|批|两|几)|\b(?:these|those|that|this|earlier|previous|above|latest|sent|uploaded|attached)\b)/i.test(text);
+ const action=/(?:查收|收到|查看|看看|看下|看一|检查|审核|解压|识别|分析|对比|比较|处理|打开|读取|读下|读一|提取|解析|审阅|解读|校对|翻译|总结|整理|下载|\b(?:read|inspect|check|look at|review|compare|process|examine|analyze|open|unzip|extract|summarize|translate|download)\b)/i.test(text);
+ if((!recent&&!action)||/(?:怎么上传|如何上传|怎样上传|播放量|浏览量|点赞数|\b(?:how to upload|views)\b)/i.test(text))return;
+ if(!recent&&/(?:怎么|如何|怎样|生成|制作|新建|创建|写个|\b(?:how to|create|generate)\b)/i.test(text))return;
+ const formats=new Set((text.toLowerCase().match(/\b(?:zip|rar|7z|pdf|docx?|xlsx?|pptx?|csv|txt|json|srt)\b/g)||[]));
+ const named=/[\p{L}\p{N}_-]\.(?:zip|rar|7z|pdf|docx?|xlsx?|pptx?|csv|txt|json|srt)\b/iu.test(text);
+ const image=/(?:图[片像表]|截[图屏]|照片|上图|[张幅]图|配图|海报|封面图|\b(?:images?|photos?|screenshots?|pictures?)\b)/i.test(text);
+ const video=/(?:视频|录像|录屏|片段|样片|\b(?:videos?|clips?|mp4|mov)\b)/i.test(text);
+ const archive=!formats.size&&/(?:压缩包|解压|\barchives?\b)/i.test(text);
+ const document=!formats.size&&/(?:文档|表格|报表|字幕|\b(?:excel|word|spreadsheets?|documents?)\b)/i.test(text);
+ if(!formats.size&&!image&&!video&&!archive&&!document
+    &&!/(?:附件|文件|素材|刚(?:才|刚)?发的|上面的资料|\b(?:files?|attachments?|uploads?)\b)/i.test(text))return;
+ const numeral=text.match(/([一两二三1-9])[个份张段幅条]/)?.[1];
+ const count=({一:1,两:2,二:2,三:3})[numeral]||Number(numeral)||0;
+ const many=count>1||/(?:这些|所有|全部|多[个份张段]|几[个份张段]|都看|\b(?:all|files|attachments|videos|photos|images|documents)\b)/i.test(text)
+    ||formats.size+Number(image)+Number(video)+Number(archive)+Number(document)>1;
+ return {many,count,match:([type,,picture,doc])=>{
+  if(!formats.size&&!image&&!video&&!archive&&!document)return true;
+  if(doc){
+   if(named)return !!doc.name&&text.toLowerCase().includes(doc.name.toLowerCase());
+   const compressed=/^(zip|7z|rar|gz|tar)$/.test(doc.ext);
+   return formats.has(doc.ext)||(compressed?archive:document);
+  }
+  return type==='image'||picture?image:video;
+ }};
+}
+function roomMedia(j,row,recent){
+ const at=Number(row?.create_time),sender=row?.sender;
+ if(!Number.isSafeInteger(at)||at<=0||at>=j.at||(recent&&at<j.at-30*60*1000)
+    ||row.chat_id!==j.chat||(row.chat_type!=null&&row.chat_type!=='group')
+    ||typeof row.message_id!=='string'||!/^om_[\w-]{1,128}$/.test(row.message_id)||row.message_id===j.message
+    ||row.deleted!==false||row.updated!==false||typeof row.body?.content!=='string'
+    ||sender?.sender_type!=='user'||sender.id_type!=='open_id'||typeof sender.id!=='string'
+    ||!/^ou_[\w-]+$/.test(sender.id)||sender.id===botId()
+    ||(row.mentions!=null&&(!Array.isArray(row.mentions)||(recent&&row.mentions.length)))
+    ||!['file','image','media','video','post'].includes(row.msg_type))return;
+ if(recent&&row.msg_type==='post'&&/@_(?:user_\d+|all)\b|<at\b|"tag"\s*:\s*"at"/i.test(row.body.content))return;
+ try{
+  const {media}=contentParts(row.msg_type,JSON.parse(row.body.content));
+  if(media.length)return {id:row.message_id,at,sender:sender.id,type:row.msg_type,media};
+ }catch{} // Unsupported background attachments never invalidate a request.
+}
+async function readRoomMedia(j,id,budget){
+ let timer;
+ try{
+  const result=await Promise.race([
+   ch.rawClient.im.v1.message.get({path:{message_id:id},params:{user_id_type:'open_id'}}),
+   new Promise((_,reject)=>{timer=setTimeout(()=>reject(new MediaError('timeout')),Math.min(3000,budget.left()))})
+  ]);
+  const rows=result?.data?.items;
+  check(result?.code===0&&Array.isArray(rows)&&rows.length===1&&rows[0]?.message_id===id);
+  return roomMedia(j,rows[0],false);
+ }finally{clearTimeout(timer)}
+}
+async function groupAttachments(j,item,body,rows,status,startedAt){
+ const {text,media}=contentParts(item.msg_type,body,{render:()=>'',finish:t=>t});
+ if(media.length||ignoreAttachments(text))return;
+ const request=fileRequest(text);
+ const quote=j.groupQuote;
+ const parent=item.parent_id||quote?.message;
+ if(!parent&&!quote&&!request)return;
+ // Leave time for cleanup and the response before the receiver's 45s deadline.
+ const end=Math.min(Date.now()+30000,startedAt+40000);
+ const budget={bytes:100*MB,left(){
+  const ms=end-Date.now();
+  if(ms<=0)throw new MediaError('timeout');
+  return ms;
+ }};
+ const sources=[];
+ if(parent||quote){
+  status.groupFileSource='quoted';
+  check(typeof parent==='string'&&/^om_[\w-]{1,128}$/.test(parent)&&parent!==j.message);
+  if(quote!=null)check(quote.message===parent&&quote.proof===quoteProof(j.groupProof,parent));
+  let source;
+  try{source=await readRoomMedia(j,parent,budget)}
+  catch(error){
+   // A reply to an ordinary text (or an inaccessible text) is not a
+   // missing-file report. Never substitute a neighbouring file for a quote.
+   if(request)throw error;
+   delete status.groupFileSource;return;
+  }
+  if(source)sources.push(source);
+  else if(!request){delete status.groupFileSource;return}
+ }else{
+  status.groupFileSource='recent';
+  check(rows);
+  for(const row of rows){
+   const source=roomMedia(j,row,true);
+   if(source&&source.media.some(request.match))sources.push(source);
+   if(sources.length&&!request.many)break;
+  }
+ }
+ if(!sources.length){status.groupFileIssue='missing';return}
+ const expected=parent?0:request.count;
+ const seen=new Set(),files=[],names={};
+ let count=0;
+ for(const source of sources){
+  if(expected&&count===expected)break;
+  const pending=[];
+  const selected=source.media.filter(entry=>{
+   if(!parent&&!request.match(entry)||seen.has(entry[1]))return false;
+   seen.add(entry[1]);return true;
+  });
+  if(!selected.length)continue;
+  if(count===3){status.groupFileIssue='partial';break}
+  try{
+   if(!parent){
+    const original=await readRoomMedia(j,source.id,budget);
+    check(original&&JSON.stringify(original)===JSON.stringify(source));
+   }
+   // Use the attachment's own message ID, not the ID of the later mention.
+   // A stale list or a recall during a download cannot deliver the old file.
+   for(const [type,key,picture,doc] of selected){
+    if(expected&&count===expected)break;
+    if(count===3){status.groupFileIssue='partial';break}
+    count++;
+    const name=await download(source.id,type,key,picture,doc,budget);
+    pending.push([name,doc?.name]);
+   }
+   const current=await readRoomMedia(j,source.id,budget);
+   check(current&&JSON.stringify(current)===JSON.stringify(source));
+   for(const [name,original] of pending){
+    files.push(name);
+    if(original)names[name]=original;
+   }
+  }catch(err){
+   for(const [name] of pending)discard(path.join(stage,name));
+   status.groupFileIssue=err?.message==='mediaTooLarge'?'tooLarge':err?.message==='timeout'?'timeout':'unavailable';
+   break;
+  }
+ }
+ if(files.length){
+  status.groupFiles=files;
+  if(expected>files.length)status.groupFileIssue??='partial';
+  if(Object.keys(names).length)status.groupFileNames=names;
+ }
 }
 async function groupName(chat){
  let timer;
@@ -346,14 +497,7 @@ function groupMention(m,p){
   return result;
  }};
 }
-function parse(m){
- const raw=m?.raw,s=raw?.sender?.sender_id,p=raw?.message;
- check((m.chatType==='p2p'||m.chatType==='group')&&m.senderType==='user'&&!m.senderIsBot&&raw?.sender?.sender_type==='user');
- check((!raw.app_id||raw.app_id===app.client_id)&&p?.chat_type===m.chatType&&s?.open_id===m.senderId&&m.messageId===p.message_id);
- check(!p.deleted);
- check(/^om_[\w-]+$/.test(m.messageId)&&/^ou_[\w-]+$/.test(m.senderId)&&/^oc_[\w-]+$/.test(p.chat_id));
- check(!m.chatId||m.chatId===p.chat_id);
- const mention=m.chatType==='group'?groupMention(m,p):null;
+function contentParts(type,data,mention){
  let text='',media=[];
  function attachment(f){
   // Keep only a display name. Staging always uses a generated filename.
@@ -367,8 +511,7 @@ function parse(m){
    media.push(['file',f.file_key,false,{ext,name}]);
   }
  }
- const data=JSON.parse(p.content);
- switch(p.message_type){
+ switch(type){
   case 'text':text=data.text;break;
   case 'image':media.push(['image',data.image_key]);break;
   case 'file':attachment(data);break;
@@ -419,6 +562,20 @@ function parse(m){
   default:throw Error('unsupported');
  }
  if(mention)text=mention.finish(text);
+ return {text,media};
+}
+function parse(m){
+ const raw=m?.raw,s=raw?.sender?.sender_id,p=raw?.message;
+ check((m.chatType==='p2p'||m.chatType==='group')&&m.senderType==='user'&&!m.senderIsBot&&raw?.sender?.sender_type==='user');
+ check((!raw.app_id||raw.app_id===app.client_id)&&p?.chat_type===m.chatType&&s?.open_id===m.senderId&&m.messageId===p.message_id);
+ check(!p.deleted);
+ check(/^om_[\w-]+$/.test(m.messageId)&&/^ou_[\w-]+$/.test(m.senderId)&&/^oc_[\w-]+$/.test(p.chat_id));
+ check(!m.chatId||m.chatId===p.chat_id);
+ const mention=m.chatType==='group'?groupMention(m,p):null;
+ const data=JSON.parse(p.content);
+ let {text,media}=contentParts(p.message_type,data,mention);
+ if(mention&&!text&&!media.length&&/^om_[\w-]{1,128}$/.test(p.parent_id))
+  text=english?'[Quoted group message]':'[引用群消息]';
  check(typeof text==='string'&&(text.trim()||media.length));
  const row={type:'in',message:m.messageId,chat:p.chat_id,from:m.senderId,union:s.union_id||'',at:Number(p.create_time||m.createTime||0),name:m.senderName||'',text,media};
  for(const k of ['parent_id','root_id']){
@@ -426,6 +583,7 @@ function parse(m){
  }
  if(mention){
   row.group=true;row.groupProof=groupProof(row.from,row,p.message_type,data,mention.slots);
+  if(row.parent_id)row.groupQuote={message:row.parent_id,proof:quoteProof(row.groupProof,row.parent_id)};
  }else if(media.length)row.mediaProof=mediaProof(row.from,row,p.message_type,data);
  return row;
 }
@@ -489,11 +647,11 @@ function checkDocument(fd,ext){
  check(!/^(?:7f454c46|89504e47|ffd8ff)/.test(hex));
  check(!head.includes(0)||/^(?:fffe|feff)/.test(hex));
 }
-async function download(message,type,key,image=type==='image',doc){
+async function download(message,type,key,image=type==='image',doc,budget){
  check(typeof key==='string'&&(type==='image'?/^img_[\w-]+$/:/^file_[\w-]+$/).test(key));
  const f=crypto.randomUUID(),dest=path.join(stage,f+'.part');
  const controller=new AbortController(),signal=controller.signal;
- const timer=setTimeout(()=>controller.abort(),type==='image'?30000:120000);
+ const timer=setTimeout(()=>controller.abort(),budget?budget.left():type==='image'?30000:120000);
  let created=false;
  try{
   // The generated SDK method has no signal option. Dispose any stream arriving after the deadline.
@@ -504,7 +662,7 @@ async function download(message,type,key,image=type==='image',doc){
     if(signal.aborted){stream.destroy();throw signal.reason}
     const jsonFile=doc?.ext==='json' && /attachment|filename/i.test(resource.headers?.['content-disposition']||'');
     if(!jsonFile&&/^application\/json/i.test(resource.headers?.['content-type']))return resourceError(stream,signal);
-    if(Number(resource.headers?.['content-length'])>100*MB){stream.destroy();throw new MediaError('mediaTooLarge')}
+    if(Number(resource.headers?.['content-length'])>(budget?.bytes??100*MB)){stream.destroy();throw new MediaError('mediaTooLarge')}
     return stream;
    },err=>{
     const body=err?.response?.data??err;
@@ -520,7 +678,8 @@ async function download(message,type,key,image=type==='image',doc){
    let size=0;
    for await(const chunk of source){
     size+=chunk.length;
-    if(size>100*MB)throw new MediaError('mediaTooLarge');
+    if(budget)budget.bytes-=chunk.length;
+    if(size>100*MB||budget?.bytes<0)throw new MediaError('mediaTooLarge');
     yield chunk;
    }
   },out,{signal}).finally(()=>closed);
@@ -530,7 +689,11 @@ async function download(message,type,key,image=type==='image',doc){
    else name=f+'.'+mediaExtension(fd,image);
   }finally{fs.closeSync(fd)}
   fs.renameSync(dest,path.join(stage,name));return name;
- }catch(e){if(created)discard(dest);throw e}
+ }catch(e){
+  if(created)discard(dest);
+  if(budget&&signal.aborted)throw new MediaError('timeout');
+  throw e;
+ }
  finally{clearTimeout(timer)}
 }
 async function incoming(m){

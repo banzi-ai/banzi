@@ -403,6 +403,176 @@ test('group context is recent, bounded, and optional on denied or unavailable hi
   const res=await f.run(read);assert.equal(res.ok,true);assert.equal(res.groupContext,undefined);
  }
 });
+const archive={file_key:'file_archive',file_name:'Example.zip'};
+const zipBytes=Buffer.from('504b0506'+'00'.repeat(18),'hex');
+function attachment(n,type='file',body=archive,changes={}){
+ return ordinary(n,{msg_type:type,body:{content:JSON.stringify(body)},...changes});
+}
+async function attachments(t,m,rows,opts={}){
+ const calls=[];
+ const f=await groupFixture(t,m,{
+  list:async()=>({code:0,data:{items:rows}}),
+  get:async q=>file(q.params.type==='image'?image:zipBytes),...opts});
+ const api=f.channel.rawClient.im.v1.message,original=api.get;
+ api.get=async q=>{
+  const id=q.path.message_id;
+  if(id===m.messageId)return original(q);
+  calls.push(id);
+  return {code:0,data:{items:rows.filter(x=>x.message_id===id).slice(0,1)}};
+ };
+ await f.push(m);
+ const read=extra=>f.run({cmd:'access',includeName:true,from:m.senderId,...f.scope(),
+  groupQuote:f.events[0].groupQuote,...extra});
+ return {...f,read,calls};
+}
+test('an ordinary group ZIP is fetched on a later request, never on passive send or delivery',async t=>{
+ const m=groupMessage({text:'@_user_1 看一下刚才发的 ZIP'});
+ const f=await attachments(t,m,[attachment(1),attachment(2,'image',picture),ordinary(3)]);
+ const passive=event('om_doc','file',archive,'oc_room');
+ passive.chatType=passive.raw.message.chat_type='group';
+ passive.mentionedBot=false;passive.mentions=[];
+ await f.push(passive);
+ assert.equal(f.events.length,1);
+ assert.equal(f.requests.length,0);
+ const read=await f.read();
+ assert.equal(read.groupFileSource,'recent');assert.equal(read.groupFileIssue,undefined);
+ assert.deepEqual(read.groupContext,[{at:12003,speaker:'A',text:'note 3'}]);
+ assert.equal(read.groupFiles.length,1);
+ const [name]=read.groupFiles;
+ assert.match(name,/^[a-f0-9-]+\.zip$/);
+ assert.deepEqual(read.groupFileNames,{[name]:'Example.zip'});
+ assert.deepEqual(fs.readFileSync(path.join(f.stage,name)),zipBytes);
+ assert.deepEqual(f.requests,[{path:{message_id:'om_plain1',file_key:'file_archive'},params:{type:'file'}}]);
+ assert.equal((await f.read({includeName:false})).groupFiles,undefined);
+ assert.equal((await f.run({cmd:'send',to:m.senderId,text:'ok',token:'ack',...f.scope()})).state,'飞书已接受');
+ assert.equal(f.requests.length,1);
+});
+test('a signed direct quote survives an omitted GET parent and outranks recent or root files',async t=>{
+ const m=groupMessage({text:'@_user_1'});
+ Object.assign(m.raw.message,{create_time:'1900000',parent_id:'om_plain1',root_id:'om_plain2'});
+ const rows=[attachment(1),attachment(2,'image',picture,{create_time:'1899999'})];
+ const f=await attachments(t,m,rows,{list:async()=>({code:99991672})});
+ const [row]=f.events;
+ assert.ok(row.groupQuote.proof);assert.equal(row.groupQuote.message,'om_plain1');
+ const read=await f.read({at:1900000});
+ assert.equal(read.groupFileSource,'quoted');assert.equal(read.groupFiles.length,1);
+ assert.deepEqual(f.calls,['om_plain1','om_plain1']);
+ assert.equal(f.requests.length,1);assert.equal(f.requests[0].path.message_id,'om_plain1');
+ for(const quote of [{message:'om_plain2',proof:row.groupQuote.proof},{message:'om_plain1',proof:'x'}]){
+  const blocked=await f.read({at:1900000,groupQuote:quote});
+  assert.equal(blocked.groupFiles,undefined);assert.equal(blocked.groupFileIssue,'unavailable');
+ }
+ f.item.parent_id='om_plain2';
+ assert.equal((await f.read({at:1900000})).groupFileIssue,'unavailable');
+ assert.equal(f.requests.length,1);
+});
+test('a missing, deleted or foreign quote cannot select a neighbouring file',async t=>{
+ const m=groupMessage({text:'@_user_1 请读取附件'});
+ const f=await attachments(t,m,[attachment(1),attachment(2,'file',archive,{deleted:true}),
+  attachment(3,'file',archive,{chat_id:'oc_other'}),attachment(4,'file',archive,{updated:true})]);
+ for(const parent of ['om_absent','om_plain2','om_plain3','om_plain4']){
+  f.item.parent_id=parent;
+  const read=await f.read();
+  assert.equal(read.ok,true);assert.equal(read.groupFileSource,'quoted');
+  assert.ok(read.groupFileIssue);assert.equal(read.groupFiles,undefined);
+ }
+ assert.equal(f.requests.length,0);
+});
+test('no recent files on ordinary questions, on a supplied attachment or from a passive request in history',async t=>{
+ for(const m of [groupMessage({text:'@_user_1 hello'}),groupMessage({text:'@_user_1 不要读取文件'}),
+  groupMessage({content:[[{tag:'at',user_id:'ou_bot'},{tag:'text',text:'看附件'},picture]]})]){
+  m.raw.message.root_id='om_plain1';
+  const f=await attachments(t,m,[attachment(1),ordinary(2,{body:{content:'{"text":"read the file"}'}})]);
+  const response=await f.read();assert.equal(response.ok,true);
+  assert.equal(response.groupFiles,undefined);assert.deepEqual(f.calls,[]);
+  assert.equal(f.requests.length,f.events[0].files.length);
+ }
+});
+test('file references are distinct from new work, general questions and opt-outs',async t=>{
+ const rows=[attachment(1),attachment(2,'image',picture),attachment(3,'media',{file_key:'file_video'})];
+ for(const text of ['昨天视频播放量','帮我生成视频','怎么上传图片','写个文档','最近视频播放量如何',
+  '说说本月的图片','请忽略这个文件','how to upload an image','generate a video']){
+  const f=await attachments(t,groupMessage({text:'@_user_1 '+text}),rows);
+  const result=await f.read();assert.equal(result.groupFileIssue,undefined,text);
+  assert.equal(result.groupFiles,undefined,text);assert.deepEqual(f.calls,[],text);
+ }
+ for(const text of ['不用看这份文件','请忽略附件','do not download this file']){
+  const m=groupMessage({text:'@_user_1 '+text});m.raw.message.parent_id='om_plain1';
+  const f=await attachments(t,m,rows);assert.equal((await f.read()).groupFiles,undefined,text);
+  assert.deepEqual(f.calls,[],text);
+ }
+ for(const id of ['om_absent','om_plain4']){
+  const m=groupMessage();m.raw.message.parent_id=id;
+  const f=await attachments(t,m,[...rows,ordinary(4)]);
+  const result=await f.read();assert.equal(result.groupFileIssue,undefined);
+  assert.equal(result.groupFiles,undefined);assert.equal(f.requests.length,0);
+ }
+});
+test('natural requests select the requested type, name and number of recent attachments',async t=>{
+ const rows=[attachment(1),attachment(2,'image',{image_key:'img_old'}),
+  attachment(3,'image',{image_key:'img_other'}),attachment(4,'image',picture),
+  attachment(5,'file',{...archive,file_name:'new.zip',file_key:'file_new'})];
+ for(const [text,keys] of [
+  ['帮我处理刚发的 ZIP',['file_new']],['看看这个文件',['file_new']],
+  ['对比上面两张图',['img_demo','img_other']],['解压 Example.zip',['file_archive']]
+ ]){
+  const f=await attachments(t,groupMessage({text:'@_user_1 '+text}),rows);
+  const result=await f.read();
+  assert.equal(result.groupFileIssue,undefined,text);
+  assert.deepEqual(f.requests.map(r=>r.path.file_key),keys,text);
+ }
+});
+test('recent group media excludes old, edited, foreign, duplicate, bot and mentioned messages',async t=>{
+ const m=groupMessage({text:'@_user_1 check all files'});
+ m.raw.message.create_time='1900000';
+ const rows=[{chat_id:'oc_other'},{chat_type:'p2p'},{deleted:true},{updated:true},{updated:null},
+  {create_time:'99999'},{create_time:'1900000'},{create_time:'1900001'},{sender:{sender_type:'app',id:'ou_other',id_type:'open_id'}},
+  {sender:{sender_type:'user',id:'ou_bot',id_type:'open_id'}},{mentions:[{key:'@_user_1'}]}]
+  .map((x,i)=>attachment(i,'file',archive,{create_time:'1899999',...x}));
+ const f=await attachments(t,m,rows);
+ const result=await f.read({at:1900000});assert.equal(result.groupFileIssue,'missing');
+ assert.equal(f.requests.length,0);assert.equal(f.calls.length,0);
+ rows.push(attachment(20,'file',archive,{create_time:'100000'}));
+ rows.push(rows.at(-1),attachment(21,'file',archive,{create_time:'100001'}));
+ assert.equal((await f.read({at:1900000,groupProof:'f'.repeat(64)})).ok,false);
+ assert.equal(f.requests.length,0);
+ assert.equal((await f.read({at:1900000})).groupFiles.length,1);
+ assert.equal(f.requests.length,1);
+});
+test('recent rich posts, images and videos use original resource types and cap requests at three',async t=>{
+ const m=groupMessage({text:'@_user_1 看看这些图片和视频'});
+ const f=await attachments(t,m,[attachment(1,'image',{image_key:'img_first'}),
+  attachment(2,'image',{image_key:'img_second'}),attachment(3,'media',{file_key:'file_video'}),
+  attachment(4,'post',{content:[[picture,picture]]})],{
+   get:async q=>file(q.params.type==='image'?image:Buffer.from('000000106674797069736f6d','hex'))});
+ const result=await f.read();assert.equal(result.groupFileIssue,'partial');
+ assert.deepEqual(result.groupFiles.map(name=>path.extname(name)),['.png','.mp4','.png']);
+ assert.deepEqual(f.requests.map(r=>r.path.file_key),['img_demo','file_video','img_second']);
+ assert.deepEqual(f.requests.map(r=>r.params.type),['image','file','image']);
+});
+test('recalled or substituted attachments leave no staged file and preserve the mention',async t=>{
+ const m=groupMessage({text:'@_user_1 看看附件'});
+ for(const changes of [{deleted:true},{updated:true},{chat_id:'oc_else'},
+  {body:{content:JSON.stringify({...archive,file_key:'file_changed'})}}]){
+  const source=attachment(1);
+  const f=await attachments(t,m,[source],{get:async()=>{Object.assign(source,changes);return file(zipBytes)}});
+  const result=await f.read();
+  assert.equal(result.ok,true);assert.equal(result.groupFileIssue,'unavailable');
+  assert.equal(result.groupFiles,undefined);assert.deepEqual(fs.readdirSync(f.stage),[]);
+ }
+});
+test('slow and oversized background files are optional, bounded and cleaned up',async t=>{
+ for(const [reason,get] of [
+  ['timeout',()=>new Promise(()=>{})],
+  ['tooLarge',async()=>({...file(zipBytes),headers:{'content-length':100*1024*1024+1}})],
+  ['unavailable',async()=>file(Buffer.from('no archive'))]
+ ]){
+  const f=await attachments(t,groupMessage({text:'@_user_1 look at the attachment'}),[attachment(1)],{get,deadline:100});
+  const result=await f.read();
+  assert.equal(result.ok,true);assert.equal(result.groupFileIssue,reason);
+  assert.equal(result.groupFiles,undefined);assert.deepEqual(fs.readdirSync(f.stage),[]);
+ }
+});
 test('group post retains inline images, tolerates no chat name and verifies before replying',async t=>{
  const m=groupMessage({content:[[{tag:'at',user_id:'ou_bot'},{tag:'text',text:' inspect '},picture]]});
  const f=await groupFixture(t,m);

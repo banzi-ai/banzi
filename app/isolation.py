@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import tomllib
 import uuid
 import settings
 from pathlib import Path
@@ -108,6 +109,19 @@ def runtime(p, cwd):
     if scope and (scope.get("root") != str(cwd.parents[2]) or not scope.get("hashes")):
         raise Rejected("Invalid browser scope")
     return fresh["args"], servers(scope)
+
+
+def local_policy(saved, cwd, shared, member):
+    """Regenerate the exact guest grant, including the local API deny rules."""
+    if settings.desktop() or not isinstance(saved, dict):
+        raise Rejected("Missing standalone guest policy")
+    current = profile(cwd, shared, member=member)
+    # Do not deserialize tools, browser arguments or commands from the store.
+    if any(saved.get(k) != current[k] for k in ("name", "cwd", "args", "shared", "browser")):
+        raise Rejected("Guest permission profile changed")
+    args = current["args"]
+    cfg = tomllib.loads("\n".join(args[1::2]))
+    return cfg["permissions"][current["name"]]["filesystem"], servers(current["browser"])
 
 
 def test(p, private, readonly):
