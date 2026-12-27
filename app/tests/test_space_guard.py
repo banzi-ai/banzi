@@ -61,6 +61,129 @@ class SpaceGuardTests(TestCase):
             self.store, self.mid, authorize=lambda: None, **kwargs
         )
 
+    def conversation(self, uid, *, group=False):
+        self.enterContext(patch("settings.is_guest_enabled", return_value=True))
+        cid = uid + ":" + self.mid
+        chat = dict(self.chat, uid=uid, cid=cid, group=group, thread="turn-" + uid,
+                    verifiedProfile="active")
+        self.team["chats"][cid] = chat
+        self.team.setdefault("people", {})[uid] = dict(group=group)
+        return chat
+
+    def test_owner_guest_and_room_names_are_stable_and_distinct(self):
+        from team import group_uid
+
+        uid = "a" * 64
+        room = group_uid(self.mid, "version", "oc_room")
+        self.conversation(uid)
+        self.conversation(room, group=True)
+        resolve = guard.conversation_space
+        self.assertEqual(resolve(self.member, "owner"), self.name)
+        names = [resolve(self.member, x) for x in (uid, room, "b" * 64)]
+        names.append(resolve(dict(self.member, id="b" * 32), uid))
+        self.assertEqual(len(set(names)), len(names))
+        for name in names:
+            self.assertRegex(name, guard.COMMUNITY)
+            self.assertNotIn("Helper", name)
+            self.assertNotIn(uid, name)
+            self.assertNotIn(room, name)
+        original = self.member.copy()
+        for who, target in zip((uid, room), names):
+            self.assertEqual(self.ensure(uid=who, expected_name=target), 0)
+            self.probe.assert_called_with("fake-cli", target)
+        self.assertEqual(self.member, original)
+        self.member.update(name="Renamed", spaceName="Banzi · Renamed · 222222aaaaaa")
+        self.assertEqual(resolve(self.member, uid), names[0])
+        self.assertEqual(resolve(self.member, room), names[1])
+        self.assertEqual(resolve(self.member, "owner"), self.member["spaceName"])
+
+    def test_room_missing_creates_only_its_own_space_and_reuses_live_number(self):
+        self.desktop.return_value = True
+        self.member["spaceName"] = "Helper · a1b2c3"
+        uid = "e" * 64
+        self.conversation(uid, group=True)
+        name = guard.conversation_space(self.member, uid)
+        self.probe.side_effect = [self.missing] * 3 + [self.present] * 2 + [dict(self.present, id=21)]
+        self.assertEqual(self.ensure(uid=uid, expected_name=name), 0)
+        self.assertEqual(self.ensure(uid=uid, expected_name=name), 21)
+        self.assertEqual(
+            [call.args for call in self.probe.call_args_list],
+            [("fake-cli", name)] * 3 + [("fake-cli", name, self.missing["fingerprint"])]
+            + [("fake-cli", name)] * 2,
+        )
+        self.assertEqual(self.member["space"], 7)
+        self.assertEqual(guard.binding(self.store, self.mid), ("Helper · a1b2c3", 7))
+
+    def test_guest_requires_its_current_binding_and_authorization(self):
+        uid = "a" * 64
+        for invalid in (uid, uid.upper(), uid[:-1], None, "", "../owner"):
+            with self.assertRaises(RuntimeError):
+                self.ensure(uid=invalid)
+        chat = self.conversation(uid)
+        with self.assertRaises(RuntimeError):
+            self.ensure(uid=uid, expected_name=self.name)
+        with self.assertRaises(RuntimeError):
+            guard.ensure_space(self.store, self.mid, uid=uid, authorize=lambda: False)
+        with self.assertRaises(RuntimeError):
+            self.ensure(uid=uid, expected_name=guard.conversation_space(self.member, "b" * 64))
+        self.team["revoked"].append(chat["cid"])
+        with self.assertRaises(RuntimeError):
+            self.ensure(uid=uid)
+        self.team["revoked"].clear()
+        self.probe.assert_not_called()
+        self.pin.write_text(self.live[0], encoding="ascii")
+        self.probe.return_value = self.missing
+        with self.assertRaises(RuntimeError):
+            guard.ensure_space(self.store, self.mid, uid=uid, authorize=Mock(side_effect=[None, False]))
+        guard.time.sleep.side_effect = lambda _: chat.update(thread="changed")
+        with self.assertRaises(RuntimeError):
+            self.ensure(uid=uid)
+        self.assertTrue(all(len(call.args) == 2 for call in self.probe.call_args_list))
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+
+    def test_guest_collision_or_unverified_instance_never_creates(self):
+        uid = "c" * 64
+        self.conversation(uid)
+        name = guard.conversation_space(self.member, uid)
+        for label in (name, "Banzi · Different · " + name[-12:]):
+            self.team["members"]["other"] = dict(spaceName=label)
+            with self.assertRaises(RuntimeError):
+                self.ensure(uid=uid)
+        del self.team["members"]["other"]
+        self.probe.assert_not_called()
+        self.probe.return_value = self.missing
+        with self.assertRaises(RuntimeError):
+            self.ensure(uid=uid)
+        self.probe.assert_called_once_with("fake-cli", self.name)
+        self.assertFalse(self.pin.exists())
+        self.pin.write_text(self.live[0], encoding="ascii")
+        self.probe.return_value = dict(self.missing, state="conflict")
+        with self.assertRaises(RuntimeError):
+            self.ensure(uid=uid)
+        self.probe.assert_called_with("fake-cli", name)
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+
+    def test_uncertain_guest_creation_blocks_only_that_conversation(self):
+        self.pin.write_text(self.live[0], encoding="ascii")
+        first, second = "d" * 64, "f" * 64
+        self.conversation(first)
+        self.conversation(second)
+        self.probe.side_effect = (
+            [self.missing] * 3 + [TimeoutError(), self.missing] + [self.missing] * 3 + [self.present] * 4
+        )
+        with self.assertRaises(TimeoutError):
+            self.ensure(uid=first)
+        with self.assertRaises(RuntimeError):
+            self.ensure(uid=first)
+        self.assertEqual(self.ensure(uid=second), 0)
+        self.assertEqual(len(list(self.private.glob("ego-pending-*"))), 1)
+        self.assertEqual(self.ensure(uid=first), 0)
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+        self.assertEqual(
+            [call.args[1] for call in self.probe.call_args_list if len(call.args) == 3],
+            [guard.conversation_space(self.member, who) for who in (first, second)],
+        )
+
     def test_owner_uses_live_zero_and_only_the_bound_owner_can_enroll(self):
         with patch.object(Path, "cwd", return_value=self.cwd):
             self.assertEqual(guard.owner(self.store), 0)
@@ -231,13 +354,14 @@ class SpaceGuardTests(TestCase):
         self.assertEqual(self.pin.read_text("ascii"), self.live[0])
         self.assertEqual(self.probe.call_count, 2)
 
-    def test_scoped_reader_requires_current_profile_and_page(self):
+    def test_scoped_reader_cannot_use_a_legacy_owner_space_grant(self):
         uid = "c" * 64
         cid = uid + ":" + self.mid
         cwd = self.root / "项目" / uid / self.mid
         cwd.mkdir(parents=True)
         c = dict(self.chat, uid=uid, cid=cid, cwd=str(cwd), verifiedProfile="active")
         self.team["chats"][cid] = c
+        self.team["people"] = {uid: {self.mid: "ou_sender"}}
         scope = dict(cid=cid, hashes={"brief.page": "e" * 64}, name=self.name)
         self.store["isolate:" + cid] = dict(
             name="active", cwd=str(cwd), browser=scope, shared=[]
@@ -248,11 +372,12 @@ class SpaceGuardTests(TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 guard.shared(self.store, scope, "f" * 64)
-            self.assertEqual(guard.shared(self.store, scope, "e" * 64), 0)
+            with self.assertRaises(RuntimeError):
+                guard.shared(self.store, scope, "e" * 64)
             self.team["revoked"].append(cid)
             with self.assertRaises(RuntimeError):
                 guard.shared(self.store, scope, "e" * 64)
-        self.assertEqual(self.probe.call_count, 1)
+        self.probe.assert_not_called()
 
     def test_two_callers_create_only_one_space_after_three_stable_checks(self):
         self.pin.write_text(self.live[0], encoding="ascii")

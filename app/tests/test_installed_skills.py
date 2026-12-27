@@ -212,7 +212,7 @@ class Providers(TestCase):
         self.conversation(existing=True)
         self.install.assert_called_once()
         servers = self.install.call_args.kwargs["servers"]
-        self.assertEqual(set(servers), {"banziread", "banziapi", "ego_browser"})
+        self.assertEqual(set(servers), {"banziread", "banziapi"})
         self.assertEqual(len(self.profile), len("banzi_") + 16)
         for config in servers.values():
             self.assertEqual(config["args"][-1], self.profile)
@@ -276,7 +276,7 @@ class Providers(TestCase):
         self.assertNotEqual(fresh["nonce"], nonce)
         self.assertEqual(fresh["sites"], [])
         self.assertEqual(shared_read.registration(self.team, self.chat), {})
-        self.assertEqual(set(scoped_browser.registration(self.team, self.chat)), {"ego_browser"})
+        self.assertEqual(scoped_browser.registration(self.team, self.chat), {})
         with self.assertRaises(Rejected):
             invoke()
 

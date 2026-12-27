@@ -77,7 +77,6 @@ def maintain(server, x):
             return server.f.recover_direct(mid, x["handle"])
         if cmd == "sync-browsers":
             from extensions import sync_access
-            from extensions import browser_registration as registration
 
             repaired = checked = 0
             for k, m in data["members"].items():
@@ -121,7 +120,7 @@ def maintain(server, x):
                         is True
                     )
                     sync_access(t, c)
-                    ensure(registration(t, c))
+                    ensure(c.get("verifiedProfile") == settings.profile_name(c["cwd"]))
                     checked += 1
             return dict(repaired=repaired, guests=checked)
         if cmd == "list":

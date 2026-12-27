@@ -201,10 +201,9 @@ def servers(profile, member):
     import skill_api_tool
 
     _, _, _, entries = _catalog(member)
-    tools = browser_tool.servers(profile) if available(member) else {}
-    if entries:
-        tools.update(skill_api_tool.servers(profile))
-    return tools
+    # Keep existing API credentials scoped to their chat. Browser actions
+    # now run in Codex through the native CLI, never through this connector.
+    return skill_api_tool.servers(profile) if entries else {}
 
 
 def sites(m):

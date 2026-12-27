@@ -18,6 +18,7 @@ import messages
 import native
 import scoped_browser
 import settings
+import space_guard
 import team
 import update_source
 
@@ -151,7 +152,6 @@ class ConnectorParity(unittest.TestCase):
         from bridge import Bridge
 
         t, home = self._clean_install()
-        self.enterContext(patch("isolation.test"))
         self.enterContext(patch.object(native.Native, "create", side_effect=["direct", "room"]))
         for method in ("send", "send_channel"):
             self.enterContext(patch.object(native.Native, method, return_value=("turn", "已提交")))
@@ -190,7 +190,7 @@ class ConnectorParity(unittest.TestCase):
 
         return t, home, bridge, receive
 
-    def test_clean_install_verified_dm_and_group_get_only_their_browser(self):
+    def test_clean_install_dm_and_room_use_native_ego_in_separate_spaces(self):
         import skill_api_tool
 
         t, home, bridge, receive = self._receive_fixture()
@@ -204,16 +204,17 @@ class ConnectorParity(unittest.TestCase):
         for chat in (dm, room):
             profile = chat["verifiedProfile"]
             tools = t.client(chat).profile["desktopTools"]
-            self.assertEqual(set(tools), {"ego_browser"})
-            self.assertEqual(tools["ego_browser"]["args"][-1], profile)
-            self.assertEqual(tools["ego_browser"]["enabled_tools"], ["browser"])
-            self.assertEqual(t.client(chat)._connect().config(
-                t.get()["members"][chat["member"]], chat
-            )["config"]["mcp_servers"], tools)
+            self.assertEqual(tools, {})
+            member = t.get()["members"][chat["member"]]
+            start = t.client(chat)._connect().config(member, chat)
+            self.assertNotIn("mcp_servers", start["config"])
+            for field, value in native.thread_permissions(chat, False).items():
+                self.assertEqual(start[field], value)
             path = Path(chat["cwd"]) / ".codex" / "config.toml"
             config = tomllib.loads(path.read_text(encoding="utf8"))
-            self.assertEqual(config["mcp_servers"], tools)
-            self.assertFalse(config["permissions"][profile]["network"]["enabled"])
+            self.assertNotIn("mcp_servers", config)
+            self.assertNotIn("permissions", config)
+            self.assertEqual(config["default_permissions"], ":workspace")
             self.assertFalse(skill_api_tool.servers(profile))
             self.assertIsNone(t.s.get("readgrant:" + profile))
             grant = t.s.get("webgrant:" + profile)
@@ -221,7 +222,10 @@ class ConnectorParity(unittest.TestCase):
             self.assertTrue(scoped_browser.eligible(t.get(), chat, grant))
             self.assertEqual((grant["cid"], grant["thread"]), (chat["cid"], chat["thread"]))
             guide = (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
-            self.assertIn(scoped_browser.HELP, guide)
+            self.assertNotIn(scoped_browser.HELP, guide)
+            self.assertIn("ego-browser nodejs", guide)
+            self.assertIn(space_guard.conversation_space(member, chat["uid"]), guide)
+            self.assertNotIn(member["spaceName"], guide)
             self.assertNotIn(grant["nonce"], guide)
             slots.append(grant)
         self.assertNotEqual(slots[0]["nonce"], slots[1]["nonce"])
@@ -237,7 +241,7 @@ class ConnectorParity(unittest.TestCase):
         self.assertFalse(extensions.sync_local_guest(t, dm))
         self.assertFalse((Path(dm["cwd"]) / ".codex" / "config.toml").exists())
         self.assertTrue((Path(room["cwd"]) / ".codex" / "config.toml").exists())
-        self.assertEqual(set(extensions.guest_servers(t, room)), {"ego_browser"})
+        self.assertEqual(extensions.guest_servers(t, room), {})
 
     def test_duplicate_space_revokes_browser_without_losing_mentions(self):
         t, _, bridge, receive = self._receive_fixture()
@@ -258,7 +262,7 @@ class ConnectorParity(unittest.TestCase):
         t.save(state)
         self.assertEqual(receive(3, room=True)["thread"], room["thread"])
         self.assertNotEqual(t.s.get(slot)["nonce"], before["nonce"])
-        self.assertEqual(set(client.profile["desktopTools"]), {"ego_browser"})
+        self.assertEqual(client.profile["desktopTools"], {})
 
     def test_existing_room_upgrades_without_trusting_imported_files_or_a_broken_registry(self):
         t, home, _, receive = self._receive_fixture(imported=True)
@@ -277,7 +281,7 @@ class ConnectorParity(unittest.TestCase):
         pin.write_text(hashlib.sha256(manifest.read_bytes()).hexdigest(), encoding="ascii")
         self.assertFalse(extensions.enabled(t))
         self.assertEqual(receive(3, room=True)["thread"], room["thread"])
-        self.assertEqual(set(cached.profile["desktopTools"]), {"ego_browser"})
+        self.assertEqual(cached.profile["desktopTools"], {})
         grant = t.s.get("webgrant:" + profile)
         self.assertTrue(scoped_browser.eligible(t.get(), room, grant))
         self.assertFalse(t.s.get("readgrant:" + profile))
@@ -291,7 +295,7 @@ class ConnectorParity(unittest.TestCase):
             self.assertFalse(extensions.browser_enabled(t))
             self.assertFalse(extensions.guest_servers(t, room))
 
-    def test_fresh_install_pinned_skill_first_dm_and_read_only_page(self):
+    def test_pinned_skill_first_dm_only_registers_its_business_api(self):
         t, skill, site, pin = self._pinned_skill()
         root, slug, api = t.root, skill.parent.name, skill.parent / ".local-api"
         (t.s.root / "banzi-pages.json").write_text(
@@ -338,9 +342,7 @@ class ConnectorParity(unittest.TestCase):
         with patch("guest_config.install") as installer:
             extensions.sync_access(t, c)
             installer.assert_not_called()
-        self.assertEqual(
-            set(client.profile["desktopTools"]), {"ego_browser", "banziapi"}
-        )
+        self.assertEqual(set(client.profile["desktopTools"]), {"banziapi"})
         writer = client._connect()
         with (
             patch("native.subprocess.Popen") as process,
@@ -353,12 +355,10 @@ class ConnectorParity(unittest.TestCase):
         config = tomllib.loads(
             "\n".join(argv[i + 1] for i, s in enumerate(argv) if s == "-c")
         )
-        self.assertEqual(
-            config["permissions"][p["name"]]["filesystem"][str(api)], "none"
-        )
+        self.assertNotIn("permissions", config)
+        self.assertNotIn(str(api), str(argv))
         active = config["mcp_servers"]
-        self.assertEqual(active["banzi_shared_page"]["enabled_tools"], ["banzi_page"])
-        self.assertEqual(active["ego_browser"]["enabled_tools"], ["browser"])
+        self.assertEqual(set(active), {"banziapi"})
         self.assertEqual(active["banziapi"]["enabled_tools"], ["skill_api"])
         self.assertEqual(writer.config(m, c)["config"]["mcp_servers"], active)
         self.assertNotIn(site, str(argv))
@@ -374,7 +374,6 @@ class ConnectorParity(unittest.TestCase):
 
         t, skill, _, _ = self._pinned_skill(metrics=True)
         t.guide = Mock()
-        self.enterContext(patch("isolation.test"))
         self.enterContext(patch("extensions.sync_local_guest"))
         self.enterContext(patch.object(native.Native, "project", return_value="team"))
         create = self.enterContext(
@@ -470,7 +469,6 @@ class ConnectorParity(unittest.TestCase):
         # Exercise the real store, workspace profiles, dispatcher and tool registry.
         # Replace Codex transport, filesystem sandbox probes and Feishu RPCs.
         t.guide = Mock()
-        self.enterContext(patch("isolation.test"))
         self.enterContext(patch("extensions.sync_local_guest"))
         self.enterContext(patch.object(native.Native, "project", return_value="team"))
         create = self.enterContext(
@@ -534,13 +532,18 @@ class ConnectorParity(unittest.TestCase):
         self.assertIsNone(team.recipient_id(t.get(), dest))
         with self.assertRaises(native.Rejected):
             team.sender_context(t.s, t.get(), dest)
-        self.assertEqual(set(extensions.guest_servers(t, source)), {"ego_browser"})
+        self.assertEqual(extensions.guest_servers(t, source), {})
         return source, dest, parent, job, origin, start, helper
 
-    def test_clean_install_group_help_uses_only_the_helpers_own_browser(self):
+    def test_group_help_keeps_legacy_grants_scoped_without_registering_a_browser(self):
         t, _ = self._clean_install()
         source, dest, parent, job, origin, start, _ = self._prepare_group_help(t)
-        self.assertEqual(set(t.client(dest).profile["desktopTools"]), {"ego_browser"})
+        self.assertEqual(t.client(dest).profile["desktopTools"], {})
+        member = t.get()["members"][dest["member"]]
+        room_space = space_guard.conversation_space(member, dest["uid"])
+        self.assertNotEqual(room_space, member["spaceName"])
+        self.assertNotEqual(room_space, space_guard.conversation_space(
+            t.get()["members"][source["member"]], source["uid"]))
         profile = dest["verifiedProfile"]
         grant = t.s.get("webgrant:" + profile)
         self.assertIsNone(t.s.get("readgrant:" + profile))
@@ -569,7 +572,7 @@ class ConnectorParity(unittest.TestCase):
         t, skill, site, _ = self._pinned_skill(metrics=True)
         source, dest, parent, job, origin, start, helper = self._prepare_group_help(t, skill)
         self.assertEqual(
-            set(t.client(dest).profile["desktopTools"]), {"ego_browser", "banziapi", "banziread"}
+            set(t.client(dest).profile["desktopTools"]), {"banziapi", "banziread"}
         )
         profile = dest["verifiedProfile"]
         grant = t.s.get("webgrant:" + profile)

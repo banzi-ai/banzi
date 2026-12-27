@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import space_guard as guard
 import space_service as service
 from messages import Collaboration
-from team import Team
+from team import Team, group_uid, key, request_slot
 from updater import Gate
 
 
@@ -64,6 +64,111 @@ class SpaceServiceTests(TestCase):
 
     def status(self, status):
         self.assertEqual(json.loads(self.reply.read_bytes()), dict(id=self.request["id"], status=status))
+
+    def guest(self, room=None):
+        self.enterContext(patch("settings.is_guest_enabled", return_value=True))
+        version = "binding-v1"
+        uid = group_uid(self.mid, version, room) if room else "a" * 64
+        cid = uid + ":" + self.mid
+        cwd = self.root / "项目" / uid / self.mid
+        self.folder = cwd / ".banzi-help"
+        self.folder.mkdir(parents=True)
+        self.chat = dict(uid=uid, member=self.mid, cwd=str(cwd), cid=cid,
+                         verifiedProfile="profile-" + uid, thread="thread-" + uid)
+        self.roster["chats"][cid] = self.chat
+        self.roster["apps"] = {self.mid: dict(version=version)}
+        self.roster.setdefault("people", {})[uid] = {self.mid: "ou_sender"}
+        self.team.s["isolate:" + cid] = dict(name=self.chat["verifiedProfile"], cwd=str(cwd))
+        if room:
+            self.chat["group"] = True
+            self.roster["people"][uid] = dict(group=True, room=room, member=self.mid, binding=version)
+            origin = dict(group=True, person=uid, version=version, chat=room, message="om_first",
+                          groupProof="c" * 64, at=1)
+            origin["from"] = "ou_sender"
+            rid = "msg:" + key(cid, "飞书", origin["message"])
+            self.job = dict(id=rid, via="飞书", origin=origin, request=origin["message"],
+                            thread=self.chat["thread"], cid=cid, status="已提交", requestStartNs=1)
+            self.team.s[request_slot(self.chat)] = rid
+            self.team.s[rid] = self.job
+        self.request.update(scope=Collaboration.scope(self.chat))
+        self.inbox.refresh_at = 0
+        return guard.conversation_space(self.member, uid)
+
+    def test_same_request_tag_has_independent_owner_direct_and_room_spaces(self):
+        names = [self.name]
+        self.send()
+        self.status("ready")
+        for room in (None, "oc_first", "oc_second"):
+            names.append(self.guest(room))
+            self.probe.side_effect = [self.missing] * 3 + [self.present] * 2
+            self.send()
+            self.status("ready")
+        self.assertEqual(len(set(names)), 4)
+        self.assertEqual([call.args[1] for call in self.probe.call_args_list if len(call.args) == 3],
+                         names[1:])
+        self.assertEqual(len(list(self.private.glob("space-request-*"))), 4)
+        self.assertEqual(guard.binding(self.team.s, self.mid), (self.name, 8))
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+
+    def test_invalid_profile_revoked_contact_or_wrong_scope_cannot_create(self):
+        owner_scope = self.request["scope"]
+        self.guest()
+        self.send(scope=owner_scope)
+        self.send(name=self.name)
+        self.send(uid="owner")
+        self.send(space=8)
+        self.roster["revoked"].append(self.chat["cid"])
+        self.send()
+        self.roster["revoked"].clear()
+        self.roster["owners"] = [self.chat["uid"]]
+        self.send()
+        self.roster["owners"].clear()
+        profile = self.team.s["isolate:" + self.chat["cid"]]
+        profile["name"] = "different"
+        self.send()
+        profile["name"] = self.chat["verifiedProfile"]
+        self.roster["people"][self.chat["uid"]].clear()
+        self.send()
+        self.assertFalse(self.reply.exists())
+        self.instance.assert_not_called()
+
+    def test_group_turn_requires_current_room_message_and_fresh_mail(self):
+        self.guest("oc_first")
+        self.job["status"] = "排队"
+        self.send()
+        self.job["status"] = "已提交"
+        self.job["origin"]["chat"] = "oc_wrong"
+        self.send()
+        self.job["origin"]["chat"] = "oc_first"
+        self.job["requestStartNs"] = 2 ** 63
+        self.send()
+        self.job["requestStartNs"] = 1
+        self.roster["apps"][self.mid]["version"] = "rebound"
+        self.send()
+        self.assertFalse(self.reply.exists())
+        self.instance.assert_not_called()
+
+    def test_group_sender_replacement_during_inventory_prevents_creation(self):
+        self.guest("oc_live")
+        def change(*args):
+            self.job["origin"]["from"] = "ou_another"
+            return self.missing
+        self.probe.side_effect = change
+        self.send()
+        self.status("pending")
+        self.assertTrue(all(len(c.args) == 2 for c in self.probe.call_args_list))
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+
+    def test_missing_room_creation_timeout_is_uncertain_only_for_that_room(self):
+        name = self.guest("oc_live")
+        self.probe.side_effect = [self.missing] * 3 + [TimeoutError()]
+        self.send()
+        self.status("uncertain")
+        self.assertTrue((self.private / ("ego-pending-" + guard.digest([self.mid, name]))).exists())
+        self.guest()
+        self.probe.side_effect = None
+        self.send()
+        self.status("ready")
 
     def test_only_mail_triggers_check_and_zero_is_present(self):
         self.inbox.scan()

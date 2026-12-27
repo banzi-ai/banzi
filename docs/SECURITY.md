@@ -14,11 +14,12 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 ## 班友工具和信任范围
 
-- 在真实安装中，班友通过飞书私聊或群内点名就能让牛马打开、读取普通公网 HTTPS 网页，无需登记站点。`sites` 只列已配置的快捷入口。请勿访问本机、内网地址或其他牛马的空间。
-- 同一位牛马的固定 Ego 空间沿用已有登录状态。班友可能读到共用账号可见的数据，群内回复和文件全群可见。请使用专门的工作账号，核对飞书应用可见范围，切勿在聊天中发送登录凭据。
-- 已有的 `banzi_page` 仍只读指定区域。点击、填表、上传、私有 API 和专用读工具仍需管理员登记，并绑定对应的本机 Skill。详见[配置示例和撤销方法](browser.md)。
+- **只接入可信班友和群。** 班长、班友私聊和群聊都采用同一套 Codex 执行设置。每个会话以自己的工作目录为根，使用 `:workspace`、按需请求审批（`on-request`）和自动审核（`auto_review`）。本机运行账号的权限和现有命令规则仍适用。班子不会为此修改全局权限或自动同意所有请求。
+- 各入口均由 Codex 直接运行 `ego-browser`。打开页面、点击、填表和上传无需登记网站。升级后，请重新检查应用可见范围和浏览器中的账号。旧的站点清单和只读区域设置不再限制网页操作。
+- 班长、每位班友和每个群使用各自的工作目录和 Ego 空间。空间分开管理标签页，同一浏览器可能共用登录。**请按班友可能访问本机可读文件、已登录账号中的数据和操作权限来安排接入。** 请使用专门的工作账号，勿在聊天中发送凭据。群内回复和文件全群可见。
+- 专用 API 和只读工具仍使用各自的程序登记与 Skill 绑定。详见[浏览器与本机工具](browser.md)。
 - 从 GitHub、内推包或聊天中导入同名 Skill 不会继承登记。登记的 Python 程序按本机服务权限运行，可能访问账号、修改数据或产生费用。SHA-256 用于核对文件完整性，不能证明程序安全。只登记审查过的文件，限制登记清单、校验文件和程序目录的写入权限。
-- 网页交互授权可能覆盖同一 HTTPS 来源的多个页面。请选择最小范围的账号和站点，避免私人账号。撤销工具不会取消已提交的操作，也不会清除会话中已分享的内容。
+- 撤销专用工具不会关闭浏览器访问、取消已提交的操作或清除会话中已分享的内容。要停止某人使用，请在飞书撤销相应访问并核对群成员。
 - Ego 晚于班子启动时，班子会识别新进程，待稳定后核对空间。不会定时巡检标签页。补建空白空间无法恢复登录和标签，也不会重放任务。
 
 ## Codex 登录与本机确认
@@ -54,11 +55,11 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 群内点名可以读取同群直接引用的文件。未引用时，明确要求处理附件才会从本群最近 30 分钟内最多 50 条消息中匹配。补取最多 3 份、总计 100 MiB，下载预算最多 30 秒。无法核验、已撤回或编辑过的历史附件会跳过。下载后的文件保存在群工作区，撤回飞书消息无法删除已下载的副本。请勿分享凭据。
 
-沿用本机 Codex 登录时，班子为通过隔离校验的班友和群聊在对应牛马目录写入受管的 `.codex/config.toml`，按需在本机 Codex 配置中登记该目录的信任条目。保留用户原有配置，遇到冲突时停止该项接续。撤销时只清理班子生成且未被改动的条目。兼容的桌面端会在侧边栏同步前保存一份受保护的布局备份。
+沿用本机 Codex 登录时，班子为已核验的班友和群聊在对应牛马目录写入受管的 `.codex/config.toml`，按需在本机 Codex 配置中登记该目录的信任条目。保留用户原有配置，遇到冲突时停止该项接续。撤销时只清理班子生成且未被改动的条目。兼容的桌面端会在侧边栏同步前保存一份受保护的布局备份。
 
-群成员共用对话，能看到回复与交付文件，并可在分配给这位牛马的班友权限内使用工具。不同群、不同绑定与私聊隔离，群里不能执行班长管理命令。
+群成员共用对话，能看到回复与交付文件，并可通过点名让牛马执行操作。不同群、不同绑定与私聊分别保存对话，群里不能执行班长管理命令。
 
-班友单聊默认开启，所有者可查看会话记录及摘要。首次启动和升级前请确认应用可见范围，只向可信班友开放，并告知记录的使用范围。**仅在独立安装中**，可在启动前设置 `BANZI_ALLOW_GUESTS=0` 限制为本人使用。原桌面安装沿用原有访问规则。两种模式都应在飞书撤销不再需要的访问。隔离检查失败时班友对话无法启动。共享的技能目录和指定的浏览器网页区域对该成员的班友可见。请勿将凭据写进技能。此版本不适用于互不信任的租户。
+班友单聊默认开启，所有者可查看会话记录及摘要。首次启动和升级前请确认应用可见范围，只向可信班友开放，并告知记录的使用范围。**仅在独立安装中**，可在启动前设置 `BANZI_ALLOW_GUESTS=0` 限制为本人使用。原桌面安装沿用原有访问规则。两种模式都应在飞书撤销不再需要的访问。请勿将凭据写进技能。此版本不适用于互不信任的租户。
 
 ## Reporting
 
@@ -78,11 +79,12 @@ While Banzi runs, it processes requests in the initiating chat's `.banzi-help` d
 
 ## Teammate tools and trust
 
-- In a live installation, teammates can ask an agent by Feishu DM or group mention to open and read public HTTPS pages without registering a site. `sites` lists configured shortcuts only. Keep requests within the agent’s own space and away from local or private network addresses.
-- Each agent’s assigned Ego space keeps its existing sign-in. Teammates may see data available to the shared account. Everyone in a group can see replies and files sent there. Use a dedicated work account, check Feishu app visibility and never send credentials in chat.
-- Existing `banzi_page` settings still provide read-only access to selected sections. Clicks, form entry, uploads, private APIs and dedicated readers still require local registration and assignment of the matching Skill. See [setup and revocation](browser.md).
+- **Connect only trusted teammates and groups.** Owner chats, teammate DMs and groups use the same Codex settings. Each uses its own working directory with `:workspace`, `on-request` approvals and `auto_review`. The local account’s permissions and existing command rules still apply. Banzi does not change global permissions or grant blanket approval.
+- Codex runs `ego-browser` directly in every chat. Opening pages, clicking, filling forms and uploading require no site registration. Recheck Feishu visibility and browser accounts on upgrade. Previous lists of sites and read-only regions no longer limit browser actions.
+- Each agent uses separate working directories and Ego spaces for the owner, each teammate and each group. Spaces separate tabs but can share sign-ins in one browser. **Assume teammates may have access to readable files and the data and actions available to signed-in accounts.** Use dedicated work accounts and keep credentials out of chats. Group replies and files are visible to everyone in the group.
+- Dedicated API and read tools still require local program registration and assignment of the matching Skill. See [browser and local tools](browser.md).
 - Importing a same-name Skill from GitHub, a referral or a chat never transfers a registration. Registered Python providers run with the local service account’s privileges. They may access accounts, change data or incur charges. SHA-256 checks file integrity but cannot establish safety. Review each provider and restrict write access to the registry, pin and program directories.
-- Site access may include multiple pages on the same HTTPS origin. Use narrowly scoped accounts and sites. Avoid personal accounts. Revoking access cannot cancel submitted operations or erase content already shared in chats.
+- Revoking a dedicated tool does not disable browser access, cancel submissions or erase previously shared content. To stop a person's access, revoke it in Feishu and check group membership.
 - When Ego starts later, Banzi detects the new process and checks spaces after it settles. There are no periodic inspections of tabs. Recreating an empty space cannot restore tabs or sign-in and never replays a task.
 
 ## Codex sign-in and local access
@@ -118,8 +120,8 @@ An explicit mention can retrieve an attachment quoted directly in the same group
 
 When using local Codex sign-in, verified teammate and group workspaces receive a managed project `.codex/config.toml` and, if needed, an exact project trust entry in the local Codex configuration. Conflicts stop desktop handoff for that project. Revocation only removes unchanged entries created by Banzi. Compatible desktops have a protected layout backup before sidebar changes.
 
-Everyone in the group can see replies and files, share context, and use assigned teammate tools through explicit mentions. Each bot and group pair has its own chat, separate from DMs and previous app bindings. Group messages never authorize owner management actions.
+Everyone in the group can see replies and files, share context and ask the agent to act through explicit mentions. Each bot and group pair has its own chat, separate from DMs and previous app bindings. Group messages never authorize owner management actions.
 
 You can use the web interface without a Feishu account or a linked app. Standalone setup installs the Feishu SDK and QR code library. If you connect Feishu in China, it handles app registration, identity checks, contacts, messages and files. Review the requested permissions when connecting. Use a separate app for testing and keep only one receiver active per app. New apps receive a public preset image URL from images.weserv.nl backed by imgdb.io. You can override this with your own HTTPS directory. Banzi does not upload local images to a host. Stopping Banzi does not revoke remote permissions or delete remote data.
 
-Teammate access is enabled by default. The owner can review teammates’ chat history and work summaries. Before startup or upgrade, check app visibility and inform participants. Restrict access to trusted users. **Standalone installations only** can set `BANZI_ALLOW_GUESTS=0` before startup for owner-only access. Original desktop installations retain their existing access rules. Revoke unnecessary permissions in Feishu in either case. Teammates require a verified sandbox. Assigned skill folders and shared browser sections are visible to those using the member. Never store credentials there. This preview is unsuitable for mutually untrusted tenants.
+Teammate access is enabled by default. The owner can review teammates’ chat history and work summaries. Before startup or upgrade, check app visibility and inform participants. Restrict access to trusted users. **Standalone installations only** can set `BANZI_ALLOW_GUESTS=0` before startup for owner-only access. Original desktop installations retain their existing access rules. Revoke unnecessary permissions in Feishu in either case. Never store credentials in skills. This preview is unsuitable for mutually untrusted tenants.

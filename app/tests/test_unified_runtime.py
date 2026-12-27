@@ -190,8 +190,9 @@ class InstalledRuntime(unittest.TestCase):
             conn.start()
         args = self.spawn.call_args.args[0]
         env = self.spawn.call_args.kwargs["env"]
-        self.assertEqual(args[1:9], p["args"])
-        self.assertIn("mcp_servers={}", args)
+        self.assertEqual(args[1:4], ["app-server", "--listen", "stdio://"])
+        self.assertNotIn("windows.sandbox", str(args))
+        self.assertNotIn("ego_browser", str(args))
         self.assertNotIn('cli_auth_credentials_store="file"', args)
         self.assertEqual(env["CODEX_HOME"], "fixture")
         self.assertNotIn("BANZI_TEST_SECRET", env)
@@ -627,7 +628,8 @@ class InstalledRuntime(unittest.TestCase):
                              (self.guest / ".agents", "read"), (self.guest / "AGENTS.md", "read"),
                              (self.shared, "read")]:
             entries.append(dict(path=dict(type="path", path=str(path)), access=access))
-        meta = dict(active_permission_profile=dict(id=p["name"]), cwd=chat["cwd"],
+        entries.append(dict(path=dict(type="path", path=str(viz)), access="write"))
+        meta = dict(active_permission_profile=dict(id=":workspace"), cwd=chat["cwd"],
                     approval_policy=native.thread_permissions(chat, True)["approvalPolicy"],
                     approvals_reviewer="auto_review",
                     permission_profile=dict(network="restricted",
@@ -650,6 +652,7 @@ class InstalledRuntime(unittest.TestCase):
         payload = [dict(type="text", text="【飞书】fixture")]
         self.assertEqual(api._enqueue(chat, payload, "client"), ("example", "已入原队列"))
         api.reader.call.assert_called_once()
+        entries[-1]["path"]["path"] = str(viz.resolve())
         save(runtime_workspace_roots=[str(self.guest), str(viz.resolve())])
         self.assertTrue(native.desktop_proof(chat, thread, p))
         save(runtime_workspace_roots=[str(self.guest), str(viz.with_name("another"))])
@@ -675,7 +678,7 @@ class InstalledRuntime(unittest.TestCase):
             thread="thread",
             verifiedProfile=p["name"],
         )
-        api = native.Native(self.guest, True, dict(p, desktopProof="saved"))
+        api = native.Native(self.guest, True, dict(p, desktopProof="workspace:saved"))
         api.reader.read = Mock(return_value={})
         api.reader.call = Mock(
             return_value={
@@ -686,7 +689,7 @@ class InstalledRuntime(unittest.TestCase):
         with patch("native.desktop_proof", return_value="other") as proof:
             with self.assertRaises(native.Busy):
                 api._enqueue(chat, payload, "client")
-            proof.return_value = "saved"
+            proof.return_value = "workspace:saved"
             self.assertEqual(api._enqueue(chat, payload, "client"), ("q", "已入原队列"))
             self.desktop.return_value = False
             with self.assertRaises(native.Busy):
@@ -918,7 +921,7 @@ class InstalledRuntime(unittest.TestCase):
             receipt.changed = True
             extensions.refresh_guest_connectors(team)
             install.assert_called_once_with(team, c)
-            team.guide.assert_called_once_with(member, c)
+            team.guide.assert_called_once_with(member, c, refresh_only=True)
             receipt.changed = False
             extensions.refresh_guest_connectors(team)
             team.guide.assert_called_once()

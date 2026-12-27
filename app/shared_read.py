@@ -153,7 +153,7 @@ def sync_access(team, c):
     if current != g or prior != browser or (receipt and receipt.changed):
         try:
             team.s.put_many({slot: g, webslot: browser})
-            team.guide(m, c)
+            team.guide(m, c, refresh_only=True)
         except BaseException:
             try:
                 team.s.put_many({slot: current, webslot: prior})

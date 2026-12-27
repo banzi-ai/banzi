@@ -6,7 +6,6 @@ import os
 import re
 import subprocess
 import threading
-import tomllib
 import uuid
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -108,23 +107,12 @@ def _model_args(m):
 
 
 def thread_permissions(c, guest):
-    # Automatic review is not an instruction to approve. Shared workspaces
-    # must not be able to elevate out of the verified per-user sandbox.
-    policy = "on-request"
-    if guest:
-        policy = {
-            "granular": dict(
-                sandbox_approval=False,
-                rules=True,
-                skill_approval=False,
-                request_permissions=False,
-                mcp_elicitations=False,
-            )
-        }
+    # A conversation profile identifies the sender and its connectors only.
+    # Start, resume and verify every shell with the same Codex workspace policy.
     return dict(
-        approvalPolicy=policy,
+        approvalPolicy="on-request",
         approvalsReviewer="auto_review",
-        permissions=c["verifiedProfile"] if guest else ":workspace",
+        permissions=":workspace",
         runtimeWorkspaceRoots=[c["cwd"]],
     )
 
@@ -159,67 +147,6 @@ def _codex_child(path, directory):
     if not rel.parts or ".." in rel.parts or path.resolve() != target / rel:
         raise ValueError("Invalid Codex path")
     return target / rel, rel
-
-
-def matches_guest_policy(c, meta, expected):
-    """Check an older thread against its managed isolation profile, not its title."""
-    try:
-        cwd = Path(c["cwd"])
-        profile = c["verifiedProfile"]
-        permission = meta["permission_profile"]
-        fs = permission["file_system"]
-        if (
-            expected["name"] != profile
-            or expected["cwd"] != str(cwd)
-            or profile != "banzi_" + key(str(cwd))[:16]
-            or permission["network"] != "restricted"
-            or fs["type"] != "restricted"
-        ):
-            return False
-        roots = [Path(p.removeprefix("\\\\?\\")) for p in meta["runtime_workspace_roots"]]
-        if len(roots) not in (1, 2) or roots.count(cwd) != 1:
-            return False
-        for path in roots:
-            if path == cwd:
-                if not path.is_absolute() or path.resolve() != path:
-                    return False
-                continue
-            _, rel = _codex_child(path, "visualizations")
-            if (len(rel.parts) != 4 or rel.name != c["thread"]
-                    or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", rel.parent.as_posix())):
-                return False
-        compiled = tomllib.loads(expected["args"][3])["permissions"][profile]["filesystem"]
-        wanted = {k: "deny" if v == "none" else v for k, v in compiled.items()}
-        if (wanted.get(str(cwd)) != "write" or wanted.get(str(cwd/".codex")) != "deny"
-                or wanted.get(str(cwd/".agents")) != "read"
-                or wanted.get(str(cwd/"AGENTS.md")) != "read" or wanted.get(":minimal") != "read"
-                or [k for k,v in wanted.items() if v == "write"] != [str(cwd)]):
-            return False
-        actual = {}
-        shim = False
-        for row in fs["entries"]:
-            ref, access = row["path"], row["access"]
-            if ref == {"type":"special", "value":{"kind":"minimal"}}:
-                name = ":minimal"
-            elif ref.get("type") == "path":
-                path = Path(ref["path"].removeprefix("\\\\?\\"))
-                if not path.is_absolute() or path.resolve() != path:
-                    return False
-                if (access == "read" and path.parent == Path.home()/".codex/tmp/arg0-windows"
-                        and re.fullmatch(r"codex-arg0[a-zA-Z0-9_-]{6}", path.name)):
-                    if shim:
-                        return False
-                    shim = True
-                    continue
-                name = str(path)
-            else:
-                return False
-            if name in actual:
-                return False
-            actual[name] = access
-        return actual == wanted
-    except (KeyError, TypeError, ValueError, IndexError, OSError, AttributeError, RuntimeError):
-        return False
 
 
 def latest_desktop_settings(path):
@@ -264,41 +191,48 @@ def desktop_owner_policy(c, thread, m):
         if not path.name.endswith(c["thread"] + ".jsonl") or not path.is_file():
             return False
         saved = latest_desktop_settings(path)
-        expected = thread_permissions(c, False)
-        policy = saved["permission_profile"]
-        fs = policy["file_system"]
-        if (saved["active_permission_profile"]["id"] != expected["permissions"]
-                or saved["approval_policy"] != expected["approvalPolicy"]
-                or saved["approvals_reviewer"] != expected["approvalsReviewer"]
-                or not same(saved["cwd"], c["cwd"]) or saved["model"] != m["model"]
-                or (m.get("effort") and saved["reasoning_effort"] != m["effort"])
-                or policy["network"] != "restricted" or fs["type"] != "restricted"):
-            return False
-        cwd = Path(c["cwd"])
-        roots = [Path(p.removeprefix("\\\\?\\")) for p in saved["runtime_workspace_roots"]]
-        if roots.count(cwd) != 1 or len(roots) not in (1, 2):
-            return False
-        for root in roots:
-            if root != cwd:
-                _, rel = _codex_child(root, "visualizations")
-                if (len(rel.parts) != 4 or rel.name != c["thread"]
-                        or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", rel.parent.as_posix())):
-                    return False
-        writable = set()
-        for row in fs["entries"]:
-            if row["access"] in ("read", "deny"):
-                continue
-            ref = row["path"]
-            if row["access"] != "write":
-                return False
-            if ref["type"] == "path":
-                writable.add(Path(ref["path"].removeprefix("\\\\?\\")))
-            elif ref not in ({"type":"special","value":{"kind":"slash_tmp"}},
-                             {"type":"special","value":{"kind":"tmpdir"}}):
-                return False
-        return writable == set(roots)
+        return (saved["model"] == m["model"]
+                and (not m.get("effort") or saved["reasoning_effort"] == m["effort"])
+                and _workspace_matches(c, saved))
     except (KeyError, TypeError, ValueError, OSError, AttributeError, RuntimeError):
         return False
+
+
+def _workspace_matches(c, saved):
+    """Validate the saved workspace and the optional per-thread visualization root."""
+    expected = thread_permissions(c, c.get("uid") != "owner")
+    policy = saved["permission_profile"]
+    fs = policy["file_system"]
+    if (saved["active_permission_profile"]["id"] != expected["permissions"]
+            or saved["approval_policy"] != expected["approvalPolicy"]
+            or saved["approvals_reviewer"] != expected["approvalsReviewer"]
+            or not same(saved["cwd"], c["cwd"])
+            or policy["network"] != "restricted" or fs["type"] != "restricted"):
+        return False
+    cwd = Path(c["cwd"])
+    roots = [Path(p.removeprefix("\\\\?\\")) for p in saved["runtime_workspace_roots"]]
+    if (not cwd.is_absolute() or cwd.resolve() != cwd
+            or roots.count(cwd) != 1 or len(roots) not in (1, 2)):
+        return False
+    for root in roots:
+        if root != cwd:
+            _, rel = _codex_child(root, "visualizations")
+            if (len(rel.parts) != 4 or rel.name != c["thread"]
+                    or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", rel.parent.as_posix())):
+                return False
+    writable = set()
+    for row in fs["entries"]:
+        if row["access"] in ("read", "deny"):
+            continue
+        ref = row["path"]
+        if row["access"] != "write":
+            return False
+        if ref["type"] == "path":
+            writable.add(Path(ref["path"].removeprefix("\\\\?\\")))
+        elif ref not in ({"type":"special","value":{"kind":"slash_tmp"}},
+                         {"type":"special","value":{"kind":"tmpdir"}}):
+            return False
+    return writable == set(roots)
 
 
 def desktop_proof(c, t, expected=None):
@@ -322,16 +256,12 @@ def desktop_proof(c, t, expected=None):
         if not meta:
             return
         permission = meta["permission_profile"]
-        if (
-            meta["active_permission_profile"]["id"] != c["verifiedProfile"]
-            or meta["approval_policy"] != thread_permissions(c, True)["approvalPolicy"]
-            or meta["approvals_reviewer"] != "auto_review"
-            or not same(meta["cwd"], c["cwd"])
-            or permission["network"] != "restricted"
-            or (expected is not None and not matches_guest_policy(c, meta, expected))
-        ):
+        if (c["verifiedProfile"] != settings.profile_name(c["cwd"])
+                or (expected is not None and (expected["name"] != c["verifiedProfile"]
+                                               or expected["cwd"] != c["cwd"]))
+                or not _workspace_matches(c, meta)):
             return
-        return key(
+        return "workspace:" + key(
             c["cid"],
             c["thread"],
             c["verifiedProfile"],
@@ -567,44 +497,23 @@ class _Connection:
             args = [exe, "app-server", "--listen", "stdio://"]
             local = None
             if not desktop:
-                from provider_config import active, local_home, scoped_servers
+                from provider_config import active, local_home
 
                 local = local_home(home)
-            if self.guest:
-                from isolation import inline, runtime
+            if self.guest and not desktop and self.profile:
+                from isolation import runtime
 
-                if not self.profile:
-                    raise Rejected(tr("工作环境尚未核验", "Unverified workspace."))
-                # A desktop profile is already installed and verified in the
-                # guest's project. In standalone mode supply the whole table.
-                if desktop:
-                    overrides = self.profile["args"]
-                    tools = self.profile.get("desktopTools", {})
-                else:
-                    from extensions import combined_servers
+                runtime(self.profile, self.root)
+            if self.guest and (not self.profile or self.profile.get("cwd") != str(self.root)
+                               or self.profile.get("name") != settings.profile_name(self.root)):
+                raise Rejected(tr("工作环境尚未核验", "Unverified workspace."))
+            # Never replay CLI overrides or browser grants from a pre-upgrade
+            # chat. Only the verified data connectors belong to the recipient.
+            from isolation import inline
 
-                    overrides, tools = runtime(self.profile, self.root)
-                    tools = scoped_servers(combined_servers(tools, self.profile.get("desktopTools", {})))
-                args = [
-                    exe,
-                    *overrides,
-                    "app-server",
-                    "--listen",
-                    "stdio://",
-                    "-c",
-                    "mcp_servers=" + inline(tools),
-                    "-c",
-                    'web_search="disabled"',
-                    "-c",
-                    "features.memories=false",
-                    "-c",
-                    "features.apps=false",
-                    "-c",
-                    "features.multi_agent=false" if desktop else "agents.enabled=false",
-                    *([] if desktop else ["-c", "features.multi_agent_v2=false"]),
-                    "-c",
-                    "features.plugins=false",
-                ]
+            tools = self._connectors()
+            if tools or (not desktop and local is not None):
+                args.extend(["-c", "mcp_servers=" + inline(tools)])
             if desktop:
                 env = {
                     k: v
@@ -619,47 +528,13 @@ class _Connection:
                 else:
                     args.extend(["-c", 'model_provider="openai"', "-c", "features.hooks=false",
                                  "-c", "notify=[]"])
-                    if self.guest:
-                        args.extend(["-c", "features.skip_host_skill_discovery=true"])
-                    else:
-                        from isolation import inline
-
-                        tools = scoped_servers({})
-                        args.extend(["-c", "mcp_servers=" + inline(tools)])
                 env = {
                     k: v
                     for k, v in os.environ.items()
                     if not k.upper().startswith(("BANZI_", "CODEX_", "OPENAI_"))
                 }
-                if self.guest:
-                    keep = {
-                        "ALLUSERSPROFILE",
-                        "APPDATA",
-                        "COMSPEC",
-                        "HOMEDRIVE",
-                        "HOMEPATH",
-                        "LANG",
-                        "LC_ALL",
-                        "LOCALAPPDATA",
-                        "PATH",
-                        "PATHEXT",
-                        "PROGRAMDATA",
-                        "PROGRAMFILES",
-                        "PROGRAMFILES(X86)",
-                        "PROGRAMW6432",
-                        "SYSTEMDRIVE",
-                        "SYSTEMROOT",
-                        "TEMP",
-                        "TMP",
-                        "TMPDIR",
-                        "USER",
-                        "USERNAME",
-                        "USERPROFILE",
-                        "HOME",
-                        "WINDIR",
-                        "XDG_RUNTIME_DIR",
-                    }
-                    env = {k: v for k, v in env.items() if k.upper() in keep}
+                env = {k: v for k, v in env.items()
+                       if not k.upper().endswith(("_TOKEN", "_SECRET", "_PASSWORD", "_API_KEY"))}
                 env["CODEX_HOME"] = str(local or home)
                 if provider := active():
                     provider.apply(args, env)
@@ -919,35 +794,24 @@ class _Connection:
         ):
             raise Rejected(tr("工作范围不匹配。", "Conversation workspace mismatch."))
 
+    def _connectors(self):
+        from provider_config import scoped_servers
+
+        tools = (self.profile or {}).get("desktopTools", {}) if self.guest else {}
+        tools = {k: v for k, v in tools.items() if k in ("banziapi", "banziread")}
+        return tools if settings.desktop() else scoped_servers(tools)
+
     def config(self, m, c):
         self._scope(c)
         m = session_member(m)
         cfg = {"model_reasoning_effort": m["effort"]} if m["effort"] else {}
         if self.guest:
-            from browser_tool import servers
-            from extensions import combined_servers
-            from provider_config import scoped_servers
-
             if c.get("uid") in (None, "owner") or not c.get("verifiedProfile"):
-                raise Rejected(
-                    tr(
-                        "班友工作环境尚未通过隐私核验",
-                        "Unverified teammate permissions.",
-                    )
-                )
-            tools = (self.profile or {}).get("desktopTools", {})
-            if not settings.desktop():
-                tools = scoped_servers(combined_servers(
-                    servers((self.profile or {}).get("browser")), tools
-                ))
-            cfg.update(
-                {
-                    "memories.use_memories": False,
-                    "memories.generate_memories": False,
-                    "shell_environment_policy.inherit": "core",
-                    "mcp_servers": tools,
-                }
-            )
+                raise Rejected(tr("班友工作环境尚未核验", "Unverified teammate workspace."))
+            cfg.update({"features.memories": False, "memories.use_memories": False, "memories.generate_memories": False})
+        tools = self._connectors()
+        if tools:
+            cfg["mcp_servers"] = tools
         params = dict(cwd=c["cwd"], model=m["model"], config=cfg)
         if self.guest:
             if (
@@ -1005,13 +869,6 @@ class _Connection:
             or not same(roots[0], c["cwd"])
             or not same(r.get("cwd"), c["cwd"])
             or any(not same(p, c["cwd"]) for p in sandbox.get("writableRoots", []))
-            or (
-                self.guest
-                and not (
-                    sandbox.get("excludeTmpdirEnvVar")
-                    and sandbox.get("excludeSlashTmp")
-                )
-            )
         ):
             raise Rejected(tr("权限配置未加载", "Codex permission policy not applied."))
 
@@ -1705,15 +1562,11 @@ class Native:
         if p.get("name") != c.get("verifiedProfile") or not same(self.root, c["cwd"]):
             raise Busy("等待原工作环境可用")
         thread = self.reader.read(c, False)
-        # The base proof includes its exact thread id. A separately registered
-        # thread must pass the entire current guest profile check on every use.
+        # Pre-upgrade pins describe a different policy. Check the live
+        # thread, its identity and every writable root on every handoff.
+        proof = desktop_proof(c, thread, expected=p)
         saved = None if c.get("dialog") else p.get("desktopProof")
-        if saved:
-            if saved != desktop_proof(c, thread):
-                raise Busy("等待原工作环境可用")
-        elif not desktop_proof(c, thread, expected=p):
-            # Re-isolation clears the old pin. Never accept a missing pin on
-            # identity alone: require full equality to the verified policy.
+        if not proof or (saved and saved.startswith("workspace:") and saved != proof):
             raise Busy("等待原工作环境可用")
 
     def queued(self, c, client_id):

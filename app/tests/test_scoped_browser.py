@@ -110,15 +110,12 @@ class BrowserAccess(TestCase):
         )
         return grant["nonce"]
 
-    def test_new_interactive_and_read_only_scopes_are_disjoint(self):
+    def test_legacy_tools_are_disjoint_and_neither_is_registered_in_new_chats(self):
         self.assertTrue(web.available(self.member))
         tools = web.servers(self.profile, self.member)
-        self.assertEqual(set(tools), {"ego_browser"})
-        cfg = tools["ego_browser"]
-        self.assertEqual(cfg["enabled_tools"], ["browser"])
-        self.assertEqual(cfg["args"][-1], self.profile)
+        self.assertEqual(tools, {})
         self.assertTrue(len(self.profile) == len("banzi_") + 20)
-        self.assertNotIn(self.url, str(cfg))
+        # Exercise the offline compatibility protocol without exposing it to Codex.
         msg = dict(id=1, method="tools/list")
         listing = browser_tool.respond(self.profile, msg)
         self.assertEqual(
@@ -133,18 +130,20 @@ class BrowserAccess(TestCase):
             browser_tool.servers(pages)["ego_browser"]["enabled_tools"], ["banzi_page"]
         )
         self.register(api=True)
-        self.assertEqual(
-            set(web.servers(self.profile, self.member)), {"ego_browser", "banziapi"}
-        )
+        tools = web.servers(self.profile, self.member)
+        self.assertEqual(set(tools), {"banziapi"})
+        self.assertEqual(tools["banziapi"]["enabled_tools"], ["skill_api"])
+        self.assertEqual(tools["banziapi"]["args"][-1], self.profile)
+        self.assertNotIn(self.url, str(tools))
         self.policy = None
         self.register(api=True)
-        self.assertEqual(set(web.servers(self.profile, self.member)), {"ego_browser", "banziapi"})
+        self.assertEqual(set(web.servers(self.profile, self.member)), {"banziapi"})
         self.assertEqual(web.direct(self.profile, self.save(), "browser", dict(action="sites"))["sites"], [])
         self.visit.assert_not_called()
 
     def test_no_rule_no_implicit_authority(self):
         def ordinary(member):
-            self.assertEqual(set(web.servers(self.profile, member)), {"ego_browser"})
+            self.assertEqual(web.servers(self.profile, member), {})
             self.assertEqual(web.business_sites(member), [])
 
         self.pin.unlink()

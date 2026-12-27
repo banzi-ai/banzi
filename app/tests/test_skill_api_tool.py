@@ -210,7 +210,10 @@ class SkillClient(TestCase):
             return tomllib.loads(raw.decode())
 
         output = config(servers)
-        self.assertFalse(output["permissions"][self.profile]["network"]["enabled"])
+        self.assertEqual(output["default_permissions"], ":workspace")
+        self.assertNotIn("permissions", output)
+        self.assertEqual(set(output["mcp_servers"]), {"banziapi"})
+        self.assertNotIn("mcp_servers", config({}))
         self.assertEqual(
             output["mcp_servers"]["banziapi"], dict(servers["banziapi"], enabled=True)
         )

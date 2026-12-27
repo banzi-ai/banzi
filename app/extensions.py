@@ -60,7 +60,6 @@ def approved_servers():
         raise Rejected("Only existing desktop projects use a persisted config")
     return {
         "banziread": ("metric_tool.py", _adapter("metric_tool").NAMES),
-        "ego_browser": ("browser_tool.py", ["browser"]),
         "banziapi": ("skill_api_tool.py", ["skill_api"]),
     }
 
@@ -83,7 +82,7 @@ def sync_access(team, c):
 
 
 def browser_enabled(team):
-    """Only the installed service can register its built-in browser helper."""
+    """The installed service manages the recipient identity for Skill data connectors."""
     if (not settings.is_guest_enabled() or getattr(team, "mockapi", None)
             or getattr(team, "demo", False)):
         return False
@@ -129,26 +128,12 @@ def serve_skill(team, bridge, profile, nonce, op, args):
 
 
 def guest_servers(team, c):
-    if c["uid"] == "owner" or not browser_enabled(team):
+    if c["uid"] == "owner" or not enabled(team):
         return {}
-    registered = browser_registration(team, c)
-    if not enabled(team):
-        # A browser grant is not a Skill API or read-provider grant.
-        return {name: tool for name, tool in registered.items() if name == "ego_browser"}
     return {
         **_adapter("shared_read").registration(team, c),
-        **registered,
+        **browser_registration(team, c),
     }
-
-
-def combined_servers(pages, registered):
-    """Both tools can coexist. Never silently replace an existing shared reader."""
-    if "ego_browser" in registered and "ego_browser" in pages:
-        pages = dict(pages)
-        pages["banzi_shared_page"] = pages.pop("ego_browser")
-    if registered.keys() & pages.keys():
-        raise Rejected("Conflicting guest tools")
-    return {**pages, **registered}
 
 
 def sync_local_guest(team, c):
@@ -191,8 +176,8 @@ def sync_local_guest(team, c):
                 shared = [GUIDES / "banzi-common", *(
                     Path(path).parent for path in member["business"].values()
                 )]
-                fs, pages = isolation.local_policy(saved, cwd, shared, member)
-                servers = combined_servers(pages, guest_servers(team, chat))
+                fs = isolation.local_policy(saved, cwd, shared, member)
+                servers = guest_servers(team, chat)
                 guest_config.install_local(cwd, home, name, fs, servers)
             except Exception:
                 # A stale profile must not retain an obsolete skill or connector.
@@ -236,7 +221,7 @@ def refresh_guest_connectors(team):
                 receipt = refresh_tools(team, c)
                 if receipt and receipt.changed:
                     try:
-                        team.guide(member, c)
+                        team.guide(member, c, refresh_only=True)
                     except Exception:
                         receipt.rollback()
                         raise
@@ -246,8 +231,8 @@ def refresh_guest_connectors(team):
 
 
 def desktop_profile(team, m, c):
-    from isolation import profile, test
-    from team import BASE, atomic, ATTACHMENT_PYTHON
+    from isolation import profile
+    from team import BASE, ATTACHMENT_PYTHON
 
     cwd = Path(c["cwd"])
     skills = [
@@ -264,29 +249,31 @@ def desktop_profile(team, m, c):
     if not team.mockapi:
         from guest_config import install
 
-        sentinel = team.s.root / "隔离检查"
-        if not sentinel.is_file():
-            atomic(sentinel, "sample")
-        test(p, sentinel, BASE / "skills/banzi-common/SKILL.md")
         install(
             p, servers={**reader.registration(team, c), **browser_registration(team, c)}
         )
     return p
 
 
-def instructions(team, c):
+def connector_instructions(team, c):
     if not browser_enabled(team):
         return []
     result = []
     if c["uid"] != "owner":
         servers = guest_servers(team, c)
-        for key, service in (("shared_read", "banziread"), ("scoped_browser", "ego_browser")):
-            if service in servers:
-                result.append(_adapter(key).HELP)
+        if "banziread" in servers:
+            result.append(_adapter("shared_read").HELP)
         if "banziapi" in servers:
             from skill_api_tool import HELP
 
             result.append(HELP)
+    return result
+
+
+def instructions(team, c):
+    if not browser_enabled(team):
+        return []
+    result = []
     rule = BASE / "desktop-rules.txt"
     if settings.desktop() and rule.is_file() and rule.resolve() == rule and rule.stat().st_nlink == 1:
         result.append(rule.read_text("utf-8-sig").strip())

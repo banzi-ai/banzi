@@ -81,14 +81,11 @@ class DesktopResume(unittest.TestCase):
             self.assertNotIn(b"private-program", path.read_bytes())
             self.assertEqual(cfg["mcp_servers"], {"personal": {"enabled": False}})
             self.assertFalse(cfg["features"]["hooks"])
-            self.assertTrue(cfg["features"]["skip_host_skill_discovery"])
-            profile = self.records["isolate:" + c["cid"]]
-            cli = tomllib.loads("\n".join(profile["args"][1::2]))
-            self.assertEqual(cfg["default_permissions"], c["verifiedProfile"])
-            self.assertEqual(cfg["permissions"], cli["permissions"])
-            policy = cfg["permissions"][c["verifiedProfile"]]
-            self.assertFalse(policy["network"]["enabled"])
-            self.assertEqual(policy["filesystem"][str(self.skill / ".local-api")], "none")
+            self.assertNotIn("skip_host_skill_discovery", cfg["features"])
+            self.assertEqual(cfg["default_permissions"], ":workspace")
+            self.assertNotIn("permissions", cfg)
+            self.assertNotIn("windows", cfg)
+            self.assertNotIn("shell_environment_policy", cfg)
             self.assertEqual(cfg["approval_policy"], native.thread_permissions(c, True)["approvalPolicy"])
             with patch("guest_config._replace", side_effect=AssertionError("duplicate write")):
                 self.assertTrue(extensions.sync_local_guest(self.t, dict(c)))
@@ -105,6 +102,29 @@ class DesktopResume(unittest.TestCase):
         self.assertFalse(extensions.sync_local_guest(self.t, group))
         self.assertFalse(two.exists())
         self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_upgrade_managed_dm_and_group_keeps_identity_without_legacy_browser(self):
+        for group in (False, True):
+            c, path = self.make(group=group)
+            saved = self.records["isolate:" + c["cid"]]
+            saved["args"] = isolation._legacy_args(saved)
+            del saved["files"]
+            saved["browser"] = {"root": str(self.root), "hashes": {"old": "old"}}
+            original = dict(c)
+            raw = ('default_permissions = "' + c["verifiedProfile"] + '"\n'
+                   '[windows]\nsandbox = "mxc"\n'
+                   '[mcp_servers.ego_browser]\ncommand = "old"\n').encode()
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(guest_config._LOCAL + guest_config._digest(raw).encode() + b"\n" + raw)
+            self.assertTrue(extensions.sync_local_guest(self.t, c))
+            self.assertEqual(c, original)
+            config = tomllib.loads(path.read_text("utf8"))
+            self.assertEqual(config["default_permissions"], ":workspace")
+            self.assertEqual(config["approval_policy"], "on-request")
+            self.assertNotIn("ego_browser", config["mcp_servers"])
+            self.assertNotIn("windows", config)
+            with patch("guest_config._replace", side_effect=AssertionError("replayed migration")):
+                self.assertTrue(extensions.sync_local_guest(self.t, c))
 
     def test_manual_settings_foreign_home_and_conflicting_grants_stay_untouched(self):
         c, path = self.make()
@@ -135,9 +155,8 @@ class DesktopResume(unittest.TestCase):
         self.assertFalse(path.exists())
         self.records[key] = isolation.profile(Path(c["cwd"]), [team.GUIDES / "banzi-common"])
         self.assertTrue(extensions.sync_local_guest(self.t, c))
-        self.assertNotIn(str(self.skill), tomllib.loads(path.read_text("utf8"))[
-            "permissions"][c["verifiedProfile"]]["filesystem"])
-        self.records[key]["args"] += ["-c", "features.hooks=true"]
+        self.assertNotIn(str(self.skill), path.read_text("utf8"))
+        self.records[key]["args"] = ["-c", "features.hooks=true"]
         self.assertFalse(extensions.sync_local_guest(self.t, c))
         self.assertFalse(path.exists())
         self.assertEqual(self.config.read_bytes(), self.original)
@@ -147,15 +166,11 @@ class DesktopResume(unittest.TestCase):
         self.config.write_bytes(self.original + b'\n[mcp_servers.ego_browser]\ncommand="other"')
         profile = c["verifiedProfile"]
         self.records["isolate:" + c["cid"]]["desktopTools"] = {"rogue": {}}
-        approved = pages.servers(profile)
-        with patch.object(extensions, "guest_servers", return_value=approved):
-            self.assertTrue(extensions.sync_local_guest(self.t, c))
+        self.assertTrue(extensions.sync_local_guest(self.t, c))
         tools = tomllib.loads(path.read_text("utf8"))["mcp_servers"]
         self.assertEqual(tools, {
-            "ego_browser": {"enabled": False}, "personal": {"enabled": False},
-            "banzi_ego_browser": approved["ego_browser"]})
-        self.assertEqual(tools["banzi_ego_browser"]["args"][-1], profile)
-        approved["ego_browser"]["args"][0:1] = ["-c", "invalid"]
+            "ego_browser": {"enabled": False}, "personal": {"enabled": False}})
+        approved = pages.servers(profile)
         with patch.object(extensions, "guest_servers", return_value=approved):
             self.assertFalse(extensions.sync_local_guest(self.t, c))
         self.assertFalse(path.exists())
@@ -252,7 +267,7 @@ class Isolation(Fixture):
             self.assertNotIn("secret-value", text)
         self.assertIsNone(native.guest_diagnostic("unrelated"))
 
-    def test_guest_receives_complete_named_profile_and_only_approved_mcp(self):
+    def test_guest_receives_owner_workspace_and_no_browser_wrapper(self):
         with (
             patch.dict(os.environ, CODEX_HOME=str(self.home), PRIVATE_TOKEN="no"),
             patch("native.subprocess.Popen") as process,
@@ -268,21 +283,13 @@ class Isolation(Fixture):
         cfg = tomllib.loads(
             "\n".join(args[i + 1] for i, s in enumerate(args) if s == "-c")
         )
-        self.assertEqual(cfg["default_permissions"], self.p["name"])
-        policy = cfg["permissions"][cfg["default_permissions"]]
-        self.assertFalse(policy["network"]["enabled"])
-        self.assertEqual(policy["filesystem"][str(self.cwd)], "write")
-        self.assertEqual(policy["filesystem"][str(self.shared)], "read")
-        self.assertEqual(policy["filesystem"][str(self.cwd / ".codex")], "none")
-        self.assertEqual(policy["filesystem"][str(self.cwd / "guidance")], "read")
-        self.assertEqual(list(cfg["mcp_servers"]), ["ego_browser"])
-        self.assertEqual(
-            cfg["mcp_servers"]["ego_browser"]["enabled_tools"], ["banzi_page"]
-        )
+        self.assertNotIn("default_permissions", cfg)
+        self.assertNotIn("windows", cfg)
+        self.assertNotIn("mcp_servers", cfg)
         self.assertNotIn(self.record["url"], str(args))
         thread = self.api.config(self.member, self.chat)
-        self.assertEqual(thread["permissions"], self.p["name"])
-        self.assertEqual(thread["config"]["mcp_servers"], cfg["mcp_servers"])
+        self.assertEqual(thread["permissions"], ":workspace")
+        self.assertNotIn("mcp_servers", thread["config"])
         self.assertEqual(thread["runtimeWorkspaceRoots"], [str(self.cwd)])
 
     def test_stale_cli_options_paths_and_profiles_rejected(self):
@@ -524,7 +531,7 @@ class Collaboration(Fixture):
         self.resume = dict(
             thread=self.pre, cwd=self.c["cwd"], approvalsReviewer="auto_review",
             approvalPolicy=native.thread_permissions(self.c, guest)["approvalPolicy"],
-            activePermissionProfile=dict(id=self.c.get("verifiedProfile", ":workspace")),
+            activePermissionProfile=dict(id=":workspace"),
             runtimeWorkspaceRoots=[self.c["cwd"]],
             sandbox=dict(type="workspaceWrite", networkAccess=False,
                          writableRoots=[self.c["cwd"]], excludeTmpdirEnvVar=guest,
@@ -1066,10 +1073,10 @@ class Collaboration(Fixture):
 class Browser(Fixture):
     def setUp(self):
         super().setUp()
-        self.scope = self.p["browser"]
+        self.scope = pages.grant(self.cwd, [self.shared], self.member)
 
     def test_only_granted_member_skills(self):
-        self.assertEqual(self.p["pages"], ["brief.daily"])
+        self.assertNotIn("pages", self.p)
         self.assertEqual(json.loads(pages.fetch(self.scope, {})), ["brief.daily"])
         self.assertFalse(pages.grant(self.cwd, [], self.member))
         self.assertFalse(
@@ -1080,7 +1087,7 @@ class Browser(Fixture):
         )
         self.file.write_text("broken", "utf8")
         self.assertFalse(
-            isolation.profile(self.cwd, [self.shared], member=self.member)["browser"]
+            pages.grant(self.cwd, [self.shared], self.member)
         )
 
     def test_real_stdio_helper_lists_only_granted_names_without_browser(self):

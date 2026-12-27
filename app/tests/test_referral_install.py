@@ -79,8 +79,7 @@ class ReferralInstall(unittest.TestCase):
         self.t.save(state)
         with patch("browser_tool.pages", return_value={}) as pages:
             guest = self.t.chat(state, member, uid)
-            if not desktop:
-                pages.assert_called_once_with(self.root, ["brief"])
+            pages.assert_not_called()
         profile = self.t.s.get("isolate:" + guest["cid"])
         if desktop:
             _, _, permission = guest_config._validated(profile)
@@ -109,7 +108,7 @@ class ReferralInstall(unittest.TestCase):
     def test_desktop_member_directory_and_guest_profile(self):
         self.check_member(True)
 
-    def test_community_member_directory_and_browser_grant(self):
+    def test_community_member_directory_without_browser_registration(self):
         self.check_member(False)
 
     def test_revalidation_and_whole_selection_preflight(self):

@@ -1,4 +1,4 @@
-"""Expose a verified guest's exact named profile to desktop Codex.
+"""Migrate managed chat projects to the same workspace policy as the owner.
 
 Only the project's private config owns the profile and scoped tools.
 The user config is append-only, and only for a missing exact project trust entry.
@@ -73,14 +73,17 @@ def _validated(profile):
     _directory(cwd)
     name = 'banzi_' + _digest(_quote((str(cwd),)).encode())[:16]
     _check(profile['name'] == name)
-    args = profile['args']
     prefix = 'permissions.' + name
-    _check(len(args) == 8 and args[::2] == ['-c'] * 4 and args[1] == 'windows.sandbox="mxc"'
-           and args[3].startswith(prefix + '.filesystem={')
-           and args[5] == prefix + '.network.enabled=false'
-           and args[7] == 'default_permissions="' + name + '"')
-    obj = _toml(args[3].encode())
-    fs = obj['permissions'][name]['filesystem']
+    if 'args' in profile:
+        # Validate only for migration. Never pass saved arguments to Codex.
+        args = profile['args']
+        _check(len(args) == 8 and args[::2] == ['-c'] * 4 and args[1] == 'windows.sandbox="mxc"'
+               and args[3].startswith(prefix + '.filesystem={')
+               and args[5] == prefix + '.network.enabled=false'
+               and args[7] == 'default_permissions="' + name + '"')
+        fs = _toml(args[3].encode())['permissions'][name]['filesystem']
+    else:
+        fs = profile.get('files')
     _check(isinstance(fs, dict))
     required = {':minimal':'read', str(cwd):'write', str(cwd/'AGENTS.md'):'read',
                 str(cwd/'.codex'):'none', str(cwd/'.agents'):'read'}
@@ -94,7 +97,8 @@ def _validated(profile):
     # Only accept the exact serialization produced by isolation.profile.
     _check(not any("'" in k for k in fs))
     inline = '{' + ','.join("'" + k + "'='" + v + "'" for k, v in fs.items()) + '}'
-    _check(args[3] == prefix + '.filesystem=' + inline)
+    if 'args' in profile:
+        _check(args[3] == prefix + '.filesystem=' + inline)
     return cwd, name, inline
 
 
@@ -118,22 +122,24 @@ def _trust(raw, cfg, cwd):
     return result
 
 
+def _managed(body, name):
+    # Older releases used the chat id as a named sandbox. Preserve the
+    # project identity check when migrating and on every subsequent write.
+    policy = _toml(body).get('default_permissions')
+    return policy == name or (policy == ':workspace' and body.splitlines()[1:2] == [
+        b'# chat = ' + name.encode()])
+
+
 def _project_config(name, inline, user, servers):
     inherited = user.get('mcp_servers', {})
     _check(isinstance(inherited, dict) and all(isinstance(s, dict) for s in inherited.values()))
     _check(isinstance(user.get('permissions', {}), dict) and name not in user.get('permissions', {}))
     parts = [
-        'default_permissions = ' + _quote(name),
+        'default_permissions = ":workspace"',
+        '# chat = ' + name,
         'approvals_reviewer = "auto_review"',
-        'approval_policy = {granular={sandbox_approval=false,rules=true,skill_approval=false,request_permissions=false,mcp_elicitations=false}}',
-        'web_search = "disabled"',
-        '[windows]', 'sandbox = "mxc"',
+        'approval_policy = "on-request"',
         '[memories]', 'use_memories = false', 'generate_memories = false',
-        '[shell_environment_policy]', 'inherit = "core"',
-        '[features]', 'apps = false', 'plugins = false', 'memories = false',
-        'multi_agent = false', 'multi_agent_v2 = false',
-        '[agents]', 'enabled = false',
-        '[permissions.' + name + ']', 'filesystem = ' + inline, 'network.enabled = false',
     ]
     for key in sorted(inherited):
         parts += ['[mcp_servers.' + _quote(key) + ']', 'enabled = false']
@@ -151,7 +157,7 @@ def _project_config(name, inline, user, servers):
             expected = dict(command=str(python), args=['-I','-S','-B','-X','utf8',str(script),name],
                             cwd=str(BASE), tool_timeout_sec=desktop_tool_seconds(server), enabled_tools=tools)
             # Approve only these exact scoped tools, never the whole server.
-            automatic = {'ego_browser': 'browser', 'banziapi': 'skill_api'}.get(server)
+            automatic = {'banziapi': 'skill_api'}.get(server)
             if automatic:
                 _check(tools == [automatic])
                 expected['tools'] = {automatic: {'approval_mode': 'approve'}}
@@ -162,7 +168,7 @@ def _project_config(name, inline, user, servers):
             if automatic:
                 parts.append('tools.' + automatic + '.approval_mode = "approve"')
     body = ('\n'.join(parts) + '\n').encode()
-    _check(_toml(body)['default_permissions'] == name)
+    _check(_managed(body, name))
     return _TAG + _digest(body).encode() + b'\n' + body
 
 
@@ -240,7 +246,7 @@ def install(profile, home=None, servers=None):
             if old is not None:
                 header, _, body = old.partition(b'\n')
                 _check(header == _TAG + _digest(body).encode()
-                       and _toml(body).get('default_permissions') == name)
+                       and _managed(body, name))
         global_file = home / 'config.toml'
         previous = _read(global_file)
         raw = previous or b''
@@ -283,7 +289,7 @@ def _local_paths(cwd, home, name):
     if old is not None:
         header, _, body = old.partition(b'\n')
         _check(header == _LOCAL + _digest(body).encode()
-               and _toml(body).get('default_permissions') == name)
+               and _managed(body, name))
     return file, old, home / 'config.toml'
 
 
@@ -320,7 +326,6 @@ def _local_trust(raw, cwd, name, enable):
 
 def _local_tool(tool, name):
     """Accept only the bundled isolated Python connectors and disabled entries."""
-    from browser_tool import TOOL
 
     if tool == {'enabled': False}:
         return
@@ -330,13 +335,10 @@ def _local_tool(tool, name):
            and isinstance(args, list) and len(args) >= 2)
     helper = Path(args[-2])
     _check(helper.parent == BASE
-           and helper.name in ('browser_tool.py', 'metric_tool.py', 'skill_api_tool.py'))
+           and helper.name in ('metric_tool.py', 'skill_api_tool.py'))
     _regular(helper)
-    page = helper.name == 'browser_tool.py' and tool['enabled_tools'] == [TOOL]
-    _check(args[:-2] == ['-I', *(['-S'] if page or sys.platform != 'darwin' else []),
-                         '-B', '-X', 'utf8'])
-    _check((page and re.fullmatch('[a-zA-Z0-9+/]+=*', args[-1]))
-           or (not page and args[-1] == name))
+    _check(args[:-2] == ['-I', *(['-S'] if sys.platform != 'darwin' else []),
+                         '-B', '-X', 'utf8'] and args[-1] == name)
 
 
 def _local_config(cwd, name, fs, servers):
@@ -347,27 +349,20 @@ def _local_config(cwd, name, fs, servers):
            and all(v in ('none', 'read') for k, v in fs.items() if k != str(cwd)))
     # No provider, token, notification command, or inherited personal tool is copied.
     parts = [
-        'default_permissions = ' + _quote(name),
+        'default_permissions = ":workspace"',
+        '# chat = ' + name,
         'approvals_reviewer = "auto_review"',
-        'approval_policy = {granular={sandbox_approval=false,rules=true,skill_approval=false,request_permissions=false,mcp_elicitations=false}}',
-        'web_search = "disabled"', 'notify = []',
+        'approval_policy = "on-request"',
+        'notify = []', '[features]', 'hooks = false',
         '[memories]', 'use_memories = false', 'generate_memories = false',
-        '[shell_environment_policy]', 'inherit = "core"',
-        '[features]', 'apps = false', 'plugins = false', 'memories = false',
-        'hooks = false', 'skip_host_skill_discovery = true', 'multi_agent_v2 = false',
-        '[agents]', 'enabled = false',
-        '[permissions.' + name + ']', 'filesystem = ' + inline(fs), 'network.enabled = false',
     ]
-    if os.name == 'nt':
-        parts += ['[windows]', 'sandbox = "mxc"']
     for key, tool in sorted(servers.items()):
         parts.append('[mcp_servers.' + _quote(key) + ']')
         _local_tool(tool, name)
         parts += [k + ' = ' + inline(v) for k, v in tool.items()]
     body = ('\n'.join(parts) + '\n').encode()
     parsed = _toml(body)
-    _check(parsed.get('mcp_servers', {}) == servers and parsed['permissions'] == {
-        name: dict(filesystem=fs, network=dict(enabled=False))})
+    _check(parsed.get('mcp_servers', {}) == servers and _managed(body, name))
     return _LOCAL + _digest(body).encode() + b'\n' + body
 
 

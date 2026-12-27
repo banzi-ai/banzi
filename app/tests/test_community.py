@@ -281,14 +281,9 @@ class CommunityTest(TestCase):
             self.assertTrue(project_links()["feedback"].endswith("/issues/new/choose"))
 
     def test_isolation_args(self):
-        args = profile(Path(self.chat["cwd"]), [BASE / "skills/brief"])["args"]
-        import tomllib
-
-        parsed = tomllib.loads("\n".join(x for x in args if "=" in x))
-        self.assertIs(
-            parsed["permissions"][parsed["default_permissions"]]["network"]["enabled"],
-            False,
-        )
+        saved = profile(Path(self.chat["cwd"]), [BASE / "skills/brief"])
+        self.assertNotIn("args", saved)
+        self.assertEqual(saved["files"][self.chat["cwd"]], "write")
         with self.assertRaises(Rejected):
             profile(Path(self.chat["cwd"]), [self.root])
 

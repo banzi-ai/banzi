@@ -132,10 +132,15 @@ class ProviderTests(unittest.TestCase):
                 self.assertNotIn("private-fixture", str(cmd))
                 cfg = tomllib.loads(next(x for x in cmd if x.startswith("mcp_servers=")))
                 self.assertEqual(cfg["mcp_servers"]["personal"], {"enabled": False})
+                if not conn.guest:
+                    owner_command, owner_env = cmd, child["env"]
+                else:
+                    self.assertEqual(cmd, owner_command)
+                    self.assertEqual(child["env"], owner_env)
                 if conn.guest:
-                    self.assertIn("features.memories=false", cmd)
-                    self.assertIn("features.skip_host_skill_discovery=true", cmd)
-                    self.assertIn('default_permissions="' + conn.profile["name"] + '"', cmd)
+                    self.assertNotIn("features.memories=false", cmd)
+                    self.assertNotIn("features.skip_host_skill_discovery=true", cmd)
+                    self.assertNotIn("default_permissions", str(cmd))
 
         for mode in ("setup", "run", "setup"):
             probe, login = self.start(mode, on_serve=check)

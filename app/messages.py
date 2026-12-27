@@ -383,7 +383,7 @@ class Collaboration:
         self.finished = {}
         self.directories = {}
         self.steering = set()
-        self.owner_guides = set()
+        self.refreshed_guides = set()
         self.updates = help_updates.FollowUps(self)
 
     @staticmethod
@@ -612,17 +612,21 @@ class Collaboration:
             with self.s.lock:
                 self.steering.discard(folder)
 
+    def _refresh_guide(self, c, folder):
+        # A live update also needs to migrate DMs and rooms. Keep owner-only
+        # steering entirely separate from updates to generated instructions.
+        if folder in self.refreshed_guides:
+            return
+        try:
+            with self.s.lock:
+                t = self.team.get()
+                if self.enabled(t, c):
+                    self.team._refresh_help_guide(c, c["uid"] == "owner", t["members"][c["member"]])
+                    self.refreshed_guides.add(folder)
+        except (OSError, Rejected, UnicodeError, RuntimeError):
+            pass
+
     def _scan_steers(self, c, folder):
-        # The new generation owns this helper, even on a host originally
-        # started before the owner shortcut existed. Preserve custom lines.
-        if folder not in self.owner_guides:
-            self.owner_guides.add(folder)
-            try:
-                with self.s.lock:
-                    if self.enabled(self.team.get(), c):
-                        self.team._refresh_help_guide(c, True)
-            except (OSError, Rejected, UnicodeError, RuntimeError):
-                pass
         if folder in self.steering:
             return
         requests = []
@@ -652,6 +656,7 @@ class Collaboration:
                 continue
             try:
                 folder = self.directory(c)
+                self._refresh_guide(c, folder)
                 directory = dict(scope=self.scope(c), members=[
                     dict(name=m["name"], role=m["role"]) for m in self.roster(t, c)
                 ])

@@ -270,8 +270,26 @@ def probe(cli, name, expected=None):
     return row
 
 
+def conversation_space(member, uid):
+    """Stable full name for an owner, a direct contact or a room."""
+    require(isinstance(member, dict) and isinstance(uid, str))
+    if uid == "owner":
+        name = member.get("spaceName")
+        require(isinstance(name, str) and (PERSONAL.fullmatch(name) or COMMUNITY.fullmatch(name)))
+        return name
+    mid = member.get("id")
+    require(isinstance(mid, str) and re.fullmatch(r"[a-f0-9]{32}|deputy", mid) and HEX.fullmatch(uid))
+    # A room already has its own UID. No caller, member or room display
+    # name enters the label, even after a rename or a change of sender.
+    token = digest(["conversation-space-v1", mid, uid])
+    return f"Banzi · Chat-{token[:16]} · {token[16:28]}"
+
+
 def binding(store, mid):
-    team = store.get("team")
+    return _registered(store, store.get("team"), mid)
+
+
+def _registered(store, team, mid):
     member = team["members"][mid]
     name = member["spaceName"]
     require(
@@ -295,6 +313,29 @@ def binding(store, mid):
     return name, member["space"]
 
 
+def _target(store, mid, uid):
+    team = store.get("team")
+    registered = _registered(store, team, mid)
+    name = conversation_space(team["members"][mid], uid)
+    if uid == "owner":
+        return name, registered, None
+    cid = uid + ":" + mid
+    chat = team["chats"].get(cid)
+    require(
+        settings.is_guest_enabled() and chat and chat.get("cid") == cid and chat.get("member") == mid
+        and chat.get("uid") == uid and chat.get("thread")
+        and chat.get("verifiedProfile") and uid in team.get("people", {})
+        and cid not in team["revoked"] and uid not in team.get("owners", ())
+    )
+    # An exact match must never allow a conversation to take over a
+    # registered member space, even if that space is currently missing.
+    stem, suffix = name.rsplit(" · ", 1)
+    for other in team["members"].values():
+        label = str(other.get("spaceName", "")).casefold()
+        require(not label.endswith(" · " + suffix) and not label.startswith(stem.casefold() + " · "))
+    return name, registered, (chat["thread"], chat["verifiedProfile"], chat.get("project"))
+
+
 def record(path, text):
     with path.open("x", encoding="ascii") as stream:
         stream.write(text)
@@ -303,7 +344,7 @@ def record(path, text):
 
 
 def ensure_space(
-    store, mid, *, authorize, expected_name=None, stop=None, enroll_only=False
+    store, mid, *, authorize, expected_name=None, stop=None, enroll_only=False, uid="owner"
 ):
     """Accept identity from the current roster, never a caller-supplied name or ID."""
     require(not os.environ.get("BANZI_TEST_CODEX_OFFLINE"))
@@ -312,11 +353,11 @@ def ensure_space(
 
         def check():
             require(stop is None or not stop.is_set())
-            authorize()
-            return binding(store, mid)
+            require(callable(authorize) and authorize() is not False)
+            return _target(store, mid, uid)
 
         initial = check()
-        name, _ = initial
+        name, (registered, _), _thread = initial
         require(expected_name is None or name == expected_name)
         live = instance(store)
         key, _, cli, started = live
@@ -330,8 +371,15 @@ def ensure_space(
             if not settings.desktop():
                 require(file_ok(pin).read_text("ascii") == key)
 
-        if not settings.desktop() and pin.exists():
-            pinned()
+        if not settings.desktop():
+            if not pin.exists() and uid != "owner":
+                # Only a live, registered member binding can enroll a legacy
+                # installation. A derived name cannot vouch for the instance.
+                require(probe(cli, registered)["state"] == "present")
+                verify()
+                record(pin, key)
+            if pin.exists():
+                pinned()
         first = probe(cli, name)
         if first["state"] == "present":
             verify()
@@ -447,7 +495,9 @@ def shared(store, scope, record_hash):
         current = grant(cwd, profile["shared"], team["members"][mid])
         require(current == scope and record_hash in current["hashes"].values())
 
-    return ensure_space(store, mid, authorize=authorize, expected_name=scope["name"])
+    # A stale page grant may still contain the owner's name. It cannot
+    # authorize recovery of that space on behalf of a different conversation.
+    return ensure_space(store, mid, uid=uid, authorize=authorize, expected_name=scope["name"])
 
 
 def startup(team, stop, gate=None):

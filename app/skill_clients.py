@@ -26,7 +26,7 @@ def operations(skill):
     if not installed_skills.has(skill, "sites.json"):
         return {}
     return {
-        "sites": "查询此技能可用的业务网站。网页由 Codex 用 ego_browser 直连固定 Ego 空间。"
+        "sites": "查询此技能的网站快捷入口。由 Codex 直接运行 ego-browser nodejs，在本会话专属空间操作网页。"
     }
 
 

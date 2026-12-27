@@ -1,4 +1,4 @@
-"""Service-owned, on-demand recovery for an owner's registered Ego space.
+"""Service-owned, on-demand recovery for a conversation's own Ego space.
 
 Each workspace has one fixed mailbox. There is no command, path, browser ID,
 name or URL in a request. The same binding guard serves startup and guests.
@@ -12,6 +12,7 @@ import time
 import space_guard as guard
 from messages import Collaboration
 from space_guard import require
+from team import connector_context, connector_member, recipient_id, request_slot
 
 REQUEST = re.compile(r"space-request-([A-Za-z0-9_-]{12,48})\.json")
 MAX_AGE = 120
@@ -40,7 +41,6 @@ class Inbox:
         self.refresh_at = 0
 
     def _folder(self, chat):
-        require(chat["uid"] == "owner")
         folder = self.team.check_path(chat) / ".banzi-help"
         require(folder.is_dir() and folder.resolve(strict=True) == folder)
         return folder
@@ -52,7 +52,32 @@ class Inbox:
         require(Collaboration.enabled(roster, chat) and chat["cid"] == cid)
         require(self._folder(chat) == path.parent and Collaboration.scope(chat) == scope)
         require(_stamp(guard.file_ok(path)) == stamp)
-        return chat["member"]
+        uid, mid = chat["uid"], chat["member"]
+        if uid == "owner":
+            return mid, uid, None
+
+        # The mailbox is shared by turns in this conversation. Check the
+        # current binding on each pass, never a sender supplied in a file.
+        store = self.team.s
+        profile = store.get("isolate:" + cid)
+        require(profile and profile.get("name") == chat["verifiedProfile"]
+                and profile.get("cwd") == chat["cwd"] and uid not in roster.get("owners", ()))
+        origin = connector_member(roster, chat, read_only=True)
+        source = roster["chats"][uid + ":" + origin]
+        version = roster["apps"][origin]["version"]
+        recipient = recipient_id(roster, source)
+        require(version and recipient and Collaboration.enabled(roster, source))
+        identity = [origin, version, recipient]
+        if source.get("group") or source != chat:
+            # Validate the running mention (or its verified collaboration).
+            # Old mail may not attach itself to a later speaker's request.
+            rid = store.get(request_slot(source))
+            job = store.get(rid) if rid else None
+            require(job and 0 < job.get("requestStartNs", 0) <= stamp[0])
+            context = connector_context(store, roster, chat, read_only=True)
+            require(store.get(request_slot(source)) == rid)
+            identity.extend([rid, context])
+        return mid, uid, guard.digest(identity)
 
     def _handle(self, cid, path, stamp, tag):
         folder = path.parent
@@ -61,10 +86,11 @@ class Inbox:
         require(isinstance(request, dict) and set(request) == {"scope", "id"})
         scope = request["scope"]
         require(request["id"] == tag)
-        mid = self._verify(cid, path, stamp, scope)
+        identity = self._verify(cid, path, stamp, scope)
+        mid, uid, _ = identity
 
         def authorize():
-            require(self._verify(cid, path, stamp, scope) == mid)
+            require(self._verify(cid, path, stamp, scope) == identity)
             require(_read(path) == request)
 
         def reply(status):
@@ -94,14 +120,14 @@ class Inbox:
         authorize()
         guard.record(marker, "1")
         try:
-            name, _ = guard.binding(self.team.s, mid)
+            name = guard.conversation_space(self.team.s.get("team")["members"][mid], uid)
         except Exception:
             reply("failed")
             return
         reply("pending")
         try:
             guard.ensure_space(
-                self.team.s, mid, authorize=authorize, expected_name=name, stop=self.stop
+                self.team.s, mid, uid=uid, authorize=authorize, expected_name=name, stop=self.stop
             )
         except Exception:
             pending = private / ("ego-pending-" + guard.digest([mid, name]))
@@ -141,7 +167,7 @@ class Inbox:
             folders = {}
             for cid, chat in roster.get("chats", {}).items():
                 try:
-                    if chat.get("uid") == "owner" and Collaboration.enabled(roster, chat):
+                    if Collaboration.enabled(roster, chat):
                         folders[cid] = self._folder(chat)
                 except Exception:
                     continue

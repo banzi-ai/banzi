@@ -206,7 +206,7 @@ class Protocol(DataRoot):
         return dict(
             thread=thread,
             cwd=chat["cwd"],
-            activePermissionProfile=dict(id=chat.get("verifiedProfile", ":workspace")),
+            activePermissionProfile=dict(id=":workspace"),
             approvalsReviewer="auto_review",
             approvalPolicy=native.thread_permissions(chat, guest)["approvalPolicy"],
             runtimeWorkspaceRoots=[chat["cwd"]],
@@ -287,7 +287,7 @@ class Protocol(DataRoot):
         )
         with self.assertRaises(native.Rejected):
             self.local.config(self.member, c)
-        self.assertEqual(guest.config(self.member, c)["permissions"], "restricted")
+        self.assertEqual(guest.config(self.member, c)["permissions"], ":workspace")
         with self.assertRaises(native.Rejected):
             guest.config(self.member, dict(c, verifiedProfile="other"))
         reply = self.response(c, True)
@@ -298,7 +298,7 @@ class Protocol(DataRoot):
             dict(activePermissionProfile=dict(id="wrong")),
             dict(runtimeWorkspaceRoots=[str(self.root)]),
             dict(sandbox=dict(reply["sandbox"], networkAccess=True)),
-            dict(sandbox=dict(reply["sandbox"], excludeSlashTmp=False)),
+            dict(sandbox=dict(reply["sandbox"], writableRoots=[str(self.root)])),
         ):
             with self.assertRaises(native.Rejected):
                 guest.verify(dict(reply, **override), c)
