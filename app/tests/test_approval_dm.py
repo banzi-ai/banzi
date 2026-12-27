@@ -154,10 +154,14 @@ class ApprovalDM(TestCase):
         self.b.status["deputy"] = dict(state="已连接")
         other.call.return_value = dict(state="飞书已接受", receipt="om_gate")
         self.chat = t["chats"][self.f.cid]
-        self.req["params"]["threadId"] = self.chat["thread"]
+        # The request runs in the guest's workspace. An unrelated owner's
+        # long temporary path must not be passed as the guest's command cwd.
+        self.req["params"].update(threadId=self.chat["thread"], cwd=self.chat["cwd"])
         reply = self.offer(mid="deputy", via=other)
         self.pipe.call.assert_not_called()
         self.assertIn("Helper", other.call.call_args.kwargs["text"])
+        self.assertIn("[当前工作区]", other.call.call_args.kwargs["text"])
+        self.assertNotIn(self.f.uid, other.call.call_args.kwargs["text"])
         self.b.receive("deputy", t["apps"]["deputy"], reply)
         self.assertEqual(self.calls, [dict(decision="accept")])
 
