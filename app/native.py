@@ -34,6 +34,10 @@ class OtherWriter(Busy):
     pass
 
 
+class SteerDeclined(Busy):
+    """Explicit steer rejection with the same turn still running."""
+
+
 class GuidePending(Rejected):
     # The helper's stdout may contain an unexpected error or input data.
     # Persist only known, non-sensitive diagnostic codes.
@@ -293,6 +297,34 @@ def in_progress(turn):
         and turn["completedAt"] is None
         and not turn.get("error")
     )
+
+
+def _idle_history(turns):
+    """Check the full, oldest-first thread/read history without dropping any items."""
+    if not isinstance(turns, list):
+        return False
+    seen = set()
+    for row in reversed(turns):
+        if not isinstance(row, dict):
+            return False
+        tid, status, end = row.get("id"), row.get("status"), row.get("completedAt")
+        if (not isinstance(tid, str) or not tid.strip() or tid in seen
+                or status not in ("completed", "interrupted", "failed")):
+            return False
+        # An undated interruption can survive a later committed turn. The
+        # newest turn must itself have a confirmed end before this exception.
+        if not (seen and status == "interrupted" and end is None):
+            if type(end) is not int or end <= 0:
+                return False
+        seen.add(tid)
+    return True
+
+
+def _history_signature(turns):
+    return [(row["id"], row["status"], row.get("completedAt"),
+             [key(i["type"], i.get("clientId") or i.get("id"), i.get("content"),
+                  i.get("text"), i.get("phase")) for i in row["items"]
+              if i["type"] in ("userMessage", "agentMessage")]) for row in turns]
 
 
 def find_turn(turns, b):
@@ -1330,7 +1362,7 @@ class _Connection:
             if not active:
                 break
             if active == previous:
-                raise Busy()
+                raise SteerDeclined(active)
             self.turn = active
             try:
                 o = self.call("turn/steer", expectedTurnId=active, **opts)
@@ -1890,6 +1922,7 @@ class Native:
         saved = None if c.get("dialog") or c.get("continuedFrom") else p.get("desktopProof")
         if not proof or (saved and saved.startswith("workspace:") and saved != proof):
             raise Busy("等待原工作环境可用")
+        return proof
 
     def _queue_target(self, c):
         uid, mid = c.get("uid"), c.get("member")
@@ -1907,7 +1940,7 @@ class Native:
                     or str(self.root) != c["cwd"]):
                 raise Busy("等待原工作环境可用")
         # read checks the original thread, project and working directory.
-        self._queue_proof(c, self.reader.read(c, False))
+        return self._queue_proof(c, self.reader.read(c, False))
 
     def queued(self, c, client_id):
         self._queue_target(c)
@@ -1937,7 +1970,7 @@ class Native:
                 return
             thread = self.reader.read(c)
             if ((thread["status"] or {}).get("type") not in ("idle", "notLoaded")
-                    or any(in_progress(row) for row in thread["turns"])
+                    or not _idle_history(thread["turns"])
                     or find_turn(thread["turns"], dict(client=client))):
                 return
             api = self._connect()
@@ -1963,6 +1996,81 @@ class Native:
                     threading.Thread(target=self._watch, args=(dict(c), api), daemon=True).start()
                 else:
                     api.close()
+
+    def _continuation_source(self, m, c, tid, client, turn_id, *, own=False):
+        """Check the pinned source under its gate. Never resume its desktop writer."""
+        writer = self._live_writer(tid)
+        if (self._collaboration_target(m, c, client) != tid
+                or (writer and (not own or writer.resumed != tid or writer.turn != turn_id
+                                or writer.collaboration or writer.pending_client))
+                or not isinstance(turn_id, str) or not turn_id.strip()):
+            raise Busy()
+        proof = self._queue_target(c)
+        thread = self.reader.read(c)
+        if settings.desktop() and not self.guest and not desktop_handoff_policy(c, thread, m):
+            raise Busy()
+        turns = thread.get("turns")
+        if (thread.get("attachedToThreadId") or not isinstance(turns, list) or not turns
+                or not _idle_history(turns[:-1])
+                or any(not isinstance(t, dict) or not isinstance(t.get("items"), list) for t in turns)
+                or turns[-1].get("id") != turn_id or any(t["id"] == turn_id for t in turns[:-1])
+                or find_turn(turns, dict(client=client))):
+            raise Busy()
+        state = (thread.get("status") or {}).get("type")
+        last = turns[-1]
+        if (state in ("active", "notLoaded") and last.get("status") in ("inProgress", "interrupted")
+                and in_progress(last) and last.get("completedAt") is None and not last.get("error")):
+            return thread, True, proof
+        if state in ("idle", "notLoaded") and _idle_history(turns):
+            return thread, False, proof
+        raise Busy()
+
+    def _continuation_queue(self, tid):
+        # One complete page only. A cursor cannot prove uniqueness or emptiness.
+        page = self.reader.call("thread/queue/list", threadId=tid, limit=2, cursor=None)
+        if (not isinstance(page, dict) or not isinstance(page.get("data"), list)
+                or page.get("nextCursor") not in (None, "")):
+            raise Busy()
+        return page["data"]
+
+    def take_queued(self, m, c, queue_id, client, expected, turn_id) -> bool:
+        """Withdraw one still-pending channel request. Never replay an uncertain delete."""
+        tid = self._collaboration_target(m, c, client)
+        if (not isinstance(queue_id, str) or not queue_id.strip()
+                or not isinstance(expected, list) or not expected
+                or any(not isinstance(x, dict) or x.get("type") != "text"
+                       or not isinstance(x.get("text"), str)
+                       or not x["text"].startswith(("【飞书】", "【web】")) for x in expected)
+                or (self.guest and not _feishu_text(expected))):
+            raise Rejected()
+        with self._gate(tid), self.reader.history_process():
+            try:
+                _, active, proof = self._continuation_source(m, c, tid, client, turn_id)
+                queue = self._continuation_queue(tid)
+                if (not active or len(queue) != 1 or not isinstance(queue[0], dict)
+                        or queue[0].get("id") != queue_id or queue[0].get("clientUserMessageId") != client
+                        or queue[0].get("input") != expected or self._desktop_turn(c) != turn_id):
+                    return False
+            except Busy:
+                return False
+            try:
+                receipt = self.reader.call("thread/queue/delete", threadId=tid, queuedSubmissionId=queue_id)
+                if (not isinstance(receipt, dict)
+                        or receipt.get("threadId", tid) != tid
+                        or receipt.get("queuedSubmissionId", queue_id) != queue_id
+                        or receipt.get("clientUserMessageId", client) != client
+                        or type(receipt.get("deleted")) is not bool):
+                    raise ValueError()
+                if receipt["deleted"] is False:
+                    return False
+                if self._continuation_queue(tid):
+                    raise Busy()
+                _, _, current = self._continuation_source(m, c, tid, client, turn_id)
+                if current != proof:
+                    raise Busy()
+                return True
+            except Exception as exc:
+                raise Unknown("Unconfirmed queue withdrawal") from exc
 
     def desktop_steer(self, c, title, queue_id, client_id, turn_id, expected):
         # An independent app-server cannot turn/steer a desktop-owned turn.
@@ -2135,6 +2243,61 @@ class Native:
                 writer._input_client = client_id
                 return turn_id, "插话"
 
+    def start_continuation(self, m, c, client, turn_id, *, own=False):
+        """Create once after a verified withdrawal. No original input is submitted."""
+        from dialogs import continued_name
+
+        tid = self._collaboration_target(m, c, client)
+        with self._gate(tid), self.reader.history_process(), closing(self._connect()) as api:
+            source, _, proof = self._continuation_source(m, c, tid, client, turn_id, own=own)
+            if self._continuation_queue(tid):
+                raise Busy()
+            # A running turn never enters the successor. If it finished during
+            # withdrawal, don't copy its work into the independent conversation.
+            history = _history_signature(source["turns"][:-1])
+            args = api.config(m, c)
+            try:
+                # Forking before the first turn also yields an empty chat,
+                # preserving the verified project from the very first read.
+                reply = api.call("thread/fork", threadId=tid, beforeTurnId=turn_id,
+                                 ephemeral=False, deferGoalContinuation=True, **args)
+                api.verify(reply, c)
+                child = reply["thread"]
+                new = child["id"]
+                parent = tid
+                if (not isinstance(new, str) or not new.strip() or new == tid
+                        or not same(child["cwd"], c["cwd"]) or child.get("attachedToThreadId")
+                        or child.get("forkedFromId") != parent
+                        or child.get("projectId") != source.get("projectId")):
+                    raise Rejected()
+                target = dict(c, thread=new)
+
+                def check_child():
+                    copy = api.read(target)
+                    api._require_idle(target, copy)
+                    if (copy.get("forkedFromId") != parent or copy.get("attachedToThreadId")
+                            or copy.get("projectId") != source.get("projectId")
+                            or not _idle_history(copy["turns"]) or find_turn(copy["turns"], dict(client=client))
+                            or _history_signature(copy["turns"]) != history):
+                        raise Rejected()
+                    return copy
+
+                check_child()
+                title = continued_name(m["name"], new)
+                api.call("thread/name/set", threadId=new, name=title)
+                if check_child().get("name") != title:
+                    raise Rejected()
+                latest, _, current = self._continuation_source(m, c, tid, client, turn_id, own=own)
+                if (current != proof or self._continuation_queue(tid)
+                        or latest.get("projectId") != source.get("projectId")
+                        or _history_signature(latest["turns"][:-1]) != history):
+                    raise Rejected()
+                return new
+            except Exception as exc:
+                # Even a late validation failure can leave an existing child.
+                # The dispatcher must not try another creation or submit input.
+                raise Unknown("Unconfirmed continuation") from exc
+
     def fork_idle(self, m, c, client_id):
         """Continue a verified idle desktop lock. No business input is sent here."""
         from dialogs import continued_name
@@ -2144,16 +2307,11 @@ class Native:
             thread = api.read(chat)
             api._require_idle(chat, thread)
             turns = thread["turns"]
-            if (not isinstance(turns, list) or any(
-                    not row.get("id") or row["status"] not in ("completed", "interrupted", "failed")
-                    or in_progress(row) or not row.get("completedAt") for row in turns)):
+            if not _idle_history(turns):
                 raise Busy()
             if find_turn(turns, {"client": client_id}):
                 raise Unknown()
-            return thread, [(row["id"], row["status"], row["completedAt"],
-                             [key(i["type"], i.get("clientId") or i.get("id"), i.get("content"),
-                                  i.get("text"), i.get("phase")) for i in row["items"]
-                              if i["type"] in ("userMessage", "agentMessage")]) for row in turns]
+            return thread, _history_signature(turns)
 
         with self._gate(tid):
             if self._live_writer(tid):

@@ -142,6 +142,37 @@ async function groupAccess(who,j){
  }
  return channel===ch&&channel===verifiedChannel?status:denied;
 }
+function ordinaryText(row){
+ const data=JSON.parse(row.body.content);
+ if(row.msg_type==='text')return data?.text;
+ // A pasted sentence can arrive as a rich post with two representations.
+ // Validate both, but render only the preferred one. Never turn a mention,
+ // attachment or hidden link destination into ordinary discussion.
+ if(row.msg_type!=='post'||!data||typeof data!=='object')return;
+ const bodies=[data,...Object.keys(data).filter(k=>/^[a-z]{2,3}_[a-z]{2,4}$/i.test(k)).map(k=>data[k])];
+ let plain;
+ for(const body of bodies){
+  if(!body||body.files?.length||body.title!=null&&typeof body.title!=='string')return;
+  for(const lines of [body.content_v2,body.content]){
+   if(lines==null)continue;
+   if(!Array.isArray(lines))return;
+   const parts=[body.title||''];
+   for(const line of lines){
+    if(!Array.isArray(line))return;
+    let text='';
+    for(const part of line){
+     if(!['text','a','md'].includes(part?.tag)||typeof part.text!=='string')return;
+     text+=part.text;
+    }
+    parts.push(text);
+   }
+   const rendered=parts.join('\n').trim();
+   if(/@_(?:user_\d+|all)\b|<at\b|!\[[^\]\r\n]*\]\(/i.test(rendered))return;
+   if(rendered&&!plain)plain=rendered;
+  }
+ }
+ return plain;
+}
 async function groupBackground(j,parent){
  const start=Math.max(0,j.at-30*60*1000);
  const params={container_id_type:'chat',container_id:j.chat,start_time:String(Math.floor(start/1000)),
@@ -155,25 +186,32 @@ async function groupBackground(j,parent){
   const seen=new Set(),context=[];
   let remaining=3200;
   const rows=result.data.items.slice(0,50).sort((a,b)=>Number(b?.create_time)-Number(a?.create_time));
+  // Check adjacency before filtering. A file, another mention or a tied
+  // timestamp must not make an older post look like part of the same request.
+  const before=rows.filter(r=>r?.chat_id===j.chat&&r.message_id!==j.message&&Number(r.create_time)<=j.at);
+  const previous=before[0];
   for(const row of rows){
    const at=Number(row?.create_time),sender=row?.sender;
    if(!Number.isSafeInteger(at)||at<=0||at<start||at>=j.at||row.chat_id!==j.chat
       ||(row.chat_type!=null&&row.chat_type!=='group')||row.message_id===j.message
       ||row.message_id===parent||row.message_id===j.groupQuote?.message
       ||typeof row.message_id!=='string'||!/^om_[\w-]+$/.test(row.message_id)||seen.has(row.message_id)
-      ||row.deleted!==false||row.msg_type!=='text'||typeof row.body?.content!=='string'
+      ||row.deleted!==false||!['text','post'].includes(row.msg_type)||typeof row.body?.content!=='string'
       ||sender?.sender_type!=='user'||sender.id_type!=='open_id'||!/^ou_[\w-]+$/.test(sender.id)
       ||(row.mentions!=null&&(!Array.isArray(row.mentions)||row.mentions.length)))continue;
    if(row.updated!==false&&!(row.updated===true&&Number(row.update_time)>=at&&Number(row.update_time)<j.at))continue;
    let raw;
-   try{raw=JSON.parse(row.body.content)?.text}catch{continue}
+   try{raw=ordinaryText(row)}catch{continue}
    if(typeof raw!=='string'||/@_(?:user_\d+|all)\b|<at\b/i.test(raw))continue;
-   const chars=Array.from(raw.trim()).slice(0,Math.min(400,remaining));
+   const full=Array.from(raw.trim()),chars=full.slice(0,Math.min(400,remaining));
    if(!chars.length)continue;
    seen.add(row.message_id);
    const name=typeof sender.sender_name==='string'?sender.sender_name.trim():'';
    const speaker=/(?:ou|on|om|oc|cli)_[\w-]+/.test(name)?'':Array.from(name).slice(0,40).join('');
-   context.push({at,speaker,text:chars.join('')});
+   const entry={at,speaker,text:chars.join('')};
+   if(row===previous&&sender.id===j.from&&chars.length===full.length
+      &&(!before[1]||Number(before[1].create_time)<at))entry.previousBySender=true;
+   context.push(entry);
    remaining-=chars.length;
    if(!remaining||context.length===12)break;
   }

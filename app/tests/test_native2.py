@@ -1980,6 +1980,302 @@ class ChannelContinuation(Fixture):
                 self.assertEqual(self.c["thread"], "thread")
                 self.writer.close.assert_called_once()
 
+    def desktop_queue(self, guest=False):
+        from copy import deepcopy
+
+        self.target(guest)
+        self.running = dict(id="live", status="interrupted", completedAt=None, items=[])
+        self.child.update(turns=deepcopy(self.old["turns"]), status=dict(type="idle"))
+        self.old["turns"].append(self.running)
+        self.original = [dict(type="text", text="【飞书】photo\n附件原件 img.png", text_elements=[])]
+        self.item = dict(id="queued", clientUserMessageId="fresh", input=deepcopy(self.original))
+        self.page = dict(data=[self.item], nextCursor=None)
+        self.after_delete = None
+
+        def reader(method, **params):
+            self.assertEqual(params["threadId"], "thread")
+            self.calls.append((method, "thread"))
+            if method == "thread/read":
+                return dict(thread=deepcopy(self.old))
+            if method == "thread/turns/list":
+                return dict(data=[deepcopy(self.running)])
+            if method == "thread/queue/list":
+                return deepcopy(self.page)
+            if method == "thread/queue/delete":
+                self.assertEqual(params, dict(threadId="thread", queuedSubmissionId="queued"))
+                self.page["data"] = []
+                if self.after_delete:
+                    return self.after_delete()
+                return dict(deleted=True)
+            self.fail(method)
+
+        def writer(method, **params):
+            if method in ("thread/fork", "thread/start"):
+                self.calls.append((method, "thread"))
+                self.assertNotIn("input", params)
+                self.assertEqual(params["cwd"], self.c["cwd"])
+                self.assertEqual(params["permissions"], ":workspace")
+                if method == "thread/fork":
+                    self.assertEqual(params["threadId"], "thread")
+                    self.assertEqual(params["beforeTurnId"], "live")
+                    self.assertNotIn("lastTurnId", params)
+                    self.assertTrue(params["deferGoalContinuation"])
+                else:
+                    self.assertNotIn("threadId", params)
+                    self.assertFalse(params["allowProviderModelFallback"])
+                return deepcopy(self.receipt)
+            if method == "thread/name/set":
+                self.child["name"] = params["name"]
+            return self.rpc(method, **params)
+
+        self.client.reader.call = Mock(side_effect=reader)
+        self.writer.call = Mock(side_effect=writer)
+
+    def take(self):
+        return self.client.take_queued(self.member, self.c, "queued", "fresh", self.original, "live")
+
+    def continuation(self):
+        return self.client.start_continuation(self.member, self.c, "fresh", "live")
+
+    def test_withdraw_one_matching_item_and_copy_only_committed_history(self):
+        for kind in ("owner", "group", "dm"):
+            with self.subTest(kind=kind):
+                self.desktop_queue(guest=kind != "owner")
+                self.c["group"] = kind == "group"
+                if kind == "owner":
+                    self.running["status"] = "inProgress"
+                    self.old["status"]["type"] = "active"
+                self.assertIs(self.take(), True)
+                self.assertIs(self.take(), False)
+                self.assertEqual(self.continuation(), "child")
+                self.assertEqual(self.calls.count(("thread/queue/delete", "thread")), 1)
+                self.assertEqual(self.calls.count(("thread/fork", "thread")), 1)
+                self.assertEqual(self.calls.count(("thread/read", "child")), 2)
+                self.assertTrue(self.child["name"].endswith("child"))
+                self.assertEqual(self.c["thread"], "thread")
+                self.client._enqueue.assert_not_called()
+
+    def test_queue_withdrawal_rejects_mismatches_and_uncertain_ownership(self):
+        for case in ("writer", "wrong-profile", "text", "web", "other-client", "other-id", "duplicate",
+                     "cursor", "consumed", "other-turn", "ended", "changed-header", "wrong-cwd"):
+            with self.subTest(case=case):
+                self.desktop_queue(guest=True)
+                if case == "writer":
+                    self.client.writers["thread"] = Mock()
+                if case == "wrong-profile":
+                    self.c["verifiedProfile"] = "other"
+                if case == "text":
+                    self.item["input"][0]["text"] += "!"
+                if case == "web":
+                    self.item["input"][0]["text"] = self.original[0]["text"] = "【web】photo"
+                if case == "other-client":
+                    self.item["clientUserMessageId"] = "other"
+                if case == "other-id":
+                    self.item["id"] = "other"
+                if case == "duplicate":
+                    self.page["data"].append(dict(self.item, id="another"))
+                if case == "cursor":
+                    self.page["nextCursor"] = "more"
+                if case == "consumed":
+                    self.old["turns"][0]["items"][0]["clientId"] = "fresh"
+                if case == "other-turn":
+                    self.running["id"] = "different"
+                if case == "ended":
+                    self.running.update(status="completed", completedAt=20)
+                if case == "changed-header":
+                    self.running = dict(self.running, id="new")
+                if case == "wrong-cwd":
+                    self.old["cwd"] = str(self.root)
+                if case in ("wrong-profile", "web", "wrong-cwd"):
+                    with self.assertRaises(native.Rejected):
+                        self.take()
+                else:
+                    self.assertIs(self.take(), False)
+                self.assertNotIn(("thread/queue/delete", "thread"), self.calls)
+                self.client._connect.assert_not_called()
+
+    def test_uncertain_withdrawal_never_reports_success_or_retries(self):
+        for case in ("lost", "false", "missing", "mismatch", "truthy", "queue", "consumed", "profile"):
+            with self.subTest(case=case):
+                self.desktop_queue(guest=True)
+
+                def after_delete():
+                    if case == "lost":
+                        raise native.Unknown()
+                    if case == "false":
+                        return dict(deleted=False)
+                    if case == "missing":
+                        return {}
+                    if case == "mismatch":
+                        return dict(deleted=True, queuedSubmissionId="other")
+                    if case == "truthy":
+                        return dict(deleted=1)
+                    if case == "queue":
+                        self.page["data"].append(self.item)
+                    if case == "consumed":
+                        self.running["items"].append(dict(type="userMessage", clientId="fresh"))
+                    if case == "profile":
+                        self.c["verifiedProfile"] = "changed"
+                    return dict(deleted=True)
+
+                self.after_delete = after_delete
+                if case == "false":
+                    self.assertIs(self.take(), False)
+                else:
+                    with self.assertRaises(native.Unknown):
+                        self.take()
+                self.assertEqual(self.calls.count(("thread/queue/delete", "thread")), 1)
+                self.client._connect.assert_not_called()
+
+    def test_preceding_history_only_even_for_first_turn_or_completion_race(self):
+        for finished in (False, True):
+            with self.subTest(finished=finished):
+                self.desktop_queue()
+                self.page["data"] = []
+                if finished:
+                    self.running.update(status="completed", completedAt=11)
+                else:
+                    self.old["turns"] = [self.running]
+                    self.child.update(turns=[])
+                self.assertEqual(self.continuation(), "child")
+                self.assertEqual(self.calls.count(("thread/fork", "thread")), 1)
+                self.assertNotIn(("thread/start", "thread"), self.calls)
+
+    def test_desktop_withdrawal_rechecks_owner_policy_and_guest_proof(self):
+        for guest in (False, True):
+            for change in ("before", "after", "never"):
+                with self.subTest(guest=guest, change=change):
+                    self.desktop_queue(guest=guest)
+                    self.c["project"] = "visible"
+                    good = "workspace:verified" if guest else True
+                    values = [None if change == "before" else good,
+                              ("workspace:different" if guest else False) if change == "after" else good]
+                    check = "native.desktop_proof" if guest else "native.desktop_handoff_policy"
+                    with patch.object(settings, "desktop", return_value=True), patch(check, side_effect=values):
+                        if guest:
+                            self.c["verifiedProfile"] = settings.profile_name(self.c["cwd"])
+                            self.client.profile = dict(self.p, name=self.c["verifiedProfile"])
+                        if change == "after":
+                            with self.assertRaises(native.Unknown):
+                                self.take()
+                        else:
+                            self.assertIs(self.take(), change == "never")
+                    self.assertEqual(self.calls.count(("thread/queue/delete", "thread")), int(change != "before"))
+
+    def test_unconfirmed_creation_cannot_fall_back_to_another_successor(self):
+        for first in (True, False):
+            with self.subTest(first=first):
+                self.desktop_queue()
+                self.page["data"] = []
+                if first:
+                    self.old["turns"] = [self.running]
+                self.writer.call.side_effect = native.Unknown()
+                with self.assertRaises(native.Unknown):
+                    self.continuation()
+                self.assertEqual(self.writer.call.call_count, 1)
+                self.assertEqual(self.writer.call.call_args.args, ("thread/fork",))
+                self.client._enqueue.assert_not_called()
+
+    def test_continuation_rechecks_before_and_after_creation_without_replaying(self):
+        for case in ("queued", "client", "wrong-source", "parent", "same-id", "project", "profile",
+                     "history", "active", "child-queue", "lost-name", "name", "source-changed"):
+            with self.subTest(case=case):
+                self.desktop_queue()
+                if case != "queued":
+                    self.page["data"] = []
+                if case == "client":
+                    self.running["items"].append(dict(type="userMessage", clientId="fresh"))
+                if case == "wrong-source":
+                    self.running["id"] = "other"
+                if case == "parent":
+                    self.child["forkedFromId"] = "other"
+                if case == "same-id":
+                    self.child["id"] = "thread"
+                if case == "project":
+                    self.child["projectId"] = "other"
+                if case == "profile":
+                    self.receipt["activePermissionProfile"]["id"] = "other"
+                if case == "history":
+                    self.child["turns"][0]["items"][1]["text"] += "!"
+                if case == "active":
+                    self.child["turns"].append(self.running)
+
+                def change(method, tid, result):
+                    if method == "thread/queue/list" and case == "child-queue":
+                        result["data"] = [self.item]
+                    if method == "thread/name/set":
+                        if case == "lost-name":
+                            raise native.Unknown()
+                        if case == "name":
+                            self.child["name"] = "other"
+                        if case == "source-changed":
+                            self.running["items"].append(dict(type="userMessage", clientId="fresh"))
+
+                self.step = change
+                before = case in ("queued", "client", "wrong-source")
+                with self.assertRaises(native.Busy if before else native.Unknown):
+                    self.continuation()
+                self.assertEqual(self.calls.count(("thread/fork", "thread")), 0 if before else 1)
+                self.assertNotIn(("thread/start", "thread"), self.calls)
+                self.client._enqueue.assert_not_called()
+
+    def test_committed_turn_supersedes_undated_interruptions_for_idle_fork(self):
+        for status in ("completed", "failed", "interrupted"):
+            with self.subTest(status=status):
+                self.target()
+                self.old["turns"][0]["status"] = status
+                self.old["turns"][:0] = [
+                    dict(id="old", status="interrupted", items=[]),
+                    dict(id="later", status="interrupted", completedAt=None, items=[]),
+                ]
+                self.assertEqual(self.fork(), "child")
+                self.assertEqual(self.calls.count(("thread/fork", "thread")), 1)
+
+    def test_superseded_interruptions_still_detect_delivered_input(self):
+        data = [dict(type="text", text="【飞书】hello")]
+        item = dict(id="q", clientUserMessageId="fresh", input=data)
+        args = self.member, self.c, "q", "fresh", data
+        self.client.reader.rows = Mock(return_value=[item])
+        self.client.reader.read = Mock(return_value=self.old)
+        self.writer.resume = Mock()
+        message = dict(type="userMessage", clientId="fresh", content=data)
+        self.old["turns"].insert(0, dict(id="old", status="interrupted", completedAt=None, items=[message]))
+        with patch("native.threading.Thread"):
+            self.client.resume_queued(*args)
+            self.client._connect.assert_not_called()
+            with self.assertRaises(native.Unknown):
+                self.fork()
+            self.assertNotIn(("thread/fork", "thread"), self.calls)
+            message["clientId"] = "other"
+            self.client.resume_queued(*args)
+            self.client.resume_queued(*args)
+        self.writer.resume.assert_called_once_with(self.member, self.c)
+        self.client._enqueue.assert_not_called()
+
+    def test_unconfirmed_history_blocks_both_idle_recovery_paths(self):
+        for index, changes in (
+            (0, dict(status="inProgress")), (0, dict(status="unknown")),
+            (0, dict(status="completed")), (0, dict(status="failed")),
+            (0, dict(id="previous")), (0, dict(completedAt=0)),
+            (-1, dict(status="interrupted", completedAt=None)),
+            (-1, dict(status="completed", completedAt=None)),
+            (-1, dict(status="failed", completedAt=None)),
+            (-1, dict(status="inProgress")), (-1, dict(status="unknown")),
+        ):
+            with self.subTest(index=index, changes=changes):
+                self.target()
+                self.old["turns"].insert(0, dict(id="old", status="interrupted", items=[]))
+                self.old["turns"][index].update(changes)
+                data = [dict(type="text", text="【飞书】hello")]
+                item = dict(id="q", clientUserMessageId="fresh", input=data)
+                self.client.reader.rows = Mock(return_value=[item])
+                self.client.reader.read = Mock(return_value=self.old)
+                self.client.resume_queued(self.member, self.c, "q", "fresh", data)
+                self.client._connect.assert_not_called()
+                with self.assertRaises(native.Busy):
+                    self.fork()
+                self.assertNotIn(("thread/fork", "thread"), self.calls)
+
     def test_busy_history_incomplete_projection_and_existing_queue_never_fork(self):
         for case in ("active", "interrupted", "queued", "cursor", "duplicate", "wrong-cwd"):
             with self.subTest(case=case):

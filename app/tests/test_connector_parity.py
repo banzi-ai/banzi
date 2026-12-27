@@ -564,6 +564,51 @@ class ConnectorParity(unittest.TestCase):
         send.assert_called_once()
         fork.assert_not_called()
 
+    def test_ongoing_task_retains_its_own_reply_after_declined_steer(self):
+        import dialogs
+        self.enterContext(patch.object(native._Connection, "call", side_effect=AssertionError("live RPC")))
+        t, _, bridge, receive = self._receive_fixture()
+        d = bridge.d
+        d.check = Mock(return_value=True)
+        d.sender = Mock(return_value=("飞书已接受", ["om_answer"]))
+        for n, base in enumerate((receive(1), receive(2, room=True)), 1):
+            cid, original = base["cid"], base["thread"]
+            child = "new-" + original
+            api = t.client(base)
+            running = dict(id="live", items=[], status="inProgress")
+            completed = dict(id="new", items=[], status="completed", completedAt=300)
+            def send(m, chat, payload, client, pin):
+                old = chat["thread"] == original
+                if old and running["items"]:
+                    raise native.SteerDeclined("live")
+                turn = running if old else completed
+                turn["items"].append(dict(type="userMessage", clientId=client, content=payload))
+                if not old:
+                    self.assertEqual(chat["thread"], child)
+                    turn["items"].append(dict(type="agentMessage", text="continued"))
+                return turn["id"], "已提交"
+            def recent(sender, chat, jobs):
+                self.assertIs(sender, api)
+                return [running if chat["thread"] == original else completed]
+            with patch.object(api, "send_channel", side_effect=send), \
+                 patch.object(native.Native, "delivery_turns", autospec=True, side_effect=recent), \
+                 patch.object(api, "start_continuation", return_value=child) as start:
+                d.pump(cid)
+                receive(n+2, room=n==2)
+                d.pump(cid)
+                self.assertEqual(dialogs.execution(t, base)["thread"], child)
+                self.assertEqual(start.call_args.kwargs, {"own": True})
+                d.pump(cid)
+                self.assertEqual(d.sender.call_args.args[1], "continued")
+                self.assertEqual(d.sender.call_args.args[0]["origin"]["message"], f"om_post{n+2}")
+                running["items"].append(dict(type="agentMessage", text="original"))
+                running.update(status="completed", completedAt=500)
+                d.pump(cid)
+                self.assertEqual(d.sender.call_args.args[1], "original")
+                self.assertEqual(d.sender.call_args.args[0]["origin"]["message"], f"om_post{n}")
+                self.assertEqual(len(running["items"]), 2)
+                self.assertEqual(d.sender.call_count, n*2)
+
     def test_idle_writer_conflict_keeps_dm_and_group_delivery_separate(self):
         import dialogs
 

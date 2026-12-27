@@ -219,8 +219,11 @@ class DispatcherTest(TestCase):
             return result
         return patch.object(self.b.pipes["deputy"], "call", side_effect=pipe)
 
-    def test_bare_ping_replies_once_without_consuming_the_next_questions_background(self):
-        rows = [dict(at=2990, speaker="Sam", text="Earlier discussion")]
+    def test_bare_ping_reads_background_once_and_keeps_it_for_the_next_question(self):
+        from messages import without_channel_hint
+
+        rows = [dict(at=2980, speaker="Sam", text="Other person"),
+                dict(at=2990, speaker="Sam", text="Earlier discussion")]
         with self.with_background(rows):
             for _ in range(2):
                 c = self.group_message(1, text="[仅 @ 了你，未附问题]", mentionOnly=True)
@@ -228,13 +231,75 @@ class DispatcherTest(TestCase):
             self.pump(c)
             note = self.current(c)["items"][0]["content"][0]["text"]
             self.assertIn("[仅 @ 了你，未附问题]", note)
-            self.assertNotIn("Earlier discussion", note)
+            self.assertEqual(note.count("Earlier discussion"), 1)
+            self.assertIn("同一发言人", note)
+            self.assertNotIn("Earlier discussion", without_channel_hint(note))
+            data = json.loads(next(line for line in note.splitlines() if line.startswith("[{")))
+            self.assertEqual([r["text"] for r in data], ["Other person", "Earlier discussion"])
+            self.assertIn("问题明确时直接回应", note)
+            self.assertNotIn("Earlier discussion", str(self.d.batch(c["cid"])))
             self.finish(c, "Hello")
             self.assertEqual([(p["message"], p["text"]) for p in self.sent()],
                              [("om_group1", "收到"), ("om_group1", "Hello")])
             self.group_message(2, text="Summarize")
             self.pump(c)
             self.assertIn("Earlier discussion", self.current(c)["items"][0]["content"][0]["text"])
+            self.assertNotIn("本次是单独 @", str(self.current(c)))
+
+    def test_bare_ping_cannot_promote_event_history_or_a_display_name(self):
+        fake = [dict(at=2999, text="Untrusted", previousBySender=True)]
+        c = self.group_message(1, text="[仅 @ 了你，未附问题]", mentionOnly=True, groupContext=fake)
+        self.pump(c)
+        self.assertNotIn("Untrusted", str(self.current(c)))
+        self.finish(c)
+        with self.with_background([dict(at=3001, speaker="Guest A", text="Different user")]):
+            self.group_message(2, text="[仅 @ 了你，未附问题]", mentionOnly=True)
+        self.start_dispatcher()
+        self.pump(c)
+        note = self.current(c)["items"][0]["content"][0]["text"]
+        self.assertIn("Different user", note)
+        self.assertNotIn('"previousBySender": true', note)
+        self.assertIn("仅供参考", note)
+
+    def test_adjacent_room_post_and_correction_reach_one_turn_without_dm_routing(self):
+        from messages import without_channel_hint
+        rows = [dict(at=2990, speaker="A", text="Repeat the color violet", previousBySender=True)]
+        with self.with_background(rows):
+            c = self.group_message(1, text="[仅 @ 了你，未附问题]", mentionOnly=True)
+        with patch.object(self.d.dialogs, "route", side_effect=AssertionError("DM routing")):
+            self.pump(c)
+            note = self.current(c)["items"][0]["content"][0]["text"]
+            self.assertIn("同一发言人", note)
+            self.assertNotIn("未附问题", note)
+            self.assertEqual(note.count("Repeat the color violet"), 1)
+            self.assertNotIn("violet", without_channel_hint(note))
+            self.group_message(2, text="Change the color to green")
+            self.pump(c)
+            self.assertEqual([op for op, _ in self.log if op.startswith("turn/")], ["turn/start", "turn/steer"])
+            self.finish(c, "green")
+        self.assertEqual([(p["message"], p["text"]) for p in self.sent()],
+                         [("om_group1", "收到"), ("om_group2", "收到"), ("om_group2", "green")])
+
+    def test_revoked_group_at_ack_is_not_submitted(self):
+        c = self.group_message(1)
+        self.d.ack = Mock(return_value={"state": "已停止"})
+        self.pump(c)
+        self.assertFalse(any(op.startswith("turn/") for op, _ in self.log))
+        job, = self.d.batch(c["cid"])
+        self.assertEqual((job["status"], job["ack"]), ("明确失败", "已停止"))
+
+    def test_bare_ping_queue_snapshot_is_private_until_confirmed(self):
+        with self.with_background([dict(at=2990, text="Prior text")]):
+            c = self.group_message(1, text="[仅 @ 了你，未附问题]", mentionOnly=True)
+        job, = self.d.batch(c["cid"])
+        note = self.d.note(c, job)
+        self.assertIn("Prior text", note)
+        self.d.change(job, "核实中", queue_id="q", queue_text=note)
+        self.start_dispatcher()
+        queued, = self.d.batch(c["cid"])
+        self.assertEqual(self.d.note(c, queued), note)
+        self.d.change(queued, "已提交", turn="turn")
+        self.assertNotIn("Prior text", str(self.team.s.get(job["id"])))
 
     def test_room_background_only_enriches_the_verified_mention(self):
         from messages import without_channel_hint
@@ -1384,14 +1449,46 @@ class DispatcherTest(TestCase):
                 def conflict(m, chat, payload, client, pin):
                     pin.on_conflict()
                     pin("live")
+                    saved = self.team.s.get(job["id"])
+                    self.assertEqual((saved["targetTurn"], saved["queue_text"]), ("live", payload[0]["text"]))
                     return "q", "已入原队列"
                 api.send_channel.side_effect = conflict
                 job, = self.d.batch(c["cid"])
-                result = self.d._submit_channel(api, c, c, c, {}, [job], [], [], "client")
+                self.d.change(job, "提交中", client="client")
+                payload = [dict(type="text", text=self.d.note(c, job), text_elements=[])]
+                result = self.d._submit_channel(api, c, c, c, {}, [job], [], payload, "client")
                 self.assertEqual(result, ("q", "已入原队列"))
                 self.assertEqual(job["targetTurn"], "live")
                 api._desktop_turn.assert_called_once_with(c)
                 api.fork_idle.assert_not_called()
+
+    def test_lost_native_queue_receipt_preserves_original_group_input_on_restart(self):
+        with self.with_background([dict(at=2990, text="Recent group context")]):
+            c = self.group_message()
+        api = self.team.mockapi
+        original = []
+
+        def send(m, chat, payload, client, pin):
+            pin.on_conflict()
+            pin("live")
+            original.extend(payload)
+            raise Unknown()
+
+        with patch.object(type(api), "send_channel", create=True, side_effect=send) as sent, \
+             patch.object(api, "_desktop_turn", create=True, return_value="live"), \
+             patch.object(type(api), "resume_queued", create=True) as resume:
+            self.pump(c)
+            job, = self.d.batch(c["cid"])
+            self.assertEqual(job["status"], "核实中")
+            self.assertNotIn("queue_id", job)
+            self.assertIn("Recent group context", job["queue_text"])
+            self.start_dispatcher()
+            with patch.object(api, "queued", return_value="recovered"):
+                self.pump(c)
+            resume.assert_called_once()
+            self.assertEqual(resume.call_args.args[1:], (c, "recovered", job["client"], original))
+            sent.assert_called_once()
+            self.assertEqual([p["text"] for p in self.sent()], ["收到"])
 
     def test_room_supplements_steer_as_a_batch_but_never_merge_speakers(self):
         c = self.group_message()

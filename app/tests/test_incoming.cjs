@@ -467,6 +467,28 @@ function ordinary(n,extra={}){
   deleted:false,updated:false,msg_type:'text',body:{content:JSON.stringify({text:'note '+n})},
   sender:{id_type:'open_id',id:'ou_friend',sender_type:'user',sender_name:'A'},...extra};
 }
+test('a separate mention recognises the preceding speaker by verified ID, never by name',async t=>{
+ const m=groupMessage({text:'@_user_1'});
+ const mine=ordinary(3,{sender:{...ordinary(3).sender,id:m.senderId}});
+ let items=[mine,ordinary(2)];
+ const f=await groupFixture(t,m,{list:async()=>({code:0,data:{items}})});
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,includeName:true,...f.scope()};
+ const result=await f.run(read);
+ assert.equal(result.groupContext[1].previousBySender,true);
+ assert.equal(result.groupContext[0].previousBySender,undefined);
+ assert.equal(JSON.stringify(result.groupContext).includes(m.senderId),false);
+ for(const later of [ordinary(4),ordinary(4,{msg_type:'file'}),ordinary(4,{deleted:true}),
+                     ordinary(4,{create_time:mine.create_time}),ordinary(4,{create_time:'12345'})]){
+  items=[mine,later];
+  const data=(await f.run(read)).groupContext;
+  assert.ok(data.some(x=>x.text==='note 3'));
+  assert.ok(data.every(x=>!x.previousBySender));
+ }
+ items=[{...mine,body:{content:JSON.stringify({text:'a'.repeat(401)})}}];
+ assert.equal((await f.run(read)).groupContext[0].previousBySender,undefined);
+ assert.equal(f.sent.length,0);
+});
 test('only a verified incoming mention can request ordinary history, never a reply or a passive event',async t=>{
  const m=groupMessage(),calls=[];
  const f=await groupFixture(t,m,{list:async q=>{
@@ -488,6 +510,53 @@ test('only a verified incoming mention can request ordinary history, never a rep
  assert.deepEqual(calls[0],{container_id_type:'chat',container_id:'oc_room',start_time:'0',
    end_time:'13',sort_type:'ByCreateTimeDesc',page_size:50});
  assert.equal(f.sent.length,1);
+});
+test('a standalone mention reads a preceding text-only rich post once, including styled paragraphs',async t=>{
+ const m=groupMessage({text:'@_user_1'},'ou_guest'),at=2_003_108;
+ m.raw.message.create_time=String(at);
+ const previous=ordinary(1,{create_time:String(at-18_108),msg_type:'post',mentions:[],
+  sender:{sender_type:'user',id_type:'open_id',id:m.senderId},
+  body:{content:JSON.stringify({title:'',content:[[{tag:'text',text:'Which color?'}]]})}});
+ const styled=ordinary(2,{create_time:String(at-20_000),msg_type:'post',
+  body:{content:JSON.stringify({zh_cn:{content:[
+   [{tag:'text',text:'First '},{tag:'text',text:'blue',style:['bold']}],
+   [{tag:'text',text:'Then green',style:['italic']}]
+  ]}})}});
+ const f=await groupFixture(t,m,{list:async()=>({code:0,data:{items:[previous,previous,styled]}})});
+ await f.push(m);
+ assert.equal(f.events[0].mentionOnly,true);
+ const result=await f.run({cmd:'access',from:m.senderId,includeName:true,...f.scope(),at});
+ assert.equal(result.ok,true);
+ assert.deepEqual(result.groupContext?.map(r=>[r.at,r.text.trim().replace(/\s+/g,' ')]),[
+  [at-20_000,'First blue Then green'],[at-18_108,'Which color?']
+ ]);
+ assert.deepEqual(f.requests,[]);
+ assert.deepEqual(f.sent,[]);
+});
+test('a standalone mention ignores posts with mentions, media or a different room',async t=>{
+ const m=groupMessage({text:'@_user_1'});
+ const text={tag:'text',text:'Not ordinary context'};
+ const post=(n,data,extra={})=>ordinary(n,{msg_type:'post',body:{content:JSON.stringify(data)},...extra});
+ const items=[
+  post(1,{content:[[text]]},{chat_id:'oc_other'}),
+  post(2,{content:[[text]]},{mentions:[{id:'ou_other'}]}),
+  post(3,{content:[[text,{tag:'at',user_id:'ou_other'}]]}),
+  post(4,{content_v2:[[{tag:'md',text:'<at user_id="ou_other"></at> hello'}]]}),
+  post(5,{content:[[text,picture]]}),
+  post(6,{content:[[text,{tag:'media',file_key:'file_example'}]]}),
+  post(7,{content:[[text,{tag:'file',file_name:'example.txt',file_key:'file_example'}]]}),
+  post(8,{content:[[{tag:'text',text:'@_user_1 hello'}]]}),
+  post(9,{content:[[text]]},{deleted:true}),
+  post(10,{content:[[text]]},{updated:true,update_time:'12346'}),
+  ordinary(11)
+ ];
+ const f=await groupFixture(t,m,{list:async()=>({code:0,data:{items}})});
+ await f.push(m);
+ const result=await f.run({cmd:'access',from:m.senderId,includeName:true,...f.scope()});
+ assert.equal(result.ok,true);
+ assert.deepEqual(result.groupContext?.map(r=>r.text),['note 11']);
+ assert.deepEqual(f.requests,[]);
+ assert.deepEqual(f.sent,[]);
 });
 test('history drops other rooms, late edits, bot replies, attachments, deleted posts and other mentions',async t=>{
  const m=groupMessage();const items=[

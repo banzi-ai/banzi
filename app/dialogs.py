@@ -64,6 +64,34 @@ def execution(team, chat):
     return _successor(chat, chain[-1]) if chain else chat
 
 
+def execution_for_receipt(team, chat, tid):
+    """An earlier writer keeps its own answer even after the next input moves."""
+    if tid == chat["thread"]:
+        return chat
+    ensure(tid in _continuations(team, chat)[1])
+    return _successor(chat, tid)
+
+
+def handoff(team, chat, source, tid, records):
+    """Advance only the verified unsent batch. Never move the original active turn."""
+    with team.s.lock:
+        slot, chain = _continuations(team, chat)
+        ensure(slot and execution(team, chat) == source and isinstance(tid, str) and tid.strip()
+               and tid not in chain and tid != chat["thread"])
+        ensure(records and all(b["cid"] == chat["cid"] and b["thread"] == chat["thread"]
+                               and b["status"] == "核实中" and b.get("handoff") == "creating"
+                               and not b.get("turn") and b.get("client") == records[0]["client"]
+                               and team.s.get(b["id"]) == b for b in records))
+        changes = {slot: [*chain, tid]}
+        for job in records:
+            row = dict(job, status="排队", executionThread=tid, continuedInput=job["queue_text"])
+            for field in ("client", "queue_id", "queue_text", "targetTurn", "handoff",
+                          "guideAfter", "guideReason", "guideAttempts", "guideRequested"):
+                row.pop(field, None)
+            changes[row["id"]] = row
+        team.s.put_many(changes)
+
+
 def idle_revision(api, chat):
     """Check the original thread and queue without loading a long transcript."""
     try:

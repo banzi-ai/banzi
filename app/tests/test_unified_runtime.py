@@ -762,7 +762,7 @@ class InstalledRuntime(unittest.TestCase):
             self.assertFalse(api.desktop_steer(*args, ["【飞书】test"]))
         self.run.assert_called_once()
 
-    def _desktop_batch(self, *channels):
+    def _desktop_batch(self, *channels, invisible=False):
         api = Mock()
         team = Team(
             self.workspace, api=api, codec=SimpleNamespace(protect=bytes, unprotect=bytes)
@@ -781,6 +781,8 @@ class InstalledRuntime(unittest.TestCase):
         api.read.return_value = dict(name="Test", turns=[turn])
         api.send.return_value = ("queued", "已入原队列")
         api.desktop_steer.return_value = True
+        if invisible:
+            api.desktop_steer.side_effect = native.GuidePending("no-document")
         d = messages.Dispatcher(team)
         d.check = lambda _: True
         for n, channel in enumerate(channels):
@@ -821,6 +823,86 @@ class InstalledRuntime(unittest.TestCase):
         self.assertFalse(any(b.get("turn") or b.get("guided") for b in d.batch()))
         api.send.assert_called_once()
         api.desktop_steer.assert_called_once()
+
+    def test_active_invisible_desktop_continues_only_after_confirmed_withdrawal(self):
+        d, api, chat, turn, client, payload = self._desktop_batch("飞书", "web", invisible=True)
+        cid = chat["cid"]
+        with patch.object(type(api), "start_continuation", create=True, return_value="child") as start, \
+             patch.object(type(api), "take_queued", create=True, return_value=True) as take, \
+             patch("messages.time.time", return_value=time.time() + 3):
+            d.pump(cid)
+            take.assert_called_once()
+            self.assertEqual(take.call_args.args[1:], (chat, "queued", client, payload, "active"))
+            start.assert_called_once()
+            self.assertEqual(start.call_args.args[1:], (chat, client, "active"))
+            self.assertTrue(all(b["status"] == "排队" and "queue_id" not in b for b in d.batch()))
+            # Simulate a clean restart before the new writer sees the batch.
+            d = messages.Dispatcher(d.team)
+            d.check = lambda _: True
+            api.send.return_value = ("child-turn", "已提交")
+            d.pump(cid)
+            self.assertEqual(api.send.call_count, 2)
+            target = api.send.call_args.args[1]
+            self.assertEqual(target, dict(chat, thread="child", continuedFrom="t"))
+            self.assertEqual(api.send.call_args.args[2], payload)
+            self.assertTrue(all(b["thread"] == "t" and b["executionThread"] == "child"
+                                and not b.get("continuedInput") for b in d.batch()))
+            self.assertIsNone(turn["completedAt"])
+
+    def test_no_second_writer_on_lost_withdrawal_or_consumed_item(self):
+        d, api, chat, turn, client, payload = self._desktop_batch("飞书", invisible=True)
+        with patch.object(type(api), "start_continuation", create=True) as start, \
+             patch.object(type(api), "take_queued", create=True, side_effect=native.Unknown()) as take:
+            for seconds in (3, 30):
+                with patch("messages.time.time", return_value=time.time() + seconds):
+                    d.pump(chat["cid"])
+            take.assert_called_once()
+            start.assert_not_called()
+            api.send.assert_called_once()
+            turn["items"].append(dict(type="userMessage", clientId=client, content=payload))
+            d.pump(chat["cid"])
+            self.assertEqual(d.batch()[0]["turn"], "active")
+
+    def test_invisible_desktop_can_release_the_original_queue_after_an_hour(self):
+        d, api, chat, turn, client, payload = self._desktop_batch("飞书", "web")
+        api.desktop_steer.side_effect = native.GuidePending("no-document")
+        now = time.time()
+        with patch("messages.time.time", return_value=now + 15):
+            d.pump(chat["cid"])
+        self.assertTrue(any(b.get("guideReason") == "no-document" for b in d.batch()))
+        turn.update(status="completed", completedAt=now + 4500)
+        d = messages.Dispatcher(d.team)
+        d.check = lambda _: False
+        with patch.object(type(api), "resume_queued", create=True) as resume, \
+             patch("messages.time.time", return_value=now + 4510):
+            d.pump(chat["cid"])
+            resume.assert_not_called()
+            d.check = lambda _: True
+            d.pump(chat["cid"])
+            d.pump(chat["cid"])
+            resume.assert_called_once()
+            self.assertEqual(resume.call_args.args[1:], (chat, "queued", client, payload))
+            self.assertTrue(all(b["status"] == "核实中" for b in d.batch()))
+            next_turn = dict(id="accepted", status="inProgress", items=[
+                dict(type="userMessage", clientId=client, content=payload)])
+            api.read.return_value["turns"].append(next_turn)
+            d.pump(chat["cid"])
+            self.assertTrue(all(b.get("turn") == "accepted" for b in d.batch()))
+            self.assertTrue(all("queue_text" not in b for b in d.batch()))
+        api.send.assert_called_once()
+        self.assertEqual(api.desktop_steer.call_count, 2)
+
+    def test_an_unconsumed_native_item_stays_unique_until_its_turn_arrives(self):
+        d, api, chat, turn, client, payload = self._desktop_batch("飞书")
+        d.accept(chat, "next", "follow up", via="web")
+        d.pump(chat["cid"])
+        api.send.assert_called_once()
+        self.assertEqual(sorted(b["status"] for b in d.batch()), sorted(["排队", "核实中"]))
+        turn["items"].append(dict(type="userMessage", clientId=client, content=payload))
+        api.send.return_value = ("active", "插话")
+        d.pump(chat["cid"])
+        self.assertEqual(api.send.call_count, 2)
+        self.assertEqual(api.send.call_args.args[2][0]["text"], "【web】follow up")
 
     def test_mixed_queue_confirms_both_from_one_matching_receipt(self):
         d, api, chat, turn, client, payload = self._desktop_batch("web", "飞书")
