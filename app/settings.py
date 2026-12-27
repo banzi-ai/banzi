@@ -9,17 +9,11 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
-VERSION = "0.2.0-alpha.68"
+VERSION = "0.2.0-alpha.76"
 
 
 PORT = 17831
 DESKTOP_PORT = 16826
-# The outer tool deadline must also cover local transport and access checks.
-LONG_READ_HTTP_SECONDS = 360
-
-
-def desktop_tool_seconds(server):
-    return LONG_READ_HTTP_SECONDS + 30 if server in ("banziread", "banziapi") else 180
 
 
 BASE = Path(__file__).resolve().parent

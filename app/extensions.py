@@ -1,4 +1,4 @@
-"""Shared connectors. Only operator-approved bindings and data are host-local."""
+"""Workspace setup and recovery. Business Skills run in Codex."""
 
 import logging
 from functools import lru_cache
@@ -9,7 +9,7 @@ import settings
 from native import Rejected
 
 BASE = Path(__file__).resolve().parent
-_BUNDLED = ("shared_read", "scoped_browser", "metric_tool", "skill_clients", "ego_recovery")
+_BUNDLED = ("ego_recovery",)
 _generation_modules = {}
 
 
@@ -46,109 +46,11 @@ def start_recovery(team, stop):
     return None
 
 
-def long_read(operation, args):
-    """Only the installed read adapter can opt an operation into a longer wait."""
-    if not (BASE / "metric_tool.py").is_file():
-        return False
-    match = getattr(_adapter("metric_tool"), "long_read", None)
-    return bool(match and match(operation, args) is True)
-
-
-def approved_servers():
-    # Verify the exact programs, arguments and allowed tools in guest_config.
-    if not settings.desktop():
-        raise Rejected("Only existing desktop projects use a persisted config")
-    return {
-        "banziread": ("metric_tool.py", _adapter("metric_tool").NAMES),
-        "ego_browser": ("browser_tool.py", ["browser"]),
-        "banziapi": ("skill_api_tool.py", ["skill_api"]),
-    }
-
-
 def sync_access(team, c):
-    if c["uid"] == "owner" or getattr(team, "demo", False) or getattr(team, "mockapi", None):
-        return
-    _adapter("shared_read").sync_access(team, c)
-    # A first DM or group mention can create the Native reader before its
-    # grant exists. Refresh subsequent writers without closing an active turn.
-    visitor = team.visitors.get(c["cid"])
-    if (
-        visitor
-        and visitor.guest
-        and visitor.profile.get("name") == c["verifiedProfile"]
-    ):
-        visitor.profile["desktopTools"] = guest_servers(team, c)
-    if not settings.desktop():
-        sync_local_guest(team, c)
-
-
-def browser_enabled(team):
-    """Only the installed service can register its built-in browser helper."""
-    if (not settings.is_guest_enabled() or getattr(team, "mockapi", None)
-            or getattr(team, "demo", False)):
-        return False
-    return settings.desktop() or getattr(team, "root", None) == settings.runtime_root()
-
-
-def enabled(team):
-    """Private HTTP adapters still require the operator's pinned registry."""
-    if not browser_enabled(team):
-        return False
-    if settings.desktop():
-        return True
-    import installed_skills
-
-    return installed_skills.enabled()
-
-
-def browser_registration(team, c):
-    return _adapter("scoped_browser").registration(team, c)
-
-
-def direct_ego(profile, nonce, op, args):
-    return _adapter("scoped_browser").direct(profile, nonce, op, args)
-
-
-def serve_read(*args):
-    return _adapter("shared_read").serve(*args)
-
-
-def serve_skill(team, bridge, profile, nonce, op, args):
-    from skill_api import dispatch
-
-    return dispatch(
-        team,
-        bridge,
-        profile,
-        nonce,
-        op,
-        args,
-        browser=_adapter("scoped_browser"),
-        clients=_adapter("skill_clients"),
-    )
-
-
-def guest_servers(team, c):
-    if c["uid"] == "owner" or not browser_enabled(team):
-        return {}
-    registered = browser_registration(team, c)
-    if not enabled(team):
-        # A browser grant is not a Skill API or read-provider grant.
-        return {name: tool for name, tool in registered.items() if name == "ego_browser"}
-    return {
-        **_adapter("shared_read").registration(team, c),
-        **registered,
-    }
-
-
-def combined_servers(pages, registered):
-    """Both tools can coexist. Never silently replace an existing shared reader."""
-    if "ego_browser" in registered and "ego_browser" in pages:
-        pages = dict(pages)
-        pages["banzi_shared_page"] = pages.pop("ego_browser")
-    if registered.keys() & pages.keys():
-        raise Rejected("Conflicting guest tools")
-    return {**pages, **registered}
+    """Refresh the project configuration for a local standalone Codex window."""
+    if (not settings.desktop() and c["uid"] != "owner"
+            and not getattr(team, "demo", False) and not getattr(team, "mockapi", None)):
+        return sync_local_guest(team, c)
 
 
 def sync_local_guest(team, c):
@@ -191,9 +93,8 @@ def sync_local_guest(team, c):
                 shared = [GUIDES / "banzi-common", *(
                     Path(path).parent for path in member["business"].values()
                 )]
-                fs, pages = isolation.local_policy(saved, cwd, shared, member)
-                servers = combined_servers(pages, guest_servers(team, chat))
-                guest_config.install_local(cwd, home, name, fs, servers)
+                fs = isolation.local_policy(saved, cwd, shared)
+                guest_config.install_local(cwd, home, name, fs)
             except Exception:
                 # A stale profile must not retain an obsolete skill or connector.
                 guest_config.remove_local(cwd, home, name)
@@ -206,16 +107,15 @@ def sync_local_guest(team, c):
 
 
 def refresh_tools(team, c):
-    # Existing chats may predate a connector. Reuse verified registrations only.
+    # Rewrite only Banzi-managed project settings, preserving user configuration.
     if not settings.desktop() or team.mockapi or c["uid"] == "owner":
         return
     from guest_config import install
     from team import ensure
 
-    servers = guest_servers(team, c)
     p = team.s.get("isolate:" + c["cid"])
     ensure(p and p["name"] == c["verifiedProfile"] and p["cwd"] == c["cwd"])
-    return install(p, servers=servers)
+    return install(p)
 
 
 def refresh_guest_connectors(team):
@@ -236,7 +136,7 @@ def refresh_guest_connectors(team):
                 receipt = refresh_tools(team, c)
                 if receipt and receipt.changed:
                     try:
-                        team.guide(member, c)
+                        team.guide(member, c, refresh_only=True)
                     except Exception:
                         receipt.rollback()
                         raise
@@ -246,47 +146,30 @@ def refresh_guest_connectors(team):
 
 
 def desktop_profile(team, m, c):
-    from isolation import profile, test
-    from team import BASE, atomic, ATTACHMENT_PYTHON
+    from isolation import profile
+    from team import BASE, ATTACHMENT_PYTHON
 
     cwd = Path(c["cwd"])
-    skills = [
+    shared = [
         BASE / "skills" / m["personal"],
         BASE / "skills" / "banzi-common",
         *[Path(v).parent for v in m["business"].values()],
     ]
-    tools = [Path(p) for p in m.get("tools", [])]
-    if not team.mockapi:
-        reader = _adapter("shared_read")
-        if reader.needs_runtime(m) or ATTACHMENT_PYTHON.is_file():
-            tools.append(ATTACHMENT_PYTHON.parent)
-    p = profile(cwd, skills, tools)
+    shared.extend(Path(path) for path in m.get("tools", []))
+    if not team.mockapi and ATTACHMENT_PYTHON.is_file():
+        shared.append(ATTACHMENT_PYTHON.parent)
+    p = profile(cwd, shared)
     if not team.mockapi:
         from guest_config import install
 
-        sentinel = team.s.root / "隔离检查"
-        if not sentinel.is_file():
-            atomic(sentinel, "sample")
-        test(p, sentinel, BASE / "skills/banzi-common/SKILL.md")
-        install(
-            p, servers={**reader.registration(team, c), **browser_registration(team, c)}
-        )
+        install(p)
     return p
 
 
 def instructions(team, c):
-    if not browser_enabled(team):
+    if getattr(team, "mockapi", None) or getattr(team, "demo", False):
         return []
     result = []
-    if c["uid"] != "owner":
-        servers = guest_servers(team, c)
-        for key, service in (("shared_read", "banziread"), ("scoped_browser", "ego_browser")):
-            if service in servers:
-                result.append(_adapter(key).HELP)
-        if "banziapi" in servers:
-            from skill_api_tool import HELP
-
-            result.append(HELP)
     rule = BASE / "desktop-rules.txt"
     if settings.desktop() and rule.is_file() and rule.resolve() == rule and rule.stat().st_nlink == 1:
         result.append(rule.read_text("utf-8-sig").strip())

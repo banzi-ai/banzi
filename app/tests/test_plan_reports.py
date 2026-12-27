@@ -190,6 +190,34 @@ class PlanReports(TestCase):
         self.pipe.call.assert_not_called()
         self.assertEqual(self.f.job()["revision"], "repair")
 
+    def test_waiting_report_is_shared_once_without_requesting_an_action(self):
+        self.add_guest()
+        self.command("计划汇报给River")
+        self.f.tick()
+        reason = "缺少结果，无法可靠预测。验收后再判断。"
+        self.answer(self.f.c, f"内部资料\n[banzi-report]\n{reason}\n[/banzi-report]", "blocked")
+        self.assertNotIn("repair", self.f.job())
+        self.f.tick()
+        self.flush()
+        self.flush()
+        self.pipe.call.assert_called_once()
+        args = self.pipe.call.call_args.kwargs
+        self.assertEqual(args["to"], "ou_reed")
+        self.assertIn(reason, args["text"])
+        for private in ("内部资料", "计划仍待补充", "banzi-next", "下次复查"):
+            self.assertNotIn(private, args["text"])
+
+    def test_waiting_without_shareable_body_never_sends_private_text_or_replans(self):
+        self.add_guest()
+        self.command("计划汇报给River")
+        self.f.tick()
+        self.answer(self.f.c, "内部资料，等待审核。", "blocked")
+        self.f.tick()
+        self.flush()
+        self.pipe.call.assert_not_called()
+        self.assertNotIn("repair", self.f.job())
+        self.assertNotIn("revision", self.f.job())
+
     def test_teammate_alias_only_sends_shareable_segment(self):
         self.add_guest()
         self.command("计划汇报给River")

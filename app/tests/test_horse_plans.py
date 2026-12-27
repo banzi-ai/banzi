@@ -313,7 +313,7 @@ class HorsePlans(unittest.TestCase):
         self.assertEqual(len(self.d.batch()), 3)
 
     def test_one_repair_only_for_incomplete_plan_with_busy_and_restart(self):
-        self.legacy("blocked")
+        self.legacy("tomorrow")
         self.tick()
         self.assertEqual(self.job()["revision"], "refresh")
         self.pump()
@@ -333,6 +333,63 @@ class HorsePlans(unittest.TestCase):
         self.tick()
         self.assertEqual(len(self.d.batch()), 3)
         self.assertEqual(len(self.api.read(self.c)["turns"]), 3)
+
+    def test_waiting_does_not_force_an_action_or_an_extra_revision(self):
+        self.tick()
+        prompt = self.job()["text"]
+        self.assertIn("既有预约和回执", prompt)
+        self.assertIn("本次唤醒不增加授权", prompt)
+        self.assertNotIn("立即推进至少一步", prompt)
+        self.assertNotIn("先完成能落地的草案", prompt)
+        self.assertIn("没有合适动作", prompt)
+        self.pump()
+        self.answer(raw="验收记录还没出，无法预测。等记录更新再判断。\n[banzi-next blocked]")
+        self.assertNotIn("repair", self.job())
+        self.assertEqual(hp.info(self.team, self.c)["status"], "blocked")
+        self.d = messages.Dispatcher(self.team)
+        for minute in (0, 15, 120, 800):
+            self.tick(self.t0 + timedelta(minutes=minute))
+        self.assertEqual(len(self.d.batch()), 1)
+        self.tick(self.t0 + timedelta(days=1))
+        self.assertEqual(len(self.d.batch()), 2)
+        self.assertFalse(self.job()["follow"])
+        self.assertNotIn("revision", self.job())
+
+    def test_old_waiting_plan_ignores_stale_repair_and_refresh(self):
+        self.legacy("blocked")
+        job = self.job()
+        self.team.s.put(job["id"], dict(job, repair=["具体行动"]))
+        self.tick()
+        self.assertEqual(len(self.d.batch()), 1)
+        self.team.s.put(job["id"], job)
+        self.tick(self.t0 + timedelta(hours=4))
+        self.assertEqual(len(self.d.batch()), 1)
+
+    def test_waiting_during_edit_cancels_unproductive_follow_up(self):
+        self.legacy()
+        self.tick()
+        self.assertEqual(self.job()["revision"], "refresh")
+        self.pump()
+        self.answer(raw="审批尚未完成，今天不会有结果。审批完成后再评估。\n[banzi-next blocked]")
+        self.assertEqual(hp.info(self.team, self.c)["status"], "blocked")
+        self.assertNotIn("nextAt", self.team.s.get(hp.slot(self.c)))
+        self.tick(self.t0.replace(hour=10, minute=0))
+        self.assertEqual(len(self.d.batch()), 2)
+
+    def test_specific_evidence_due_today_keeps_one_approved_review(self):
+        self.tick()
+        self.pump()
+        self.answer(raw="数据尚未同步，暂无可靠预测。10:00 复查新报表。\n[banzi-next 10:00]")
+        self.tick()
+        self.assertEqual(len(self.d.batch()), 1)
+        self.assertEqual(hp.info(self.team, self.c)["status"], "scheduled")
+        self.tick(self.t0.replace(hour=10, minute=0))
+        self.assertTrue(self.job()["follow"])
+        self.assertNotIn("revision", self.job())
+        self.pump()
+        self.answer(raw="报表还没有更新。等待恢复后再判断。\n[banzi-next blocked]")
+        self.tick(self.t0.replace(hour=18, minute=0))
+        self.assertEqual(len(self.d.batch()), 2)
 
     def test_paused_old_plan_and_busy_user_receive_no_refresh(self):
         self.legacy("tomorrow")

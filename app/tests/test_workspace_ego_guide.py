@@ -1,0 +1,145 @@
+"""Use ordinary workspace files for Codex, including previously installed chats."""
+
+import os
+from threading import RLock
+from types import SimpleNamespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+import team
+from messages import Collaboration
+from native import Rejected
+
+
+class WorkspaceGuide(TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(TemporaryDirectory())).resolve()
+        source = (team.GUIDES / "ego.md").read_bytes()
+        self.enterContext(patch.object(team, "GUIDES", base / "guides"))
+        self.enterContext(patch.object(team, "BASE", base))
+        self.enterContext(patch("extensions.instructions", return_value=[]))
+        self.enterContext(patch.dict(os.environ, BANZI_LANG="zh"))
+        self.enterContext(patch("settings.desktop", return_value=True))
+        self.source = team.GUIDES / "ego.md"
+        team.GUIDES.mkdir()
+        self.source.write_bytes(source)
+        team.atomic(team.GUIDES / "banzi-common" / "牛.md", "Role guide.")
+        team.atomic(base / "skills" / "assistant" / "SKILL.md", "我的类型是牛。../banzi-common/牛.md")
+        self.t = object.__new__(team.Team)
+        self.t.root = base / "workspace"
+        self.member = dict(id="a" * 32, name="Scout", kind="牛", role="Assistant", duty="Check",
+                           spaceName="Scout · aa0011", personal="assistant", business={})
+        self.owner = self.chat("owner")
+
+    def chat(self, uid, group=False):
+        mid = self.member["id"]
+        cwd = self.t.root / "项目" / ("班长" if uid == "owner" else uid) / mid
+        cwd.mkdir(parents=True)
+        return dict(uid=uid, group=group, member=mid, cid=uid + ":" + mid, cwd=str(cwd))
+
+    def guide(self, c, **kw):
+        self.t.guide(self.member, c, state=dict(chats={}), **kw)
+
+    def test_same_local_path_after_upgrade_and_fresh_install(self):
+        chats = self.owner, self.chat("b" * 64), self.chat("c" * 64, group=True)
+        for desktop in (True, False):
+            for lang, locale in enumerate(("zh", "en")):
+                with patch("settings.desktop", return_value=desktop), patch.dict(os.environ, BANZI_LANG=locale):
+                    for c in chats:
+                        cwd = Path(c["cwd"])
+                        path, copy = cwd / "AGENTS.md", cwd / ".banzi-ego.md"
+                        self.guide(c)
+                        guide = path.read_text("utf8")
+                        self.assertIn(team.EGO_GUIDE[lang] + " .banzi-ego.md\n", guide)
+                        self.assertNotIn(str(self.source), guide)
+                        self.assertEqual(copy.read_text("utf8"), self.source.read_text("utf8"))
+                        note = "\ufeff# My own note about " + str(self.source) + "\r\n"
+                        expected = note + guide.replace("\n", "\r\n")
+                        path.write_bytes(expected.replace(".banzi-ego.md", str(self.source)).encode())
+                        copy.unlink()
+                        self.guide(c, refresh_only=True)
+                        self.assertEqual(path.read_bytes(), expected.encode())
+                        self.assertEqual(copy.read_text("utf8"), self.source.read_text("utf8"))
+                        with patch.object(team._ProfileFiles, "replace", side_effect=AssertionError("no-op")):
+                            self.guide(c, refresh_only=True)
+
+    def test_repair_copy_and_roll_back_without_changing_guide(self):
+        self.guide(self.owner)
+        cwd = Path(self.owner["cwd"])
+        copy, path = cwd / ".banzi-ego.md", cwd / "AGENTS.md"
+        old, saved = copy.read_bytes(), path.read_bytes()
+        self.source.write_text("Updated guide.", encoding="utf8")
+        batch = team._ProfileFiles()
+        self.guide(self.owner, batch=batch)
+        self.assertEqual(copy.read_bytes(), old)
+        written = []
+        batch.install(written)
+        self.assertEqual(written, [copy])
+        batch.restore(copy)
+        self.assertEqual(copy.read_bytes(), old)
+        self.guide(self.owner, refresh_only=True)
+        self.assertEqual(copy.read_text("utf8"), "Updated guide.")
+        self.assertEqual(path.read_bytes(), saved)
+
+    def test_hard_link_rejected_before_publishing_reference(self):
+        cwd = Path(self.owner["cwd"])
+        other = self.t.root / "other.md"
+        other.write_text("Private note.", encoding="utf8")
+        copy = cwd / ".banzi-ego.md"
+        copy.hardlink_to(other)
+        with self.assertRaises(Rejected):
+            self.guide(self.owner)
+        self.assertFalse((cwd / "AGENTS.md").exists())
+        self.assertEqual(other.read_text("utf8"), "Private note.")
+
+    def test_linked_source_cannot_be_copied_into_another_chat(self):
+        other = self.t.root / "other.md"
+        other.hardlink_to(self.source)
+        with self.assertRaises(Rejected):
+            self.guide(self.owner)
+        self.assertFalse((Path(self.owner["cwd"]) / ".banzi-ego.md").exists())
+
+    def test_one_failed_owner_copy_isolated_then_retried_on_hot_refresh(self):
+        chats = self.owner, self.chat("f" * 64, group=True)
+        self.t.lock = RLock()
+        self.member["ready"] = True
+        self.t.mockapi = True
+        self.t.s = SimpleNamespace(lock=self.t.lock, get=lambda _: None)
+        state = dict(chats={c["cid"]: c for c in chats}, people={chats[1]["uid"]: {}},
+                     members={self.member["id"]: self.member}, revoked=[])
+        self.t.get = lambda: state
+        for c in chats:
+            c.update(thread="chat-" + c["uid"], verifiedProfile="ok")
+            self.guide(c)
+            cwd = Path(c["cwd"])
+            path = cwd / "AGENTS.md"
+            team.atomic(path, path.read_text("utf8").replace(".banzi-ego.md", str(self.source)))
+            (cwd / ".banzi-ego.md").unlink()
+        owner, group = [Path(c["cwd"]) for c in chats]
+        copy = owner / ".banzi-ego.md"
+        replace = team._ProfileFiles.replace
+
+        def locked(path, data):
+            if path == copy:
+                raise PermissionError("busy")
+            replace(path, data)
+
+        helper = Collaboration(SimpleNamespace(team=self.t, s=self.t.s))
+        folder = helper.directory(self.owner)
+        with (patch.object(team._ProfileFiles, "replace", side_effect=locked),
+              patch("team._roster"), patch("builtins.print") as warn):
+            self.t.refresh_collaboration()
+            self.assertIn(str(self.source), (owner / "AGENTS.md").read_text("utf8"))
+            self.assertIn(".banzi-ego.md", (group / "AGENTS.md").read_text("utf8"))
+            self.assertTrue((group / ".banzi-ego.md").is_file())
+            self.t.sync(startup=True)
+            self.assertEqual(warn.call_count, 2)
+            helper._refresh_guide(self.owner, folder)
+            self.assertNotIn(folder, helper.refreshed_guides)
+            self.assertFalse(copy.exists())
+        helper._refresh_guide(self.owner, folder)
+        self.assertIn(folder, helper.refreshed_guides)
+        self.assertEqual(copy.read_text("utf8"), self.source.read_text("utf8"))
+        self.assertIn(".banzi-ego.md", (owner / "AGENTS.md").read_text("utf8"))

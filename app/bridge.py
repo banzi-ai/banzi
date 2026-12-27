@@ -1,4 +1,5 @@
 import ipaddress
+import logging
 import json
 import os
 import re
@@ -943,8 +944,17 @@ class Bridge:
             if item:
                 self._media_due[k] = item["due"]
         while not self.stopping.is_set():
-            self._retry_media()
-            self._consume(lanes)
+            try:
+                self._retry_media()
+            except Exception:
+                logging.getLogger(__name__).warning("Feishu media check interrupted")
+                self.stopping.wait(1)
+            try:
+                self._consume(lanes)
+            except Exception:
+                # One broken event must not disconnect all private chats.
+                logging.getLogger(__name__).warning("Feishu inbox interrupted")
+                self.stopping.wait(1)
         for lane in lanes:
             lane.put(None)
         for worker in workers:
@@ -955,6 +965,8 @@ class Bridge:
         while (item := lane.get()) is not None:
             try:
                 self._dispatch(*item)
+            except Exception:
+                logging.getLogger(__name__).warning("Feishu room event interrupted")
             finally:
                 # Keep the updater fenced until acceptance or a durable retry.
                 self.inbox.task_done()
@@ -1031,7 +1043,8 @@ class Bridge:
     def _dispatch(self, mid, a, x):
         try:
             self.receive(mid, a, x)
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Feishu event held (%s)", type(exc).__name__)
             self.s.put(
                 "hold:" + key(mid, x["message"]),
                 dict(mid=mid, event=x, version=a["version"]),
@@ -1178,13 +1191,8 @@ class Bridge:
             c = self.team.chat(t, m, uid)
             ensure(group_origin(t, c, origin))
             if c.get("verifiedProfile"):
-                from extensions import browser_enabled, sync_access
-
-                if browser_enabled(self.team):
-                    sync_access(self.team, c)
-                elif not settings.desktop():
-                    from extensions import sync_local_guest
-                    sync_local_guest(self.team, c)
+                from extensions import sync_access
+                sync_access(self.team, c)
             source = result.get("groupFileSource")
             ensure(not extras or (not x["files"] and source in ("quoted", "recent")))
             if extras:
@@ -1227,6 +1235,14 @@ class Bridge:
         if cid in t["revoked"] or self.s.get(rid) or self.s.get(rejected):
             discard_duplicates(stage, x["files"])
             return
+        if (scanner and pid in t["owners"] and x.get("type") == "in"
+                and x["files"] == [] and "mediaProof" not in x):
+            # Only the verified scanner's DM can answer a pending approval.
+            # Catch-up can omit parent_id. The control handler consumes stale
+            # choices too, so they never become prompts for the current task.
+            import plan_reports
+            if plan_reports.receive(self, mid, a, x):
+                return
         if not owner:
             ensure(pid not in t["owners"])
             first = cid not in t["chats"] and not sender_name(
@@ -1301,13 +1317,8 @@ class Bridge:
             m = self.team.member(t, mid)
             c = self.team.chat(t, m, uid)
             if not owner and c.get("verifiedProfile"):
-                from extensions import browser_enabled, sync_access
-
-                if browser_enabled(self.team):
-                    sync_access(self.team, c)
-                elif not settings.desktop():
-                    from extensions import sync_local_guest
-                    sync_local_guest(self.team, c)
+                from extensions import sync_access
+                sync_access(self.team, c)
             origin = {
                 "version": a["version"],
                 "person": uid,
@@ -1529,8 +1540,10 @@ class Bridge:
                     "uploadFailed": "附件上传失败，请核对文件格式",
                 }.get(r.get("reason"))
                 if reason:
-                    self.status[mid] = dict(state=reason)
+                    self.status.setdefault(mid, dict(state="已连接"))["mediaWarning"] = reason
                 return r["state"], results
+            if "file" in part:
+                self.status.get(mid, {}).pop("mediaWarning", None)
             results.append(r["receipt"])
             self.s.put("receipt:" + key(b["id"], i), r)
         return "飞书已接受", results

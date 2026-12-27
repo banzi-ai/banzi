@@ -7,7 +7,6 @@ Existing request threads hold references to their own generation.
 """
 
 import ast
-import base64
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -37,7 +36,7 @@ def require(ok):
 # including function-local imports on the second or later poll of an old job.
 _WORKERS = frozenset("""
     site_app bridge messages native team extensions dialogs help_updates deputy
-    referral shared_read scoped_browser skill_api skill_clients horse_plans
+    referral horse_plans
     plan_reports forecast banzi_inference
 """.split())
 
@@ -61,7 +60,6 @@ _PORTS = {"bridge": {"Bridge": {"receive", "send", "ack", "info", "_dispatch"}},
           "messages": {"Dispatcher": {"note", "_route_pending", "_accept", "_run_batch"}},
           "team": {"Team": {"client", "get", "save"}}}
 _ASSETS = {"index.html", "style.css", "ui.js", "chat_format.js", "i18n.js", "banzi.png"}
-_BROWSER = "guest_browser.mjs"
 _SUFFIXES = {".py", ".pyw", ".js", ".cjs", ".mjs", ".json", ".cmd", ".command",
              ".ps1", ".html", ".css", ".png"}
 
@@ -114,13 +112,12 @@ class _Runtime:
     """One immutable import graph per verified bundle, without a global reload.
 
     The package directory can disappear immediately after prepare. Keep code in
-    memory. Paths to the database, guides, MCP entry points and installed skills
+    memory. Paths to the database, guides and installed skills
     always refer to the stable installation, never the temporary extraction.
     """
     def __init__(self, code, version):
         import builtins
         self.code = dict(code)
-        self.browser = self.code.pop(_BROWSER)
         self.modules = {}
         self.builtins = dict(vars(builtins), __import__=self._import)
         config = ModuleType("settings")
@@ -151,14 +148,12 @@ class _Runtime:
             module._Connection = type("VersionWriter", (module._Connection, native._Connection), {})
         if name == "extensions":
             module._generation_modules = self.modules
-        if name == "scoped_browser":
-            module._browser_module = self.browser
         if name == "team":
             import team
             module.Store = team.Store
             # Clients in the common pool are resource owners, not version views.
             module.Native = native.Native
-        if name in ("shared_read", "skill_api", "scoped_browser", "banzi_inference"):
+        if name == "banzi_inference":
             original = __import__(name)
             for key in ("LOCK", "_CAPACITY", "_guard", "_locks", "_SLOT"):
                 if hasattr(original, key):
@@ -208,17 +203,6 @@ def _team_view(owner, runtime):
     return view
 
 
-def _browser_module(raw):
-    # Keep the installed Ego interface and the new adapter together after the
-    # staged directory goes away. No command or URL comes from a tool caller.
-    text = raw.decode("utf8")
-    anchor = "from './ego.mjs'"
-    require(text.count(anchor) == 1 and len(raw) <= 512 * 1024)
-    url = (settings.BASE / "ego.mjs").as_uri()
-    pinned = text.replace(anchor, "from " + json.dumps(url)).encode()
-    return "data:text/javascript;base64," + base64.b64encode(pinned).decode("ascii")
-
-
 def _contract(root, version, *, candidate=False):
     """Digest all fixed code and dependencies. Do not scan any private data."""
     fixed, methods = {}, {}
@@ -227,9 +211,6 @@ def _contract(root, version, *, candidate=False):
         name = path.stem
         if path.suffix == ".py" and name in _WORKERS:
             fixed[path.name], methods[name] = _surface(name, raw)
-        elif path.name == _BROWSER:
-            methods[_BROWSER] = _browser_module(raw)
-            fixed[path.name] = "ego-adapter-1"
         elif path.name == "settings.py":
             text = raw.decode().replace("\r\n", "\n")
             marker = f'VERSION = "{version}"'
@@ -243,7 +224,7 @@ def _contract(root, version, *, candidate=False):
             fixed[path.name] = info
         elif path.name not in _ASSETS:
             fixed[path.name] = sha256(raw.replace(b"\r\n", b"\n")).digest()
-    require(methods.keys() == _WORKERS | {_BROWSER})
+    require(methods.keys() == _WORKERS)
     # The desktop keeps private skills alongside the bundled ones. Refer only
     # to the distribution files, never enumerate installed business skills.
     bundled = {"guides/banzi-common/SKILL.md", "guides/banzi-common/牛.md",

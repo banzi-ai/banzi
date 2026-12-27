@@ -7,36 +7,29 @@ from settings import tr
 
 def instructions(follow: bool) -> str:
     prior = tr(
-        "先对照上次预测和实绩，说明偏差原因、调整及调整后的预期。"
+        "有新实绩时与上次预测对照，说明偏差和对预期的影响。"
         if follow
-        else "从目标和期限倒推今天必须取得的进展。",
-        "Compare actuals with the last forecast. Explain any miss and revise the estimate."
+        else "结合目标和期限判断今天的优先级。",
+        "Compare new actuals with the last forecast and explain how differences affect the outlook."
         if follow
-        else "Work backwards from the target and deadline to what must change today.",
+        else "Use the target and deadline to decide today's priorities.",
     )
     return prior + tr(
-        "按以下短标题汇报，每个目标单独算。\n"
-        "**目标与差距** 写明截止日、目标、最新实绩及数据日期，算出剩余缺口和所需日均进度。\n"
-        "**今日行动** 按贡献排序。说明何时做什么、做多少、怎样影响目标。区分已做和待做，单纯查数不计作增长。\n"
-        "**预计结果** 逐项估计新增贡献，去重后给出今天和到期的保守至乐观总量、预计达成率、剩余差额及能否达标。"
-        "只计已有授权范围内的行动，暂停和待批方案单列。若仍不足，主动提出补差动作和额外贡献，标明依赖或待批项。\n"
-        "**测算依据** 写出同口径的历史基线、样本或产能和简短算式。明确区分事实、假设和预测。"
-        "所需进度与预测分列。数据有限时列假设和条件测算。没有可靠依据时写明缺什么、何时补、在什么条件下能达标，给出可验证的交付预期，不编造数值。"
-        "非数值目标用可验收的成果、完成条件和剩余步骤。\n"
-        "**验收与调整** 指定复查时间、验收标准和低于预期时的替代动作。",
-        " Use these short headings for each goal.\n"
-        "**Target and gap** Give the deadline, target, dated actuals, gap and required daily pace.\n"
-        "**Actions** Prioritize by impact. Give timing, volume, intended effect and what is already done. "
-        "Credit no growth to checking figures alone.\n"
-        "**Forecast** Estimate the incremental effect of each authorized action. Avoid double counting. "
-        "Give low and high totals for today and the deadline, expected attainment, remaining gap and feasibility. "
-        "Separate paused or unapproved ideas. If short, propose extra action, likely gain and dependencies.\n"
-        "**Basis** Show a short calculation from comparable observations or capacity. Label assumptions. "
-        "Keep the pace required distinct from the forecast. If data is limited, give a conditional scenario. "
-        "If evidence is missing, state what is missing, when it can be obtained, what meeting the goal requires "
-        "and what output can be verified. Never invent figures. For qualitative goals, forecast deliverables, "
-        "acceptance criteria and remaining steps.\n"
-        "**Review and adjust** Give a check time, threshold and alternative action if results fall short.",
+        "按实际情况简短汇报，不要求固定格式。\n"
+        "说明目标、期限、最新可核实的结果和差距。有合适行动时说明选择理由及预期贡献，区分实绩、计划和预测。"
+        "仅计入已获授权的事项，暂停或待批的方案单列。\n"
+        "据现有证据判断到期能否达标。数据充分时可给出保守估计、达成率或区间，说明依据，区分所需日均进度与实际预测。"
+        "非数值目标说明预计可交付成果和验收标准。如有差距，说明限制或可行的补差办法。\n"
+        "说明复查时间或再判断条件、届时看什么。缺数据、需要等待或没有合适动作时，说明原因、对目标的影响及何时能重新判断即可。"
+        "无法可靠预测就直说，不编造数值或进展。",
+        " Keep the report concise and use the format that fits.\n"
+        "Give the goal, deadline, latest verified results and gap. If an action is worthwhile, explain why and its expected incremental contribution. "
+        "Separate actuals from plans and forecasts. Exclude paused and unapproved work from expected gains.\n"
+        "Forecast whether the goal is achievable by the deadline. Where supported, give a range or likely attainment and the evidence behind it. "
+        "Distinguish required pace from expected results. For qualitative goals, describe deliverables and acceptance criteria. "
+        "Explain any shortfall or realistic options to close it.\n"
+        "Say what to check and when or under what conditions. If evidence is missing, you are waiting or there is no useful action, "
+        "explain why, how the goal is affected and when to reassess. Say when a forecast is unreliable. Never invent figures or progress.",
     )
 
 
@@ -54,12 +47,6 @@ _CHECKS = {
         r"目标|缺口|差距|尚差|还差|达标|达成率|剩余|尚需|"
         r"\b(?:target|goal|shortfall|gap|remaining|attainment|on track)\b"
     ),
-    ("具体行动", "concrete action"): (
-        r"行动|措施|方案|优先|安排|制作|产出|改写|优化|补齐|补做|设计|完成|修复|改进|整理|"
-        r"测试|试验|执行|交付|提交|发布|上线|推出|调整|增加|新增|联系|跟进|准备|起草|"
-        r"\b(?:actions?|plan to|will|draft|ship|release|prepare|deliver|build|produce|"
-        r"complete|test|update|revise|create|fix|submit|launch|send|contact|improve|add)\b"
-    ),
     ("测算依据或缺少的证据", "basis or missing evidence"): (
         r"依据|基线|基准|样本|历史|过去|近\s*[一二两三四五六七八九十\d]|按.{1,20}(?:均|率|计|每)|"
         r"参考|根据|产能|假设|若每|以往|上周|昨日|缺少|缺乏|缺失|暂无|不足以|数据不足|[×÷=]|"
@@ -72,8 +59,8 @@ _CHECKS = {
         r"could (?:add|reach|yield)|can deliver|should (?:deliver|reach|yield))\b"
     ),
     _REVIEW: (
-        r"验收|复查|复核|核验|检验|检查|验证|复测|对照|回看|阈值|观察|"
-        r"\b(?:review|recheck|verify|check|threshold|test|measure|compare|acceptance|validate)\b"
+        r"验收|复查|复核|核验|检验|检查|验证|复测|对照|回看|阈值|观察|再判断|重新判断|再评估|重估|"
+        r"\b(?:review|recheck|verify|check|threshold|test|measure|compare|acceptance|validate|reassess|reconsider)\b"
     ),
 }
 _TIME = re.compile(
@@ -101,6 +88,15 @@ _NUMERIC_GOAL = re.compile(
 _LIMIT = re.compile(
     r"无(?:法|依据)|不足|缺(?:少|失|乏)|暂无|待核|"
     r"\b(?:cannot|insufficient|missing|not enough|no (?:data|basis|evidence))\b",
+    re.I,
+)
+_CONDITION = re.compile(
+    r"一旦|(?:待|等|当|若).{1,50}(?:后|时|再|就)|(?:更新|恢复|到齐|到位|收到|确认|返回|公布|出炉|批准|通过|结束|完成|解除)后|"
+    r"\b(?:once|when|after|as soon as|if)\b", re.I,
+)
+_WAIT = re.compile(
+    r"等待|待批|尚未|还未|未到|未出|未更新|暂无|无合适|没有合适|无需|不宜|暂不|缺少|缺失|数据不足|无法预测|"
+    r"\b(?:waiting|awaiting|pending|not yet|not available|missing|insufficient|cannot forecast|no (?:useful |suitable )?action)\b",
     re.I,
 )
 
@@ -139,10 +135,16 @@ def _facts(body):
         heading = ""
 
 
-def assess(body: str) -> list[str]:
+def assess(body: str, *, waiting=False) -> list[str]:
     """Flag conspicuously absent material, not accuracy or business feasibility."""
     facts = list(_facts(body.partition("<oai-mem-citation>")[0]))
     text = "\n".join(facts)
+    # A waiting report has no obligation to manufacture a business action or
+    # numeric gain. These hints never authorize work or schedule a new turn.
+    review = [line for line in facts if re.search(_CHECKS[_REVIEW], line, re.I)]
+    has_check = any(_TIME.search(line) or _CONDITION.search(line) for line in review)
+    if (waiting and text.strip()) or (has_check and _WAIT.search(text)):
+        return []
     missing = [
         tr(*label)
         for label, cue in _CHECKS.items()
@@ -150,9 +152,7 @@ def assess(body: str) -> list[str]:
     ]
     if not _has_estimate(text):
         missing.append(tr(*_OUTCOME))
-    if not any(
-        _TIME.search(line) and re.search(_CHECKS[_REVIEW], line, re.I) for line in facts
-    ):
+    if not has_check:
         missing.append(tr(*_REVIEW))
     if _MISSED.search(text) and not _EXTRA.search(text):
         missing.append(tr(*_SHORT))
@@ -178,11 +178,12 @@ def revision(missing: list[str]) -> str:
         tr(
             "仅重拟今天的计划。只读本会话已有结果、本人工作安排及记录，遵守最新目标、暂停和授权范围。"
             "只在原对话给出完整修订稿。禁止执行或重做业务、联系他人、外发、花费、写文件、更改设置或新建定时任务。"
-            "无有效目标或全部暂停时只说明现状。其余按下列要求修订。\n",
+            "无有效目标或全部暂停时只说明现状。需要等待时说明原因和再判断条件即可。\n",
             "Revise today's plan only. Use existing results, plans and logs from your own conversation. "
             "Honor current goals, pauses and permissions. Return a complete revision in this chat only. "
             "Do not execute or repeat work, contact anyone, send messages, spend, write files, "
-            "change settings or create timers. If all work is paused or no goal is active, explain and stop.\n",
+            "change settings or create timers. If all work is paused or no goal is active, explain and stop. "
+            "When waiting, explain why and when to reassess.\n",
         )
         + reason
         + instructions(False)

@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.68](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.68) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.68.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.68/Banzi-Community-0.2.0-alpha.68.zip) |
-| SHA-256 | `650cd51b8d363a18a2a7fa2865f8edff5001961be899a4a34bd431829dca5ad5` |
+| 发布版 · Release | [v0.2.0-alpha.76](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.76) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.76.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.76/Banzi-Community-0.2.0-alpha.76.zip) |
+| SHA-256 | `f0390cbf8e18887d48dff799dc61a350abca72a8db67724347dbfb54d1781884` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -27,7 +27,11 @@ Install the standalone web app for the current user, start it and open it in the
 4. **按下方命令启动。** 选择对应系统的一条命令，保持服务进程运行。沿用可用的本机 Codex 登录或 API。只有需要单独登录时，才让用户按 Codex 提示操作，无需指定 Ego 浏览器。系统授权、Ego 初始化和网页六位数字核对由用户本人完成。六位数字只用于确认本机网页访问。不要代为确认或复制登录凭据。
 5. **验收再交付。** 按下方方法检查服务，确认成功后打开本机网页，告诉用户下次如何启动。若只到登录页，说明还需要本人登录。安装过程无需代发消息、创建额外成员或绑定飞书。
 
-### 一次性升级（独立版 alpha.21 及以前）
+### 独立版一次性升级
+
+已经安装的用户可以直接对 Codex 说「请按 https://github.com/banzi-ai/banzi/blob/main/INSTALL.md 的一次性升级步骤，把我现有的班子升级到最新版，保留团队、技能和飞书绑定，并核对运行版本。」
+
+从 alpha.68 升级时请用下面的步骤。旧启动器会检查新版已移除的工具文件，无法自动安装本版。更早的独立版如果无法自动更新，也可以按下面的步骤升级。升级后请使用新目录的启动文件，包括原先设置了开机启动的快捷方式。
 
 1. **核对旧版。** 确认是当前系统用户的独立安装，记下运行版本、启动目录、启动方式和数据位置。原桌面安装、源码开发目录和演示环境不走这个流程。已在目标版本或更高版本时沿用现有入口，避免降级。
 2. **先准备新目录。** 按上表下载官方 ZIP 并验证 SHA-256，解压到另一个空目录，检查依赖。保留旧启动目录和程序。此时不要启动第二个实例。
@@ -53,7 +57,11 @@ Install the standalone web app for the current user, start it and open it in the
 4. **Start the service.** Run the appropriate command below and keep the service running. Reuse local Codex sign-in or API access when available. Ask the user to follow Codex prompts only if a separate sign-in is needed. Codex sign-in does not require Ego. Let the user handle system permissions, Ego onboarding and the six-digit check, which only confirms access to the local web app. Never copy credentials or approve an identity prompt on the user's behalf.
 5. **Verify and open.** Check the service as described below, open the local app and tell the user how to launch it again. If sign-in is pending, say so. Installation does not require sending a message, hiring extra agents or connecting Feishu.
 
-### One-time upgrade for standalone alpha.21 and earlier
+### One-time upgrade for standalone installations
+
+Ask Codex to “Follow the one-time upgrade steps in https://github.com/banzi-ai/banzi/blob/main/INSTALL.md to update my existing Banzi installation. Keep my team, skills and Feishu connections, then verify the running version.”
+
+Use the steps below when upgrading from alpha.68. Its launcher requires tools removed from this release, so it cannot install this version automatically. These steps also work for earlier standalone versions that cannot update automatically. Use the new launcher going forward, including for any existing startup shortcuts.
 
 1. **Identify the old installation.** Confirm it belongs to the current OS user. Record the version, launcher location, startup method and data folder. This procedure excludes original desktop installations, source checkouts and demos. If the installed version matches or exceeds the target, keep using it.
 2. **Stage the new version.** Download the official ZIP above and verify its SHA-256. Extract it into another empty folder and check dependencies. Keep the old launcher and files. Do not start a second instance.
@@ -113,6 +121,6 @@ Content-Length: 2
 {}
 ```
 
-本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.68`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.76`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.68`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.76`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

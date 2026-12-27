@@ -1,6 +1,11 @@
-"""A Horse reports from its own app, normally to its verified owner."""
+"""Verified owner DMs: daily reports and live one-shot Codex approvals."""
 
+import json
 import re
+import secrets
+import threading
+import time
+import unicodedata
 from datetime import datetime
 
 from banzi_inference import redact
@@ -392,3 +397,295 @@ def flush(bridge, now):
         return
     for rid in bridge.s.get(PENDING, []):
         send_one(bridge, rid, now)
+
+
+# Approvals only live while the original writer is listening. These are not
+# durable jobs, plan reports, chat messages or reusable authorizations.
+_APPROVAL_TTL = 600
+# Keep live six-digit prompts from the previous generation answerable.
+# A reply must match the entire code on its own verified, quoted receipt.
+_CODES = tuple(f"{n:02d}" for n in range(100))
+_REPLY = re.compile(r"[ \t\u3000]*(同意本次|拒绝|Approve once|Decline)[ \t\u3000]+([0-9]{2}|[0-9]{6})[ \t\u3000]*\r?\n?")
+_SECRET_VALUE = re.compile(
+    r"(?i)\b(?:bearer|authorization|cookie|password|passwd|api[_-]?key|"
+    r"access[_-]?key|private[_-]?key|secret|[\w-]*token|credential|client_secret)\b"
+    r"|(?:密码|密钥|令牌|凭证)\s*[:=：]|-----BEGIN |(?:sk-|gh[pousr]_|(?:ou|on|om|oc)_)[\w-]{10,}"
+    r"|https?://[^\s'\x22]*[?@#]|[\w+/=-]{52,}|<\s*/?\s*at\b|!\[.*?\]\(\s*img_"
+)
+
+
+def _show(value, cwd):
+    """Display the actual action, never a model's summary in its place."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError()
+    # Guest and room roots can include long opaque identifiers. Remove only
+    # this exact registered workspace before checking for credential material.
+    if cwd:
+        for root in (cwd, cwd.replace("\\", "/"), cwd.replace("\\", "\\\\")):
+            if len(root) > 3:
+                value = value.replace(root, tr("[当前工作区]", "[workspace]"))
+    if (len(value) > 6000 or _SECRET_VALUE.search(value)
+            or any(unicodedata.category(c) in ("Cf", "Cc", "Cs") and c not in "\r\n\t"
+                   for c in value)):
+        raise ValueError()
+    value = re.sub(r"(?i)([A-Z]:[/\\]Users[/\\]|/(?:Users|home)/)[^\\/\s'\x22]+",
+                   r"\1[account]", value)
+    # A single JSON string is data even for multiline commands. No injected
+    # Markdown fences, link labels or extra instruction lines.
+    return json.dumps(value, ensure_ascii=False).replace(chr(96), "\\u0060").replace("~", "\\u007e")
+
+
+def _permission_text(profile):
+    if not isinstance(profile, dict) or not profile or set(profile) - {"network", "fileSystem"}:
+        raise ValueError()
+    net, files = profile.get("network"), profile.get("fileSystem")
+    if net is not None and net != {"enabled": True}:
+        raise ValueError()
+    if files is not None and (not isinstance(files, dict) or
+                              set(files) - {"entries", "read", "write", "globScanMaxDepth"}):
+        raise ValueError()
+    if not (net or files):
+        raise ValueError()
+    result = []
+    if net:
+        result.append(tr("允许联网", "Network access"))
+    if files:
+        result.append(tr("文件权限 ", "File access ") + json.dumps(files, ensure_ascii=False))
+    return " | ".join(result)
+
+
+def _approval_action(chat, request, item):
+    p = request["params"]
+    cwd = chat["cwd"]
+    lines = []
+    allow, deny = {"decision": "accept"}, {"decision": "decline"}
+    if request["method"] == "item/commandExecution/requestApproval":
+        choices = p.get("availableDecisions")
+        if choices is not None:
+            if (not isinstance(choices, list) or "accept" not in choices
+                    or not ("decline" in choices or "cancel" in choices)):
+                raise ValueError()
+            if "decline" not in choices:
+                # Some servers only offer cancellation of the entire turn.
+                deny = {"decision": "cancel"}
+        kind = p.get("kind", "command")
+        title = {"command": tr("执行命令", "Run command"),
+                 "humanCommand": tr("命令需本人确认", "Human confirmation required"),
+                 "writeStdin": tr("向运行中的终端输入", "Send terminal input")}[kind]
+        if p.get("command"):
+            lines.append(_show(p["command"], cwd))
+        if p.get("networkApprovalContext"):
+            net = p["networkApprovalContext"]
+            if not net.get("host") or not net.get("protocol"):
+                raise ValueError()
+            lines.append(tr("连接 ", "Connect to ") +
+                         _show(net["protocol"] + "://" + net["host"], cwd))
+        if not lines:
+            raise ValueError()
+        if p.get("additionalPermissions"):
+            lines.append(_show(_permission_text(p["additionalPermissions"]), cwd))
+    elif request["method"] == "item/fileChange/requestApproval":
+        if (p.get("grantRoot") is not None or not item or item.get("type") != "fileChange"
+                or item.get("id") != p["itemId"] or not item.get("changes")):
+            raise ValueError()
+        title = tr("修改文件", "Change files")
+        for change in item["changes"]:
+            if not change.get("path") or not change.get("kind") or "diff" not in change:
+                raise ValueError()
+            lines.append(_show(json.dumps(change, ensure_ascii=False), cwd))
+    elif request["method"] == "item/permissions/requestApproval":
+        title = tr("申请权限，仅限本轮剩余时间", "Grant access for the rest of this turn only")
+        lines.append(_show(_permission_text(p["permissions"]), cwd))
+        allow = dict(scope="turn", permissions=p["permissions"])
+        deny = dict(scope="turn", permissions={})
+    else:
+        raise ValueError()
+    if p.get("cwd"):
+        lines.append(tr("目录 ", "Folder ") + _show(p["cwd"], cwd))
+    if p.get("reason"):
+        try:
+            reason = _show(p["reason"], cwd)
+        except ValueError:
+            reason = tr("含敏感信息，已隐藏", "Withheld for privacy")
+        lines.append(tr("申请理由 ", "Reason ") + reason)
+    details = "\n".join(lines)
+    if len(details.encode("utf-8")) > 8000:
+        raise ValueError()
+    return title, details, allow, deny
+
+
+def _approval_pin(bridge, t, chat, via):
+    """The first verified owner is the team lead. Other approved application
+    owners and custom report recipients must never get the lead's prompts."""
+    import dialogs
+
+    mid = chat["member"]
+    person = t["members"].get(mid)
+    base = t["chats"].get(chat["cid"])
+    a = t["apps"].get(via)
+    if (bridge._paused or bridge.stopping.is_set() or not t["owners"] or not a
+            or not person or not person.get("ready") or person.get("retired")
+            or chat["cid"] in t["revoked"] or not base or base.get("member") != mid
+            or not dialogs.matches(bridge.team, base, chat, include_help=True)
+            or key("union", a["principal"]) != t["owners"][0]):
+        return
+    dest = destination(t, via)
+    if not dest:
+        return
+    src = t["apps"].get(mid) or {}
+    return key(dest, chat["thread"], chat["cid"], mid, person["name"],
+               src.get("version", ""), src.get("principal", ""),
+               src.get("app", {}).get("client_id", ""))
+
+
+def _approval_board(bridge):
+    # Hot updates change the receiver but must not replace pending writers.
+    return vars(bridge._transport).setdefault("_owner_approvals", (threading.Lock(), {}))
+
+
+def _route_approval(bridge, chat):
+    with bridge.s.lock:
+        t = bridge.team.get()
+        for via in dict.fromkeys([chat["member"], "deputy", *t["apps"]]):
+            pipe = bridge.pipes.get(via)
+            if not pipe or bridge.status.get(via, {}).get("state") != "已连接":
+                continue
+            pin = _approval_pin(bridge, t, chat, via)
+            if pin:
+                a = t["apps"][via]
+                proof = dict(clientId=a["app"]["client_id"], principal=a["principal"])
+                return (via, pin, pipe, proof, a["app"]["user_info"]["open_id"],
+                        t["members"][chat["member"]]["name"])
+
+
+class _OwnerApproval:
+    def __init__(self, bridge, chat, respond):
+        self.bridge = bridge
+        self.chat = chat
+        self.respond = respond
+        self.lock, self.board = _approval_board(bridge)
+        self.done = threading.Event()
+        self.slot = None
+        self.expires = 0
+        self.codes = vars(bridge._transport).setdefault("_approval_codes", {})
+
+    def cancel(self):
+        with self.lock:
+            if self.done.is_set():
+                return False
+            self.done.set()
+            self.codes.pop(self, None)
+            if self.board.get(self.slot) is self:
+                del self.board[self.slot]
+            return True
+
+    def connected(self, via, pin, pipe):
+        b = self.bridge
+        with b.s.lock:
+            return (b.pipes.get(via) is pipe and b.status.get(via, {}).get("state") == "已连接"
+                    and _approval_pin(b, b.team.get(), self.chat, via) == pin)
+
+    def run(self, request, item):
+        try:
+            route = _route_approval(self.bridge, self.chat)
+            if not route or self.done.is_set():
+                return
+            via, self.pin, self.pipe, proof, to, name = route
+            label = _show(name, "")[1:-1]
+            header = tr("**需要班长确认**", "**Team lead confirmation required**")
+            try:
+                title, details, self.allow, self.deny = _approval_action(self.chat, request, item)
+                # Reserve before sending so concurrent prompts can use distinct
+                # codes. The original message ID always identifies the request.
+                with self.lock:
+                    if self.done.is_set():
+                        return
+                    used = set(self.codes.values())
+                    free = [code for code in _CODES if code not in used]
+                    self.code = self.codes[self] = secrets.choice(free or _CODES)
+                approve = tr("同意本次", "Approve once")
+                decline = tr("拒绝", "Decline")
+                text = (
+                    f"{header} · {title}\n\n```\n"
+                    + tr("申请人 ", "From ") + label + "\n" + details + "\n```\n\n"
+                    + tr("10 分钟内引用本条消息，复制回复 ", "Within 10 minutes, reply to this message with ")
+                    + f"`{approve} {self.code}`" + tr(" 或 ", " or ") + f"`{decline} {self.code}`"
+                    + tr("。仅对本条申请有效，超时不放行。", ". This request only. Expires without approval.")
+                )
+                if self.deny == {"decision": "cancel"}:
+                    text += tr("\n**拒绝会停止本轮任务。**", "\n**Declining stops this turn.**")
+                actionable = True
+            except (ValueError, TypeError, KeyError, AttributeError):
+                text = f"{header}\n\n`{label}`" + tr(
+                    " 的请求包含敏感内容、长期授权或无法完整展示的操作，未授权。请在原设备核查。",
+                    " requested a sensitive, persistent or undisplayable action. No approval granted. Check on the original device.")
+                actionable = False
+            if self.done.is_set() or not self.connected(via, self.pin, self.pipe):
+                return
+            result = self.pipe.call("send", timeout=35, to=to, planOwner=proof,
+                                    token=secrets.token_hex(16), text=text)
+            receipt = result.get("receipt")
+            if (self.done.is_set() or not actionable or result.get("state") != "飞书已接受"
+                    or not isinstance(receipt, str) or not re.fullmatch(r"om_[\w-]{1,128}", receipt, re.ASCII)
+                    or not self.connected(via, self.pin, self.pipe)):
+                return
+            with self.lock:
+                self.slot = (via, receipt)
+                if self.done.is_set() or self.slot in self.board:
+                    return
+                self.expires = time.monotonic() + _APPROVAL_TTL
+                self.board[self.slot] = self
+            while (remaining := self.expires - time.monotonic()) > 0:
+                if self.done.wait(min(remaining, 3)):
+                    return
+                if not self.connected(via, self.pin, self.pipe):
+                    return
+        except Exception:
+            # No command, credentials or uncertain delivery contents in logs.
+            pass
+        finally:
+            if self.cancel():
+                self.respond(None)
+
+
+def defer(bridge, chat, request, context, respond):
+    """Called under the writer lock. Do not perform any store or network I/O here."""
+    if not bridge or request["params"].get("threadId") != chat.get("thread"):
+        return None
+    ticket = _OwnerApproval(bridge, chat, respond)
+    threading.Thread(target=ticket.run, args=(request, context), daemon=True,
+                     name="owner-approval").start()
+    return ticket.cancel
+
+
+def receive(bridge, mid, a, x):
+    """Consume control replies even on catch-up. Never promote one to a model input."""
+    import bridge as channel
+
+    match = _REPLY.fullmatch(x.get("text") or "")
+    parent = x.get("parent_id")
+    lock, board = _approval_board(bridge)
+    with lock:
+        ticket = board.get((mid, parent)) if isinstance(parent, str) else None
+    if not ticket:
+        return bool(match)
+    if (not match or not secrets.compare_digest(ticket.code, match[2])
+            or x.get("type") != "in" or x.get("files") != [] or x.get("media")
+            or any(k in x for k in ("group", "groupProof", "groupName", "mediaProof"))
+            or x.get("from") != a["app"]["user_info"]["open_id"]
+            or x.get("union") and x["union"] != a["principal"]
+            or not re.fullmatch(r"oc_[\w-]+", x.get("chat") or "", re.ASCII)
+            or not re.fullmatch(r"om_[\w-]+", x.get("message") or "", re.ASCII)
+            or x["message"] == parent):
+        return True
+    # Take the ticket once under the store lock. Never call into a writer
+    # under either the registry or store lock (including after a hot update).
+    with bridge.s.lock:
+        t = bridge.team.get()
+        if (t["apps"].get(mid) != a or not t["owners"]
+                or channel.identify(a, x) != t["owners"][0]
+                or not ticket.connected(mid, ticket.pin, ticket.pipe)
+                or time.monotonic() >= ticket.expires or not ticket.cancel()):
+            return True
+    ticket.respond(ticket.allow if match[1] in ("同意本次", "Approve once") else ticket.deny)
+    return True

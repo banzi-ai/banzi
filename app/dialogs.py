@@ -12,7 +12,7 @@ import uuid
 from collections import Counter
 
 import banzi_inference
-from native import key, Rejected, Unknown
+from native import Busy, key, Rejected, Unknown
 from settings import tr
 from team import ensure
 
@@ -62,6 +62,31 @@ def _successor(chat, tid):
 def execution(team, chat):
     _, chain = _continuations(team, chat)
     return _successor(chat, chain[-1]) if chain else chat
+
+
+def idle_revision(api, chat):
+    """Check the original thread and queue without loading a long transcript."""
+    try:
+        reader = api.reader
+        meta = reader.read(chat, False)  # verifies thread, project and cwd
+        reader._require_idle(chat, meta)
+        page = reader.call("thread/turns/list", threadId=chat["thread"], cursor=None,
+                           limit=1, sortDirection="desc", itemsView="notLoaded")
+        rows = page["data"]
+        if not isinstance(rows, list) or len(rows) > 1:
+            raise Busy()
+        if not rows:
+            if page.get("nextCursor") not in (None, ""):
+                raise Busy()
+            return meta.get("updatedAt"), None
+        latest = rows[0]
+        if (not latest.get("id") or not latest.get("completedAt")
+                or latest.get("status") not in ("completed", "failed", "interrupted")):
+            raise Busy()
+        return meta.get("updatedAt"), latest["id"], latest["completedAt"], latest["status"]
+    except (Rejected, Unknown, KeyError, TypeError, AttributeError, ValueError, OSError) as exc:
+        # These were reads only. Never infer idleness from a missing response.
+        raise Busy() from exc
 
 
 def continue_idle(team, chat, source, tid, records):

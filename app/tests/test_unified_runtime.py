@@ -13,7 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import browser_tool
 import deputy
 import extensions
 import guest_config
@@ -190,8 +189,9 @@ class InstalledRuntime(unittest.TestCase):
             conn.start()
         args = self.spawn.call_args.args[0]
         env = self.spawn.call_args.kwargs["env"]
-        self.assertEqual(args[1:9], p["args"])
-        self.assertIn("mcp_servers={}", args)
+        self.assertEqual(args[1:4], ["app-server", "--listen", "stdio://"])
+        self.assertNotIn("windows.sandbox", str(args))
+        self.assertNotIn("ego_browser", str(args))
         self.assertNotIn('cli_auth_credentials_store="file"', args)
         self.assertEqual(env["CODEX_HOME"], "fixture")
         self.assertNotIn("BANZI_TEST_SECRET", env)
@@ -627,7 +627,8 @@ class InstalledRuntime(unittest.TestCase):
                              (self.guest / ".agents", "read"), (self.guest / "AGENTS.md", "read"),
                              (self.shared, "read")]:
             entries.append(dict(path=dict(type="path", path=str(path)), access=access))
-        meta = dict(active_permission_profile=dict(id=p["name"]), cwd=chat["cwd"],
+        entries.append(dict(path=dict(type="path", path=str(viz)), access="write"))
+        meta = dict(active_permission_profile=dict(id=":workspace"), cwd=chat["cwd"],
                     approval_policy=native.thread_permissions(chat, True)["approvalPolicy"],
                     approvals_reviewer="auto_review",
                     permission_profile=dict(network="restricted",
@@ -650,6 +651,7 @@ class InstalledRuntime(unittest.TestCase):
         payload = [dict(type="text", text="【飞书】fixture")]
         self.assertEqual(api._enqueue(chat, payload, "client"), ("example", "已入原队列"))
         api.reader.call.assert_called_once()
+        entries[-1]["path"]["path"] = str(viz.resolve())
         save(runtime_workspace_roots=[str(self.guest), str(viz.resolve())])
         self.assertTrue(native.desktop_proof(chat, thread, p))
         save(runtime_workspace_roots=[str(self.guest), str(viz.with_name("another"))])
@@ -671,11 +673,13 @@ class InstalledRuntime(unittest.TestCase):
         p = isolation.profile(self.guest, [self.shared])
         chat = dict(
             uid=self.guest.parent.name,
+            member=self.guest.name,
+            cid=self.guest.parent.name + ":" + self.guest.name,
             cwd=str(self.guest),
             thread="thread",
             verifiedProfile=p["name"],
         )
-        api = native.Native(self.guest, True, dict(p, desktopProof="saved"))
+        api = native.Native(self.guest, True, dict(p, desktopProof="workspace:saved"))
         api.reader.read = Mock(return_value={})
         api.reader.call = Mock(
             return_value={
@@ -686,12 +690,52 @@ class InstalledRuntime(unittest.TestCase):
         with patch("native.desktop_proof", return_value="other") as proof:
             with self.assertRaises(native.Busy):
                 api._enqueue(chat, payload, "client")
-            proof.return_value = "saved"
+            proof.return_value = "workspace:saved"
             self.assertEqual(api._enqueue(chat, payload, "client"), ("q", "已入原队列"))
             self.desktop.return_value = False
             with self.assertRaises(native.Busy):
                 api._enqueue(chat, payload, "client")
         api.reader.call.assert_called_once()
+
+    def test_verified_dm_and_room_pin_the_active_turn_and_steer_their_exact_queue_row(self):
+        profile = isolation.profile(self.guest, [self.shared])
+        uid, mid = self.guest.parent.name, self.guest.name
+        for group in (False, True):
+            with self.subTest(group=group):
+                c = dict(uid=uid, member=mid, cid=uid + ":" + mid, project="original",
+                         cwd=str(self.guest), thread="thread", group=group,
+                         verifiedProfile=profile["name"])
+                api = native.Native(self.guest, True, dict(profile, desktopProof="workspace:verified"))
+                payload = [dict(type="text", text="【飞书】test")]
+                item = dict(id="q", clientUserMessageId="client", input=payload)
+                turn = dict(id="active", status="inProgress")
+                api.reader.read = Mock(return_value=dict(name="Example", turns=[turn]))
+                api.reader.rows = Mock(return_value=[item])
+                api.reader.call = Mock(side_effect=[dict(data=[turn]), dict(queuedSubmission=item)])
+                self.run.reset_mock()
+                self.run.side_effect = None
+                self.run.return_value = subprocess.CompletedProcess([], 0, stdout=b"invoked")
+                with (patch("native.desktop_proof", return_value="workspace:verified") as proof,
+                      patch.object(native.os, "name", "nt"), patch.object(native, "Path", type(self.root))):
+                    pins = []
+                    self.assertEqual(api._enqueue(c, payload, "client", pin_target=pins.append),
+                                     ("q", "已入原队列"))
+                    self.assertEqual(pins, ["active"])
+                    args = ("Example", "q", "client", "active", ["【飞书】test"])
+                    for change in (dict(cid="owner:" + mid), dict(verifiedProfile="other"),
+                                   dict(cwd=str(self.owner))):
+                        with self.assertRaises(native.Busy):
+                            api.desktop_steer(dict(c, **change), *args)
+                    self.assertFalse(api.desktop_steer(c, *args[:3], "other", args[-1]))
+                    proof.return_value = "workspace:other"
+                    with self.assertRaises(native.Busy):
+                        api.desktop_steer(c, *args)
+                    self.run.assert_not_called()
+                    proof.return_value = "workspace:verified"
+                    self.assertTrue(api.desktop_steer(c, *args))
+                    self.run.assert_called_once()
+                    self.assertEqual([call.args[0] for call in api.reader.call.call_args_list],
+                                     ["thread/turns/list", "thread/queue/add"])
 
     def test_desktop_queue_only_invokes_exact_feishu_row(self):
         api = native.Native(self.workspace)
@@ -855,52 +899,48 @@ class InstalledRuntime(unittest.TestCase):
             self.assertFalse(invoke(prefix + "A"))
             self.run.assert_not_called()
 
-    def test_browser_profiles_do_not_cross_modes(self):
-        profile = "banzi_" + "f" * 16
-        registration = browser_tool.servers(profile)["ego_browser"]
-        self.assertEqual(registration["enabled_tools"], ["browser"])
-        self.assertEqual(registration["args"][-1], profile)
-        fetch = Mock(return_value={"result": "ok"})
-        msg = dict(
-            id=1,
-            method="tools/call",
-            params=dict(name="browser", arguments=dict(action="sites")),
-        )
-        self.assertFalse(browser_tool.respond(msg, fetch)["result"]["isError"])
-        msg["params"]["arguments"]["profile"] = "unrelated"
-        self.assertEqual(browser_tool.respond(msg, fetch)["error"]["code"], -32602)
-        fetch.assert_called_once()
-        with self.assertRaises(ValueError):
-            browser_tool.servers({"hashes": {}})
-        self.desktop.return_value = False
-        with self.assertRaises(ValueError):
-            browser_tool.servers(profile)
-        with (
-            patch("browser_tool.sqlite3.connect") as connect,
-            self.assertRaises(ValueError),
-        ):
-            browser_tool.read(profile, "browser", {"action": "sites"})
-        connect.assert_not_called()
+    def test_reopening_a_legacy_guest_does_not_register_saved_tool_definitions(self):
+        team = Team(self.workspace, api=Mock(), codec=SimpleNamespace(protect=bytes, unprotect=bytes))
+        self.addCleanup(team.s.db.close)
+        team.mockapi = None
+        profile = isolation.profile(self.guest, [self.shared])
+        old = ("ego_browser", "banziapi", "banziread")
+        profile.update(browser={"name": "legacy"}, desktopTools={
+            name: {"command": "unused-old-command"} for name in old
+        })
+        uid, mid = self.guest.parent.name, self.guest.name
+        chat = dict(uid=uid, member=mid, cid=uid + ":" + mid, cwd=str(self.guest),
+                    thread="original", project="example", verifiedProfile=profile["name"])
+        slot = "isolate:" + chat["cid"]
+        team.s.put(slot, profile)
+        with patch("team.is_guest_enabled", return_value=True):
+            api = team.client(chat)
+            self.assertIs(team.client(chat), api)
+        self.assertNotIn("desktopTools", api.profile)
+        self.assertNotIn("browser", api.profile)
+        self.assertEqual(team.s.get(slot), profile)
+        self.assertEqual(api.profile["name"], chat["verifiedProfile"])
+        self.spawn.assert_not_called()
 
-    def test_direct_ego_uses_scoped_local_call_and_pins_grant(self):
-        profile = "banzi_" + "d" * 16
-        msg = dict(id=1, method="tools/call",
-                   params=dict(name="browser", arguments=dict(action="read")))
-        browser_tool._session_grant.cache_clear()
-        self.addCleanup(browser_tool._session_grant.cache_clear)
-        with (
-            patch("http.client.HTTPConnection", side_effect=AssertionError("relay")),
-            patch("browser_tool._nonce", return_value="a" * 64) as grant,
-            patch("extensions.direct_ego", return_value={"controls": []}) as direct,
-        ):
-            self.assertFalse(browser_tool.respond(profile, msg)["result"]["isError"])
-            direct.assert_called_once_with(profile, "a" * 64, "browser", {"action": "read"})
-            direct.return_value = {"text": "a" * 64}
-            self.assertTrue(browser_tool.respond(profile, msg)["result"]["isError"])
-            grant.assert_called_once_with(profile)
-            direct.side_effect = RuntimeError("revoked")
-            self.assertTrue(browser_tool.respond(profile, msg)["result"]["isError"])
-            self.assertEqual(direct.call_count, 3)
+    def test_old_proxy_commands_never_reach_a_new_dm_or_group_writer(self):
+        profile = isolation.profile(self.guest, [self.shared])
+        profile["desktopTools"] = {
+            name: {"command": "unused-old-command"} for name in ("ego_browser", "banziapi", "banziread")
+        }
+        for group in (False, True):
+            with self.subTest(group=group), patch("native.codex_executable", return_value="mock-codex"), \
+                    patch("native.threading.Thread"):
+                conn = native._Connection(self.guest, True, profile)
+                conn.call = Mock(return_value={})
+                conn._write = Mock()
+                conn.start()
+                chat = dict(uid=self.guest.parent.name, cwd=str(self.guest), group=group,
+                            verifiedProfile=profile["name"])
+                config = conn.config(dict(model="example", effort="high"), chat)
+                self.assertNotIn("mcp_servers", config["config"])
+                self.assertNotIn("unused-old-command", str(self.spawn.call_args))
+                self.assertEqual(config["runtimeWorkspaceRoots"], [str(self.guest)])
+                self.assertFalse(config["config"]["memories.use_memories"])
 
     def test_reconcile_existing_guest_before_first_message(self):
         team = Mock(mockapi=False, lock=threading.RLock())
@@ -918,7 +958,7 @@ class InstalledRuntime(unittest.TestCase):
             receipt.changed = True
             extensions.refresh_guest_connectors(team)
             install.assert_called_once_with(team, c)
-            team.guide.assert_called_once_with(member, c)
+            team.guide.assert_called_once_with(member, c, refresh_only=True)
             receipt.changed = False
             extensions.refresh_guest_connectors(team)
             team.guide.assert_called_once()

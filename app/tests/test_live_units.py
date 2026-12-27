@@ -111,7 +111,7 @@ class ServiceTests(unittest.TestCase):
                 'def _handle_action(self, role, act, x, preference):\n        return "changed"')
         replace(self.next, "team.py", "def member(self, t, mid):",
                 "def member(self, t, mid):\n        import extensions\n"
-                '        return extensions._adapter("shared_read")')
+                '        return extensions')
         replace(self.next, "messages.py", "def _run_batch(self, cid, tid, t, c, base, m, api, todo):",
                 'def _run_batch(self, cid, tid, t, c, base, m, api, todo):\n        return "changed"')
         self.offer()
@@ -120,7 +120,7 @@ class ServiceTests(unittest.TestCase):
         owner = object.__new__(team.Team)
         owner.ego = team.space
         view = live._team_view(owner, current.runtime)
-        self.assertIs(view.member({}, ""), modules["shared_read"])
+        self.assertIs(view.member({}, ""), modules["extensions"])
         self.assertIs(view.ego, modules["team"].space)
         owner.ego = Mock()
         self.assertIs(view.ego, owner.ego)
@@ -132,38 +132,14 @@ class ServiceTests(unittest.TestCase):
             current.comm.connect("new", {})
             connect.assert_called_once_with("new", {})
 
-    def test_read_only_helper_uses_only_activated_bytes_and_keeps_its_session(self):
-        import base64
-        from hashlib import sha256
-        import io
-        import zipfile
-        import local_units as local
-
-        control = self.home / "control"
-        control.mkdir()
-        replace(self.next, "guest_browser.mjs", "// Fixed", "// Next")
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as archive:
-            for name in [k + ".py" for k in live._WORKERS] + [live._BROWSER]:
-                archive.write(self.next / name, f"Banzi-Community-{self.version}/{name}")
-        data = buf.getvalue()
-        release = local.source.Release(self.version, sha256(data).hexdigest(), len(data))
-        saved = control / (release.digest + ".zip")
-        saved.write_bytes(data)
-        (control / "pending.json").write_bytes(local._record(release, settings.VERSION))
-        with (patch("settings.desktop", return_value=True), patch.object(local, "_home", return_value=control),
-              patch.object(local, "_CONTROL", str(control))):
-            self.assertIsNone(local.browser_session())
-            (control / "pending.json").rename(control / "active.json")
-            session = local.browser_session()
-            adapter = session.__globals__["_adapter"]("scoped_browser")
-            self.assertEqual(adapter.settings.VERSION, self.version)
-            saved.write_bytes(data[:-1] + b"!")
-            with self.assertRaises(local.source.UpdateError):
-                local.browser_session()
-            script = base64.b64decode(adapter._browser_module.split(",", 1)[1])
-            self.assertIn(b"// Next", script)
-            self.assertIn((settings.BASE / "ego.mjs").as_uri().encode(), script)
+    def test_updates_do_not_restore_old_business_transports(self):
+        import local_units
+        self.offer()
+        modules = self.units.current.runtime.modules
+        self.assertFalse(hasattr(local_units, "browser_session"))
+        self.assertFalse(set(modules) & {"scoped_browser", "shared_read", "skill_api", "skill_clients"})
+        for name in ("serve_skill", "serve_read", "direct_ego", "guest_servers"):
+            self.assertFalse(hasattr(modules["extensions"], name))
 
     def test_no_partial_activation_on_failed_persistence_or_stale_candidate(self):
         original = self.units.current

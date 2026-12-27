@@ -79,7 +79,7 @@ def snapshot_store():
 
 @contextmanager
 def exclusive(private):
-    # Serialize the short check/create window across CLI, startup and MCP.
+    # Serialize the short check/create window across the CLI, startup and on-demand recovery.
     # A crash releases the OS lock, but deliberately leaves the intent file.
     require(private.resolve(strict=True) == private)
     path = private / "ego-check.lock"
@@ -194,8 +194,8 @@ def community_process():
 
 def instance(store):
     if settings.desktop():
-        # The existing enrollment pins OS user, executable and profile. An
-        # isolated MCP has no site packages, so use the same Python for psutil.
+        # The existing enrollment pins OS user, executable and profile.
+        # With -S, run the same Python with site packages for psutil.
         if sys.flags.no_site:
             raw = subprocess.check_output(
                 [
@@ -270,8 +270,26 @@ def probe(cli, name, expected=None):
     return row
 
 
+def conversation_space(member, uid):
+    """Stable full name for an owner, a direct contact or a room."""
+    require(isinstance(member, dict) and isinstance(uid, str))
+    if uid == "owner":
+        name = member.get("spaceName")
+        require(isinstance(name, str) and (PERSONAL.fullmatch(name) or COMMUNITY.fullmatch(name)))
+        return name
+    mid = member.get("id")
+    require(isinstance(mid, str) and re.fullmatch(r"[a-f0-9]{32}|deputy", mid) and HEX.fullmatch(uid))
+    # A room already has its own UID. No caller, member or room display
+    # name enters the label, even after a rename or a change of sender.
+    token = digest(["conversation-space-v1", mid, uid])
+    return f"Banzi · Chat-{token[:16]} · {token[16:28]}"
+
+
 def binding(store, mid):
-    team = store.get("team")
+    return _registered(store, store.get("team"), mid)
+
+
+def _registered(store, team, mid):
     member = team["members"][mid]
     name = member["spaceName"]
     require(
@@ -295,6 +313,29 @@ def binding(store, mid):
     return name, member["space"]
 
 
+def _target(store, mid, uid):
+    team = store.get("team")
+    registered = _registered(store, team, mid)
+    name = conversation_space(team["members"][mid], uid)
+    if uid == "owner":
+        return name, registered, None
+    cid = uid + ":" + mid
+    chat = team["chats"].get(cid)
+    require(
+        settings.is_guest_enabled() and chat and chat.get("cid") == cid and chat.get("member") == mid
+        and chat.get("uid") == uid and chat.get("thread")
+        and chat.get("verifiedProfile") and uid in team.get("people", {})
+        and cid not in team["revoked"] and uid not in team.get("owners", ())
+    )
+    # An exact match must never allow a conversation to take over a
+    # registered member space, even if that space is currently missing.
+    stem, suffix = name.rsplit(" · ", 1)
+    for other in team["members"].values():
+        label = str(other.get("spaceName", "")).casefold()
+        require(not label.endswith(" · " + suffix) and not label.startswith(stem.casefold() + " · "))
+    return name, registered, (chat["thread"], chat["verifiedProfile"], chat.get("project"))
+
+
 def record(path, text):
     with path.open("x", encoding="ascii") as stream:
         stream.write(text)
@@ -302,8 +343,13 @@ def record(path, text):
         os.fsync(stream.fileno())
 
 
+def chat_slot(mid, uid):
+    return "ego:chat:v1:" + digest([mid, uid])
+
+
 def ensure_space(
-    store, mid, *, authorize, expected_name=None, stop=None, enroll_only=False
+    store, mid, *, authorize, expected_name=None, stop=None, enroll_only=False, uid="owner",
+    chat_binding=None, expected_live=None,
 ):
     """Accept identity from the current roster, never a caller-supplied name or ID."""
     require(not os.environ.get("BANZI_TEST_CODEX_OFFLINE"))
@@ -312,13 +358,14 @@ def ensure_space(
 
         def check():
             require(stop is None or not stop.is_set())
-            authorize()
-            return binding(store, mid)
+            require(callable(authorize) and authorize() is not False)
+            return _target(store, mid, uid)
 
         initial = check()
-        name, _ = initial
+        name, (registered, _), _thread = initial
         require(expected_name is None or name == expected_name)
         live = instance(store)
+        require(expected_live is None or live == expected_live)
         key, _, cli, started = live
         pin = private / "ego-instance.v1"
         pending = private / ("ego-pending-" + digest([mid, name]))
@@ -326,12 +373,30 @@ def ensure_space(
         def verify():
             require(instance(store) == live and check() == initial)
 
+        def confirmed(row):
+            # Only service-verified conversations can enroll for the next
+            # restart. Never persist a browser number, tab, sender or label.
+            if uid != "owner" and chat_binding and callable(getattr(store, "put", None)):
+                try:
+                    store.put(chat_slot(mid, uid), digest([key, name, chat_binding]))
+                except (OSError, sqlite3.Error, RuntimeError):
+                    # A missing baseline disables only proactive restoration.
+                    pass
+            return row["id"]
+
         def pinned():
             if not settings.desktop():
                 require(file_ok(pin).read_text("ascii") == key)
 
-        if not settings.desktop() and pin.exists():
-            pinned()
+        if not settings.desktop():
+            if not pin.exists() and uid != "owner":
+                # Only a live, registered member binding can enroll a legacy
+                # installation. A derived name cannot vouch for the instance.
+                require(probe(cli, registered)["state"] == "present")
+                verify()
+                record(pin, key)
+            if pin.exists():
+                pinned()
         first = probe(cli, name)
         if first["state"] == "present":
             verify()
@@ -343,7 +408,7 @@ def ensure_space(
                 require(probe(cli, name) == first)
                 verify()
                 file_ok(pending).unlink()
-            return first["id"]
+            return confirmed(first)
         require(not enroll_only and first["state"] == "missing")
         pinned()
         # The restart worker and on-demand callers share one lock. Never
@@ -372,7 +437,7 @@ def ensure_space(
         require(probe(cli, name) == after)
         verify()
         file_ok(pending).unlink()
-        return after["id"]
+        return confirmed(after)
 
 
 def owner(store):
@@ -418,38 +483,6 @@ def remember_new(team, mid):
         return
 
 
-def shared(store, scope, record_hash):
-    from browser_tool import grant
-
-    require(not settings.desktop() and settings.is_guest_enabled())
-    cid = scope["cid"]
-    uid, mid = cid.split(":")
-    require(HEX.fullmatch(uid) and HEX.fullmatch(record_hash))
-    cwd = root() / "项目" / uid / mid
-
-    def authorize():
-        team = store.get("team")
-        c = team["chats"][cid]
-        profile = store.get("isolate:" + cid)
-        require(
-            c["cid"] == cid
-            and c["uid"] == uid
-            and c["member"] == mid
-            and cid not in team["revoked"]
-            and c.get("thread")
-            and c["verifiedProfile"] == profile["name"]
-            and profile["browser"] == scope
-            and Path(c["cwd"])
-            == Path(profile["cwd"])
-            == cwd.resolve(strict=True)
-            == cwd
-        )
-        current = grant(cwd, profile["shared"], team["members"][mid])
-        require(current == scope and record_hash in current["hashes"].values())
-
-    return ensure_space(store, mid, authorize=authorize, expected_name=scope["name"])
-
-
 def startup(team, stop, gate=None):
     """Run the same per-process guard as the existing desktop launcher."""
     if (
@@ -471,11 +504,6 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--identity"]:
             print(json.dumps(_desktop_instance()))
-        elif sys.argv[1:] == ["--shared"]:
-            scope, record_hash = json.loads(sys.stdin.buffer.read(65537))
-            with snapshot_store() as reader:
-                shared(reader, scope, record_hash)
-            print("BANZI_SPACE_VERIFIED")
         else:
             require(len(sys.argv) == 1)
             with snapshot_store() as reader:

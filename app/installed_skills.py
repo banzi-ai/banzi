@@ -1,20 +1,15 @@
-"""Load only administrator-pinned Skill providers. Never discover code in chats."""
+"""Read a pinned legacy hint for removal from an old project. No code is loaded."""
 
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
-from threading import RLock
-from types import ModuleType
 import json
 import os
 import re
-import sys
 
 import settings
 
 _BASE = Path(__file__).resolve().parent
-_LOCK = RLock()
-_MODULES = {}
 _SLUG = re.compile(r"[a-z][a-z0-9_-]{0,79}")
 _FILE = re.compile(r"[a-z][a-z0-9_-]{0,60}\.(?:py|json|mjs)")
 _HASH = re.compile(r"[a-f0-9]{64}")
@@ -105,26 +100,6 @@ def _registry():
         return {"files": {}, "entries": {}}
 
 
-def names():
-    return tuple(sorted(_registry()["files"]))
-
-
-def enabled():
-    return bool(_registry()["files"])
-
-
-def has_entry(name):
-    return name in _registry()["entries"]
-
-
-def registered(name):
-    return name in _registry()["files"]
-
-
-def has(name, filename):
-    return filename in _registry()["files"].get(name, {})
-
-
 def provider(filename):
     matches = [k for k, fileset in _registry()["files"].items() if filename in fileset]
     _require(len(matches) < 2)
@@ -142,38 +117,3 @@ def read(name, filename):
     data = _raw(_path(name, filename), 2 * 1024 * 1024)
     _require(sha256(data).hexdigest() == fileset[filename])
     return data
-
-
-def files(name):
-    result = {}
-    for filename in _registry()["files"].get(name, {}):
-        read(name, filename)
-        result[filename] = _path(name, filename)
-    return result
-
-
-def load(name, filename):
-    _require(isinstance(filename, str) and filename.endswith(".py"))
-    with _LOCK:
-        source = read(name, filename)
-        state = settings.runtime_root() / ".private"
-        path = _path(name, filename)
-        key = (path, state, sha256(source).hexdigest())
-        if key not in _MODULES:
-            internal = "_local_" + sha256(str(path).encode()).hexdigest()
-            mod = ModuleType(internal)
-            mod.__file__ = str(path)
-            mod.STATE_ROOT = state
-            sys.modules[internal] = mod
-            try:
-                exec(compile(source, str(path), "exec", dont_inherit=True), vars(mod))
-            except BaseException:
-                sys.modules.pop(internal, None)
-                raise
-            _MODULES[key] = mod
-        return _MODULES[key]
-
-
-def entry(name):
-    binding = _registry()["entries"].get(name)
-    return load(*binding) if binding else None

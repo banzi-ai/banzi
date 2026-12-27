@@ -79,6 +79,25 @@ class Forecast(TestCase):
         self.assertIn("预计贡献及能否达标", forecast.assess(body))
         self.assertIn("测算依据或缺少的证据", forecast.assess(body))
 
+    def test_waiting_reports_support_event_or_time_based_review(self):
+        for report in (
+            "目标周五交付。数据未更新，暂无可靠预测。数据更新后再判断。",
+            "等待验收结果，预计明日才有反馈，明早复查。",
+            "没有合适的补差办法，条件恢复后重新判断。",
+            "The review is pending. Reassess once the decision arrives.",
+            "No useful action today. Check tomorrow when the report arrives.",
+        ):
+            with self.subTest(report=report):
+                self.assertEqual(forecast.assess(report), [])
+        self.assertEqual(forecast.assess("原任务仍在审批，批复时再议。", waiting=True), [])
+        self.assertTrue(forecast.assess("", waiting=True))
+        self.assertTrue(forecast.assess("待定"))
+        self.assertIn("预计贡献及能否达标", forecast.assess("周五目标 20 份。明早复查。"))
+
+    def test_a_plan_can_be_valid_without_new_work(self):
+        body = "目标 30 份。按历史通过率预计到期 32 份。周五复查是否达标。"
+        self.assertEqual(forecast.assess(body), [])
+
     def test_no_credit_for_empty_labels_or_schedule(self):
         body = "**目标与差距**\n**今日行动**\n**预计结果**\n待定\n**测算依据**\n**验收与调整**\n[banzi-next 10:00]"
         self.assertEqual(forecast.assess(body), forecast.assess(""))

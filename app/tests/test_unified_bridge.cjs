@@ -15,7 +15,7 @@ test('desktop spaces follow the unique full binding, never allow a community rea
   const check = {name, id: 7, desktop: true};
   assert.equal(await run(check, api), 'BANZI_SPACE=7');
   await assert.rejects(run({...check, desktop: false}, api), /invalid space name/);
-  await assert.rejects(run({...check, read: {}}, api), /desktop read unavailable/);
+  await assert.rejects(run({...check, read: {}}, api), /invalid space request/);
   await assert.rejects(run({...check, id: undefined}, api), /name conflict/);
   assert.equal(await run({...check, id: 8}, api), 'BANZI_SPACE=7');
   spaces = [{...entry, name:'Other · ffffff'}, {...entry, id:0}];

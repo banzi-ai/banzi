@@ -1,9 +1,7 @@
 """Regression tests for isolated threads. No live Codex/Ego calls or DNS requests."""
 
-import base64
 import json
 import os
-import socket
 import subprocess
 import threading
 import tomllib
@@ -14,7 +12,6 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-import browser_tool as pages
 import extensions
 import guest_config
 import isolation
@@ -41,7 +38,6 @@ class DesktopResume(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, BANZI_ALLOW_GUESTS="1"))
         self.enterContext(patch.object(provider_config, "_local", (
             self.root / ".codex-community", self.home)))
-        self.enterContext(patch.object(extensions, "guest_servers", return_value={}))
         self.mid = "b" * 32
         self.skill = self.root / "skills" / "sample"
         (self.skill / ".local-api").mkdir(parents=True)
@@ -63,7 +59,7 @@ class DesktopResume(unittest.TestCase):
             if group else {self.mid: "sender"})
         cwd = self.root / "项目" / uid / self.mid
         cwd.mkdir(parents=True)
-        p = isolation.profile(cwd, [team.GUIDES / "banzi-common", self.skill], member=self.member)
+        p = isolation.profile(cwd, [team.GUIDES / "banzi-common", self.skill])
         cid = uid + ":" + self.mid
         c = dict(cid=cid, uid=uid, member=self.mid, group=group, cwd=str(cwd),
                  project="local-" + native.key(str(cwd.parent)), verifiedProfile=p["name"],
@@ -79,16 +75,14 @@ class DesktopResume(unittest.TestCase):
             self.assertTrue(extensions.sync_local_guest(self.t, c))
             cfg = tomllib.loads(path.read_text(encoding="utf8"))
             self.assertNotIn(b"private-program", path.read_bytes())
-            self.assertEqual(cfg["mcp_servers"], {"personal": {"enabled": False}})
-            self.assertFalse(cfg["features"]["hooks"])
-            self.assertTrue(cfg["features"]["skip_host_skill_discovery"])
-            profile = self.records["isolate:" + c["cid"]]
-            cli = tomllib.loads("\n".join(profile["args"][1::2]))
-            self.assertEqual(cfg["default_permissions"], c["verifiedProfile"])
-            self.assertEqual(cfg["permissions"], cli["permissions"])
-            policy = cfg["permissions"][c["verifiedProfile"]]
-            self.assertFalse(policy["network"]["enabled"])
-            self.assertEqual(policy["filesystem"][str(self.skill / ".local-api")], "none")
+            self.assertNotIn("mcp_servers", cfg)
+            self.assertNotIn("features", cfg)
+            self.assertNotIn("notify", cfg)
+            self.assertEqual(cfg["memories"], {"use_memories": False, "generate_memories": False})
+            self.assertEqual(cfg["default_permissions"], ":workspace")
+            self.assertNotIn("permissions", cfg)
+            self.assertNotIn("windows", cfg)
+            self.assertNotIn("shell_environment_policy", cfg)
             self.assertEqual(cfg["approval_policy"], native.thread_permissions(c, True)["approvalPolicy"])
             with patch("guest_config._replace", side_effect=AssertionError("duplicate write")):
                 self.assertTrue(extensions.sync_local_guest(self.t, dict(c)))
@@ -105,6 +99,45 @@ class DesktopResume(unittest.TestCase):
         self.assertFalse(extensions.sync_local_guest(self.t, group))
         self.assertFalse(two.exists())
         self.assertEqual(self.config.read_bytes(), self.original)
+
+    def test_upgrade_managed_dm_and_group_keeps_identity_without_legacy_browser(self):
+        for group in (False, True):
+            c, path = self.make(group=group)
+            saved = self.records["isolate:" + c["cid"]]
+            old = str(self.skill / ".local-api")
+            self.assertNotIn(old, saved["files"])
+            files = {}
+            for key, value in saved["files"].items():
+                files[key] = value
+                if key == str(self.skill):
+                    files[old] = "none"
+            saved["files"] = files
+            saved["args"] = isolation._legacy_args(saved)
+            if group:
+                del saved["files"]
+            else:
+                del saved["args"]
+            self.assertNotIn(old, isolation.runtime(saved, Path(c["cwd"])))
+            saved["browser"] = {"root": str(self.root), "hashes": {"old": "old"}}
+            original = dict(c)
+            raw = ('default_permissions = "' + c["verifiedProfile"] + '"\n'
+                   '[windows]\nsandbox = "mxc"\n'
+                   '[mcp_servers.ego_browser]\ncommand = "old"\n'
+                   '[mcp_servers.personal]\nenabled = false\n'
+                   '[mcp_servers.retired]\ncommand = "removed"\ntools.query.approval_mode = "approve"\n').encode()
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(guest_config._LOCAL + guest_config._digest(raw).encode() + b"\n" + raw)
+            self.assertTrue(extensions.sync_local_guest(self.t, c))
+            self.assertEqual(c, original)
+            config = tomllib.loads(path.read_text("utf8"))
+            self.assertEqual(config["default_permissions"], ":workspace")
+            self.assertEqual(config["approval_policy"], "on-request")
+            self.assertNotIn("mcp_servers", config)
+            self.assertNotIn("windows", config)
+            self.assertNotIn("approve", path.read_text("utf8"))
+            self.assertTrue(self.config.read_bytes().startswith(self.original))
+            with patch("guest_config._replace", side_effect=AssertionError("replayed migration")):
+                self.assertTrue(extensions.sync_local_guest(self.t, c))
 
     def test_manual_settings_foreign_home_and_conflicting_grants_stay_untouched(self):
         c, path = self.make()
@@ -135,30 +168,25 @@ class DesktopResume(unittest.TestCase):
         self.assertFalse(path.exists())
         self.records[key] = isolation.profile(Path(c["cwd"]), [team.GUIDES / "banzi-common"])
         self.assertTrue(extensions.sync_local_guest(self.t, c))
-        self.assertNotIn(str(self.skill), tomllib.loads(path.read_text("utf8"))[
-            "permissions"][c["verifiedProfile"]]["filesystem"])
-        self.records[key]["args"] += ["-c", "features.hooks=true"]
+        self.assertNotIn(str(self.skill), path.read_text("utf8"))
+        self.records[key]["args"] = ["-c", "features.hooks=true"]
         self.assertFalse(extensions.sync_local_guest(self.t, c))
         self.assertFalse(path.exists())
         self.assertEqual(self.config.read_bytes(), self.original)
 
-    def test_only_the_active_scoped_connector_can_reopen_in_a_project(self):
+    def test_legacy_saved_tools_never_override_personal_tools(self):
         c, path = self.make(group=True)
-        self.config.write_bytes(self.original + b'\n[mcp_servers.ego_browser]\ncommand="other"')
-        profile = c["verifiedProfile"]
-        self.records["isolate:" + c["cid"]]["desktopTools"] = {"rogue": {}}
-        approved = pages.servers(profile)
-        with patch.object(extensions, "guest_servers", return_value=approved):
-            self.assertTrue(extensions.sync_local_guest(self.t, c))
-        tools = tomllib.loads(path.read_text("utf8"))["mcp_servers"]
-        self.assertEqual(tools, {
-            "ego_browser": {"enabled": False}, "personal": {"enabled": False},
-            "banzi_ego_browser": approved["ego_browser"]})
-        self.assertEqual(tools["banzi_ego_browser"]["args"][-1], profile)
-        approved["ego_browser"]["args"][0:1] = ["-c", "invalid"]
-        with patch.object(extensions, "guest_servers", return_value=approved):
-            self.assertFalse(extensions.sync_local_guest(self.t, c))
+        personal = self.original + b'\n[mcp_servers.ego_browser]\ncommand="other"'
+        self.config.write_bytes(personal)
+        self.records["isolate:" + c["cid"]]["desktopTools"] = {"rogue": {"command": "untrusted"}}
+        self.assertTrue(extensions.sync_local_guest(self.t, c))
+        self.assertNotIn("mcp_servers", tomllib.loads(path.read_text("utf8")))
+        self.assertTrue(self.config.read_bytes().startswith(personal))
+        self.assertNotIn(b"untrusted", path.read_bytes())
+        self.state["revoked"].append(c["cid"])
+        self.assertFalse(extensions.sync_local_guest(self.t, c))
         self.assertFalse(path.exists())
+        self.assertEqual(self.config.read_bytes(), personal)
 
     def test_edited_file_and_user_permissions_take_precedence(self):
         c, path = self.make()
@@ -207,8 +235,7 @@ class Fixture(unittest.TestCase):
         self.cwd = self.root / "项目" / self.uid / "helper"
         self.shared = self.root / "skills" / "brief"
         self.home = self.root / ".codex-community"
-        self.file = self.root / ".private" / "banzi-pages.json"
-        for p in (self.cwd, self.home, self.file.parent, self.shared):
+        for p in (self.cwd, self.home, self.shared):
             p.mkdir(parents=True)
         skill = self.shared / "SKILL.md"
         skill.write_text("Example", "utf8")
@@ -221,14 +248,7 @@ class Fixture(unittest.TestCase):
             spaceName="Banzi · Helper · abcdef987654",
             business={"brief": str(skill)},
         )
-        self.record = dict(url="https://reports.example.org/team", selector="#orders")
-        self.file.write_text(
-            json.dumps(
-                {"brief": {"daily": self.record}, "other": {"secret": self.record}}
-            ),
-            "utf8",
-        )
-        self.p = isolation.profile(self.cwd, [self.shared], member=self.member)
+        self.p = isolation.profile(self.cwd, [self.shared])
         self.api = native._Connection(self.cwd, True, self.p)
         self.chat = dict(
             uid=self.uid,
@@ -252,7 +272,7 @@ class Isolation(Fixture):
             self.assertNotIn("secret-value", text)
         self.assertIsNone(native.guest_diagnostic("unrelated"))
 
-    def test_guest_receives_complete_named_profile_and_only_approved_mcp(self):
+    def test_guest_receives_owner_workspace_and_no_browser_wrapper(self):
         with (
             patch.dict(os.environ, CODEX_HOME=str(self.home), PRIVATE_TOKEN="no"),
             patch("native.subprocess.Popen") as process,
@@ -268,21 +288,13 @@ class Isolation(Fixture):
         cfg = tomllib.loads(
             "\n".join(args[i + 1] for i, s in enumerate(args) if s == "-c")
         )
-        self.assertEqual(cfg["default_permissions"], self.p["name"])
-        policy = cfg["permissions"][cfg["default_permissions"]]
-        self.assertFalse(policy["network"]["enabled"])
-        self.assertEqual(policy["filesystem"][str(self.cwd)], "write")
-        self.assertEqual(policy["filesystem"][str(self.shared)], "read")
-        self.assertEqual(policy["filesystem"][str(self.cwd / ".codex")], "none")
-        self.assertEqual(policy["filesystem"][str(self.cwd / "guidance")], "read")
-        self.assertEqual(list(cfg["mcp_servers"]), ["ego_browser"])
-        self.assertEqual(
-            cfg["mcp_servers"]["ego_browser"]["enabled_tools"], ["banzi_page"]
-        )
-        self.assertNotIn(self.record["url"], str(args))
+        self.assertNotIn("default_permissions", cfg)
+        self.assertNotIn("windows", cfg)
+        self.assertNotIn("mcp_servers", cfg)
+        self.assertNotIn(str(self.shared), str(args))
         thread = self.api.config(self.member, self.chat)
-        self.assertEqual(thread["permissions"], self.p["name"])
-        self.assertEqual(thread["config"]["mcp_servers"], cfg["mcp_servers"])
+        self.assertEqual(thread["permissions"], ":workspace")
+        self.assertNotIn("mcp_servers", thread["config"])
         self.assertEqual(thread["runtimeWorkspaceRoots"], [str(self.cwd)])
 
     def test_stale_cli_options_paths_and_profiles_rejected(self):
@@ -297,6 +309,30 @@ class Isolation(Fixture):
         for path in (self.root, self.cwd, self.cwd.parent):
             with self.assertRaises(native.Rejected):
                 isolation.profile(self.cwd, [path])
+
+    def test_old_skill_exclusions_are_inert_and_must_match_exactly(self):
+        old = str(self.shared / ".local-api")
+        files = {}
+        for key, value in self.p["files"].items():
+            files[key] = value
+            if key == str(self.shared):
+                files[old] = "none"
+        saved = dict(self.p, files=files)
+        saved["args"] = isolation._legacy_args(saved)
+        self.assertEqual(isolation.runtime(saved, self.cwd), self.p["files"])
+        for changed in (
+            {**files, old: "read"},
+            {**files, str(self.home / ".local-api"): "none"},
+            {**files, str(self.cwd): "read"},
+        ):
+            bad = dict(saved, files=changed)
+            bad["args"] = isolation._legacy_args(bad)
+            with self.assertRaises(native.Rejected):
+                isolation.runtime(bad, self.cwd)
+        with self.assertRaises(native.Rejected):
+            isolation.runtime(dict(saved, files=self.p["files"]), self.cwd)
+        with self.assertRaises(native.Rejected):
+            isolation.runtime(dict(saved, args=saved["args"] + ["-c", "features.hooks=true"]), self.cwd)
 
     def test_owner_reader_cannot_read_guest_and_guest_cannot_read_owner(self):
         owner = native._Connection(self.root)
@@ -416,9 +452,10 @@ class QueueConflict(Fixture):
 
         with (patch.object(native.os, "name", "nt"), patch.object(native, "Path", type(self.root)),
               patch.object(messages.dialogs, "codex_name", return_value="Helper")):
-            guide(self.chat, dict(job, cid=self.chat["cid"], thread=self.chat["thread"]))
             guide(self.owner, dict(job, targetTurn="earlier"))
             dispatcher.change.assert_not_called()
+            # A guest is eligible, but never on the owner's reader.
+            guide(self.chat, dict(job, cid=self.chat["cid"], thread=self.chat["thread"]))
             guide(dict(self.owner, project="elsewhere"), job)
             guide(self.owner, dict(job, queue_id="other"))
             self.run.assert_not_called()
@@ -426,6 +463,29 @@ class QueueConflict(Fixture):
         self.run.assert_called_once()
         self.assertTrue(dispatcher.change.call_args.kwargs["guideRequested"])
         self.api.reader.call.assert_not_called()
+
+    def test_standalone_dm_and_room_can_guide_only_their_original_workspace(self):
+        for group in (False, True):
+            with self.subTest(group=group):
+                client = native.Native(self.cwd, True, self.p)
+                c = dict(self.chat, group=group)
+                thread = dict(name="Helper", id=c["thread"], cwd=c["cwd"], turns=[self.turn])
+                client.reader.call = Mock(return_value=dict(thread=thread))
+                client.reader.rows = Mock(return_value=[self.item])
+                args = ("Helper", "q", "client", "active", [self.payload[0]["text"]])
+                self.run.reset_mock()
+                with patch.object(native.os, "name", "nt"), patch.object(native, "Path", type(self.root)):
+                    for changed in (dict(project="wrong"), dict(cwd=self.owner["cwd"]),
+                                    dict(cid=self.owner["cid"])):
+                        self.assertFalse(client.desktop_steer(dict(c, **changed), *args))
+                    client.reader.call.assert_not_called()
+                    self.run.assert_not_called()
+                    self.assertTrue(client.desktop_steer(c, *args))
+                    self.run.assert_called_once()
+                    thread["id"] = "other"
+                    with self.assertRaises(native.Rejected):
+                        client.desktop_steer(c, *args)
+                    self.run.assert_called_once()
 
 
 class Insertion(Fixture):
@@ -441,6 +501,18 @@ class Insertion(Fixture):
 
     def send(self):
         return self.api.send(self.member, self.chat, self.payload, "client")
+
+    def test_unconfirmed_steer_does_not_reassign_feedback(self):
+        self.api._input_client = "before"
+        self.api.read = Mock(return_value=self.active)
+        self.api.call = Mock(return_value=dict(turnId="turn", clientUserMessageId="other"))
+        with self.assertRaises(native.Unknown):
+            self.send()
+        self.assertEqual(self.api._input_client, "before")
+        self.api.call = Mock(side_effect=native.Busy)
+        with self.assertRaises(native.Busy):
+            self.send()
+        self.assertEqual(self.api._input_client, "before")
 
     def test_immediate_followup_during_history_lag(self):
         self.api.read = Mock(return_value=self.active)
@@ -524,7 +596,7 @@ class Collaboration(Fixture):
         self.resume = dict(
             thread=self.pre, cwd=self.c["cwd"], approvalsReviewer="auto_review",
             approvalPolicy=native.thread_permissions(self.c, guest)["approvalPolicy"],
-            activePermissionProfile=dict(id=self.c.get("verifiedProfile", ":workspace")),
+            activePermissionProfile=dict(id=":workspace"),
             runtimeWorkspaceRoots=[self.c["cwd"]],
             sandbox=dict(type="workspaceWrite", networkAccess=False,
                          writableRoots=[self.c["cwd"]], excludeTmpdirEnvVar=guest,
@@ -855,8 +927,12 @@ class Collaboration(Fixture):
                     self.assertEqual(self.methods().count("thread/resume"), index)
                     self.client._enqueue.assert_not_called()
 
-    def held_desktop(self):
-        self.target(guest=False, desktop=True)
+    def held_desktop(self, *, guest=False):
+        self.target(guest=guest, desktop=True)
+        if guest:
+            self.c["verifiedProfile"] = settings.profile_name(self.cwd)
+            self.client.profile = dict(self.p, name=self.c["verifiedProfile"])
+            self.api.profile = self.client.profile
         self.resume = native.OtherWriter("thread/resume")
         self.payload = [dict(type="text", text="【协作】Original", text_elements=[])]
         home = self.root / "home"
@@ -947,14 +1023,30 @@ class Collaboration(Fixture):
             self.send()
         self.assertNotIn("thread/queue/add", self.methods())
 
-    def test_handoff_never_for_guests_or_standalone(self):
+    def test_idle_handoff_uses_the_same_checks_for_dm_and_group_help(self):
+        for group in (False, True):
+            with self.subTest(group=group):
+                self.held_desktop(guest=True)
+                self.c["group"] = group
+                self.assertEqual(self.send(), ("entry", "已入原队列"))
+                self.assertEqual(self.methods(), ["thread/read", "thread/queue/list", "thread/resume",
+                                                 "thread/read", "thread/read", "thread/queue/list", "thread/queue/add"])
+                self.held_desktop(guest=True)
+                self.c["group"] = group
+                self.client.profile["desktopProof"] = "workspace:different"
+                with self.assertRaises(native.Busy):
+                    self.send()
+                self.assertNotIn("thread/queue/add", self.methods())
+
+    def test_handoff_rejects_unverified_policy_or_non_desktop(self):
         self.payload = [dict(type="text", text="【协作】Original")]
         for guest, desktop in ((True,True), (True,False), (False,False)):
             self.target(guest=guest, desktop=desktop)
             self.resume = native.OtherWriter("thread/resume")
             with self.assertRaises(native.Busy):
                 self.send()
-            self.assertEqual(self.methods(), ["thread/read","thread/queue/list","thread/resume"])
+            self.assertEqual(self.methods(), ["thread/read","thread/queue/list","thread/resume"]
+                             + (["thread/read"] if desktop else []))
 
     def test_unknown_preflight_is_safe_to_wait_but_does_not_submit(self):
         self.resume = native.Unknown()
@@ -1061,183 +1153,6 @@ class Collaboration(Fixture):
         with self.assertRaises(native.Unknown):
             self.send()
         self.assertNotIn("turn/start", self.methods())
-
-
-class Browser(Fixture):
-    def setUp(self):
-        super().setUp()
-        self.scope = self.p["browser"]
-
-    def test_only_granted_member_skills(self):
-        self.assertEqual(self.p["pages"], ["brief.daily"])
-        self.assertEqual(json.loads(pages.fetch(self.scope, {})), ["brief.daily"])
-        self.assertFalse(pages.grant(self.cwd, [], self.member))
-        self.assertFalse(
-            pages.grant(self.cwd, [self.shared], dict(self.member, id="other"))
-        )
-        self.assertFalse(
-            pages.grant(self.cwd, [self.shared], dict(self.member, business={}))
-        )
-        self.file.write_text("broken", "utf8")
-        self.assertFalse(
-            isolation.profile(self.cwd, [self.shared], member=self.member)["browser"]
-        )
-
-    def test_real_stdio_helper_lists_only_granted_names_without_browser(self):
-        config = pages.servers(self.scope)["ego_browser"]
-        requests = [
-            dict(id=1, method="initialize", params=dict(protocolVersion="2025-06-18")),
-            dict(method="notifications/initialized"),
-            dict(id=2, method="tools/list"),
-            dict(
-                id=3, method="tools/call", params=dict(name="banzi_page", arguments={})
-            ),
-            dict(
-                id=4,
-                method="tools/call",
-                params=dict(name="banzi_page", arguments=dict(page="other.secret")),
-            ),
-        ]
-        proc = subprocess.run(
-            [config["command"], *config["args"]],
-            cwd=config["cwd"],
-            capture_output=True,
-            check=True,
-            timeout=10,
-            input=b"".join(json.dumps(r).encode() + b"\n" for r in requests),
-        )
-        init, tools, read, denied = [
-            json.loads(line) for line in proc.stdout.splitlines()
-        ]
-        self.assertEqual(init["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual([t["name"] for t in tools["result"]["tools"]], ["banzi_page"])
-        self.assertEqual(
-            json.loads(read["result"]["content"][0]["text"]), ["brief.daily"]
-        )
-        self.assertTrue(denied["result"]["isError"])
-        self.assertNotIn(self.record["url"].encode(), proc.stdout)
-
-    def test_never_processes_arbitrary_browser_arguments(self):
-        with patch("browser_tool.read") as read:
-            for args in (
-                dict(page="other.secret"),
-                dict(page="brief.daily", url=self.record["url"]),
-                dict(page="brief.daily", action="click"),
-                dict(page="brief.daily", selector="body"),
-                dict(action="evaluate"),
-            ):
-                with self.assertRaises(ValueError):
-                    pages.fetch(self.scope, args)
-            read.assert_not_called()
-        query = dict(
-            id=1,
-            method="tools/call",
-            params=dict(name="banzi_page", arguments={"page": "brief.daily"}),
-        )
-        with patch("browser_tool.read", side_effect=RuntimeError("hidden")):
-            result = pages.respond(self.scope, query)
-            self.assertTrue(result["result"]["isError"])
-            self.assertNotIn("hidden", str(result))
-
-    def test_disable_and_change_revokes_an_active_grant(self):
-        def revoke(*args):
-            self.file.write_text("{}", "utf8")
-            return "stale result"
-
-        with patch("browser_tool.read", side_effect=revoke) as read:
-            with self.assertRaises(ValueError):
-                pages.fetch(self.scope, dict(page="brief.daily"))
-            edited = dict(self.record, selector="#other")
-            self.file.write_text(json.dumps({"brief": {"daily": edited}}), "utf8")
-            with self.assertRaises(ValueError):
-                pages.fetch(self.scope, dict(page="brief.daily"))
-            read.assert_called_once()
-
-    def test_private_addresses_and_noncanonical_locations_never_reach_ego(self):
-        for url in (
-            "http://reports.example.org/team",
-            "https://team.local/",
-            "https://user:pass@reports.example.org/",
-            "https://127.0.0.1/",
-            "https://[::1]/",
-            "https://reports.example.org:8443/",
-            "https://reports.example.org/team#x",
-            "https://reports.example.org/?id=1",
-            "https://reports.example.org/%2e%2e/",
-            "https://reports.example.org/../",
-        ):
-            self.assertFalse(pages.valid_url(url))
-        for address in (
-            "::1",
-            "169.254.1.1",
-            "192.168.0.1",
-            "127.0.0.1",
-            "10.0.0.1",
-            "fc00::1",
-            "224.0.0.1",
-        ):
-            with (
-                patch.object(
-                    socket,
-                    "getaddrinfo",
-                    return_value=[(None, None, None, None, (address, 443))],
-                ),
-                patch("browser_tool.subprocess.run") as run,
-                self.assertRaises(ValueError),
-            ):
-                pages.read(self.scope, self.record)
-            run.assert_not_called()
-
-    def test_only_missing_space_invokes_host_once_without_replaying_read(self):
-        for marker, expected in [(b"BANZI_PAGE_MISSING", 2), (b"busy", 1)]:
-            with (
-                patch.object(pages, "permitted_host", return_value=True),
-                patch.object(pages.shutil, "which", return_value=str(self.root / "mock-ego")),
-                patch.object(pages.subprocess, "run", side_effect=[
-                    SimpleNamespace(returncode=0, stdout=b"", stderr=marker),
-                    SimpleNamespace(returncode=0, stdout=b"BANZI_SPACE_VERIFIED\n"),
-                ]) as run,
-                self.assertRaises(pages.SpaceRestored if expected == 2 else ValueError),
-            ):
-                pages.fetch(self.scope, {"page": "brief.daily"})
-            self.assertEqual(run.call_count, expected)
-            if expected == 2:
-                self.assertEqual(run.call_args.args[0][-1], "--shared")
-                data = json.loads(run.call_args.kwargs["input"])
-                self.assertEqual(data, [self.scope, pages.digest(self.record)])
-                self.assertNotIn(self.record["url"], str(data))
-
-    def test_ego_reply_is_scoped_and_decoded(self):
-        line = b"BANZI_PAGE=" + base64.b64encode("Visible metric".encode()) + b"\n"
-        with (
-            patch.object(
-                socket,
-                "getaddrinfo",
-                return_value=[(None, None, None, None, ("8.8.8.8", 443))],
-            ),
-            patch(
-                "browser_tool.shutil.which", return_value=str(self.root / "mock-ego")
-            ),
-            patch(
-                "browser_tool.subprocess.run",
-                return_value=SimpleNamespace(returncode=0, stdout=b"", stderr=line),
-            ) as run,
-        ):
-            self.assertEqual(
-                pages.fetch(self.scope, dict(page="brief.daily")), "Visible metric"
-            )
-            command = run.call_args.args[0]
-            self.assertEqual(command[1:3], ["nodejs", "-e"])
-            data = json.loads(base64.b64decode(command[3].split("'")[1]))
-            self.assertEqual(
-                data,
-                dict(
-                    id=self.member["space"],
-                    name=self.member["spaceName"],
-                    read=self.record,
-                ),
-            )
-            self.assertNotIn("other", str(data))
 
 
 class HistoryReaders(unittest.TestCase):
@@ -1504,6 +1419,93 @@ class WriterLifecycleTests(unittest.TestCase):
         api.close = Mock()
         api.read = Mock(return_value={"status": {"type": "active"}})
         return api
+
+    def test_headless_client_never_decides_server_approvals_or_logs_arguments(self):
+        api = self.writer()
+        proc = api.proc
+        self.client._bind_feedback(api)
+        params = dict(threadId=api.resumed, turnId=api.turn, conversationId=api.resumed,
+                      command="private-command", grantRoot="private-root", reason="private-reason")
+        methods = [
+            "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+            "item/permissions/requestApproval", "mcpServer/elicitation/request",
+            "applyPatchApproval", "execCommandApproval", "account/chatgptAuthTokens/refresh",
+            "item/tool/call", "unknown",
+        ]
+        proc.stdout.__iter__ = Mock(return_value=iter([
+            json.dumps(dict(id=i, method=method, params=params)) for i, method in enumerate(methods)
+        ]))
+        api._read(proc)
+        replies = [json.loads(call.args[0]) for call in proc.stdin.write.call_args_list]
+        self.assertEqual([x["id"] for x in replies], list(range(len(methods))))
+        for r in replies:
+            self.assertEqual(set(r), {"id", "error"})
+            self.assertEqual(r["error"], dict(code=-32601, message="Unsupported Codex server request"))
+        self.assertEqual(self.client._feedback.read("thread-1", "first"), ([
+            "command:interactive", "file:interactive", "permissions:interactive", "tool:interactive"], []))
+        self.assertNotIn("private-", str(replies) + str(self.client._feedback.rows))
+
+    def test_unsupported_prompt_preserves_codex_review_and_following_rpc(self):
+        api = self.writer()
+        proc = api.proc
+        self.client._bind_feedback(api)
+        params = dict(threadId=api.resumed, turnId=api.turn)
+        reply = Mock()
+        api.wait[71] = reply
+        messages = [
+            dict(method="item/autoApprovalReview/completed", params=dict(
+                params, action=dict(type="command"), review=dict(status="approved"))),
+            dict(id="prompt", method="item/commandExecution/requestApproval", params=dict(
+                params, kind="humanCommand", networkApprovalContext=dict(host="private-host"))),
+            dict(method="item/autoApprovalReview/completed", params=dict(
+                params, action=dict(type="applyPatch"), review=dict(status="denied"))),
+            dict(id=71, result=dict(ok=True)),
+        ]
+        proc.stdout.__iter__ = Mock(return_value=map(json.dumps, messages))
+        api._read(proc)
+        proc.stdin.write.assert_called_once()
+        response = json.loads(proc.stdin.write.call_args.args[0])
+        self.assertEqual(response["id"], "prompt")
+        self.assertNotIn("result", response)
+        self.assertEqual(response["error"]["code"], -32601)
+        reply.put.assert_any_call(messages[-1])
+        self.assertEqual(self.client._feedback.read("thread-1", "first"),
+                         (["file:denied", "network:interactive"], []))
+        self.assertNotIn("private-host", str(response) + str(self.client._feedback.rows))
+
+    def test_auto_review_keeps_only_correct_writer_and_turn(self):
+        api = self.writer()
+        self.client._bind_feedback(api)
+        def notify(p, state, **kw):
+            data = dict(threadId=api.resumed, turnId=api.turn, action=dict(type="networkAccess"),
+                        review=dict(status=state, rationale="private-review"))
+            api._notice(p, dict(method="item/autoApprovalReview/completed", params={**data, **kw}))
+        notify(Mock(), "denied")
+        notify(api.proc, "denied", turnId="earlier")
+        notify(api.proc, "denied", threadId="other")
+        notify(api.proc, "approved")
+        self.assertFalse(api._feedback.rows)
+        for state in ("denied", "timedOut", "aborted", "denied"):
+            notify(api.proc, state)
+        self.assertEqual(api._feedback.read(api.resumed, api.turn)[0],
+                         ["network:aborted", "network:denied", "network:timedOut"])
+        self.assertNotIn("private-review", str(api._feedback.rows))
+
+    def test_no_implicit_answer_or_secret_question_in_feedback(self):
+        api = self.writer()
+        self.client._bind_feedback(api)
+        api._input_client = "first-client"
+        for n in ("q1", "q2", "q2"):
+            req = dict(method="item/tool/requestUserInput", id=n,
+                       params=dict(threadId=api.resumed, turnId=api.turn, itemId=n,
+                                   questions=[dict(question="Continue?", options=[dict(label="Later")])]))
+            self.assertEqual(api._respond(api.proc, req), dict(id=n, result=dict(answers={})))
+        _, rows = api._feedback.read(api.resumed, api.turn)
+        self.assertEqual([(c, q["id"]) for c, q in rows], [("first-client", "q1"), ("first-client", "q2")])
+        req["params"]["questions"].append(dict(isSecret=True, question="private-code"))
+        api._respond(api.proc, req)
+        self.assertEqual(api._feedback.read(api.resumed, api.turn), (["input:private"], []))
+        self.assertNotIn("private-code", str(api._feedback.rows))
 
     def test_completed_writer_handoff_tracks_each_task_generation(self):
         original = self.writer()
@@ -2078,10 +2080,28 @@ class ChannelContinuation(Fixture):
         self.assertEqual(self.calls.count(("turn/steer", "thread")), 1)
         self.client._connect.assert_not_called()
 
-    def test_steer_refuses_guest_closed_wrong_or_expired_writer(self):
-        for case in ("guest", "closed", "resumed", "completed", "idle", "during-read", "help"):
+    def test_dm_and_group_steer_only_their_original_running_writer(self):
+        for group in (False, True):
+            with self.subTest(group=group):
+                self.target(guest=True)
+                self.c["group"] = group
+                self.active()
+                for change in (dict(verifiedProfile="other"), dict(cwd=str(self.root)),
+                               dict(cid="owner:helper"), dict(uid="owner")):
+                    with self.assertRaises(native.Rejected):
+                        self.client.steer_channel(self.member, dict(self.c, **change),
+                                                  self.payload, "fresh", "running")
+                self.writer.call.assert_not_called()
+                self.assertEqual(self.steer(), ("running", "插话"))
+                with self.assertRaises(native.Unknown):
+                    self.steer()
+                self.assertEqual(self.calls.count(("turn/steer", "thread")), 1)
+                self.client._connect.assert_not_called()
+
+    def test_steer_refuses_closed_wrong_or_expired_writer(self):
+        for case in ("closed", "resumed", "completed", "idle", "during-read", "help"):
             with self.subTest(case=case):
-                self.target(guest=case == "guest")
+                self.target()
                 self.active()
                 if case == "closed":
                     self.writer.proc.poll.return_value = 1
@@ -2099,6 +2119,54 @@ class ChannelContinuation(Fixture):
                     self.steer()
                 self.assertNotIn(("turn/steer", "thread"), self.calls)
                 self.client._connect.assert_not_called()
+
+    def test_guest_queue_recovery_only_resumes_its_own_feishu_item(self):
+        for group in (False, True):
+            with self.subTest(group=group):
+                self.target(guest=True)
+                self.c["group"] = group
+                data = [dict(type="text", text="【飞书】note", text_elements=[])]
+                item = dict(id="id", clientUserMessageId="client", input=data)
+                args = self.member, self.c, "id", "client"
+                reader = self.client.reader
+                reader.read = Mock(return_value=self.old)
+                reader.rows = Mock(return_value=[item])
+                self.writer.resume = Mock()
+                with self.assertRaises(native.Rejected):
+                    self.client.resume_queued(*args, [dict(type="text", text="【web】note")])
+                self.client.resume_queued(*args, [dict(type="text", text="【飞书】other")])
+                self.writer.resume.assert_not_called()
+                with patch("native.threading.Thread"):
+                    self.client.resume_queued(*args, data)
+                    self.client.resume_queued(*args, data)
+                self.writer.resume.assert_called_once_with(self.member, self.c)
+                self.writer.call.assert_not_called()
+                self.client._enqueue.assert_not_called()
+
+    def test_queue_feedback_waits_for_verified_resume(self):
+        for accepted in (False, True):
+            self.target()
+            data = [dict(type="text", text="【web】hello", text_elements=[])]
+            self.client.reader.rows = Mock(return_value=[dict(id="job", clientUserMessageId="next", input=data)])
+            self.client.reader.read = Mock(return_value=self.old)
+            self.writer.proc = Mock()
+            def resume(m, c):
+                self.writer._respond(self.writer.proc, dict(id=12, method="item/fileChange/requestApproval",
+                                                           params=dict(threadId=c["thread"], turnId="new")))
+                self.assertFalse(self.client._feedback.rows)
+                if not accepted:
+                    raise native.Rejected()
+                self.writer.resumed = c["thread"]
+            self.writer.resume = resume
+            args = self.member, self.c, "job", "next", data
+            with patch("native.threading.Thread"):
+                if accepted:
+                    self.client.resume_queued(*args)
+                    self.assertEqual(self.client._feedback.read(self.c["thread"], "new")[0], ["file:interactive"])
+                else:
+                    with self.assertRaises(native.Rejected):
+                        self.client.resume_queued(*args)
+                    self.assertFalse(self.client._feedback.rows)
 
     def test_queue_recovery_only_resumes_one_exact_item(self):
         data = [dict(type="text", text="【web】hello", text_elements=[])]

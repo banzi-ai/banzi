@@ -179,7 +179,7 @@ class DispatcherTest(TestCase):
         self.pump(room)
         self.assertNotIn("plan", self.d.batch(room["cid"])[0])
         note = self.current(room)["items"][0]["content"][0]["text"]
-        self.assertIn("全群", note)
+        self.assertIn("引用原消息发到本群", note)
         self.assertNotIn("Private note", note)
         self.assertNotIn("ou_owner", note)
         self.finish(room)
@@ -1210,7 +1210,7 @@ class DispatcherTest(TestCase):
                     self.assertEqual(poll()["status"], "failed")
                     self.assertNotIn("answer", poll())
 
-    def test_help_queue_receipt_requires_owner_desktop_and_nonempty_id(self):
+    def test_help_queue_receipt_requires_verified_desktop_and_nonempty_id(self):
         for i, (desktop, guest, qid) in enumerate(((False, False, "q"), (True, True, "q"),
                                                    (True, False, " "), (True, False, 123))):
             name = f"Finch{i}"
@@ -1223,11 +1223,14 @@ class DispatcherTest(TestCase):
             ) as send, patch.object(self.team.mockapi, "queued", return_value=qid) as lookup:
                 self.pump(dest, 3)
                 send.assert_called_once()
-                if guest or not desktop:
+                if not desktop or guest:
                     lookup.assert_not_called()
                 [job] = self.d.batch(dest["cid"])
                 self.assertEqual(job["status"], "核实中")
-                self.assertNotIn("queue_id", job)
+                if guest:
+                    self.assertEqual(job["queue_id"], qid)
+                else:
+                    self.assertNotIn("queue_id", job)
                 self.assertNotIn("turn", job)
 
     def test_help_folder_uses_workspace_access_on_windows(self):
@@ -1345,6 +1348,66 @@ class DispatcherTest(TestCase):
             self.d.help.scan()
             self.assertEqual(poll()["status"], "failed")
             self.assertNotIn("answer",poll())
+
+    def test_desktop_supplement_uses_live_workspace_for_all_senders(self):
+        api = self.team.mockapi
+        for index, chat in enumerate((self.receive(11, who="owner"), self.receive(12), self.group_message(13))):
+            with self.subTest(index=index):
+                self.pump(chat)
+                tid = chat["thread"]
+                turn = self.current(chat)["id"]
+                writer = SimpleNamespace(resumed=tid, started=turn, turn=turn, completed=None,
+                                         collaboration=None, proc=SimpleNamespace(poll=lambda: None))
+                api.writers = {tid: writer}
+                with patch.object(api, "steer_channel", create=True, return_value=(turn, "插话")) as steer:
+                    self.d.help.scan()
+                    folder = Path(chat["cwd"]) / ".banzi-help"
+                    scope = json.loads((folder / "directory.json").read_text("utf8"))
+                    ask = folder / f"steer-followup_request{index}.json"
+                    ask.write_text(json.dumps(dict(scope=scope["scope"], turn=scope["steerTurn"],
+                                                   text="Correction")), encoding="utf8")
+                    stamp = self.d.help._directory_stamp(ask)
+                    request = "codex-steer:test-" + str(index)
+                    for _ in range(2):
+                        self.assertEqual(self.d.help._steer_request(chat, folder, ask, request, stamp), "received")
+                    steer.assert_called_once()
+                    _, dest, payload, _, actual = steer.call_args.args
+                    self.assertEqual((dest["cid"], dest["thread"], actual), (chat["cid"], tid, turn))
+                    self.assertEqual(payload[0]["text"], "【Codex补充】Correction")
+                self.finish(chat)
+
+    def test_cross_channel_conflict_pins_same_active_turn_for_all_senders(self):
+        for index, c in enumerate((self.receive(11, who="owner"), self.receive(12), self.group_message(13))):
+            with self.subTest(index=index):
+                api = Mock()
+                api._desktop_turn.return_value = "live"
+                def conflict(m, chat, payload, client, pin):
+                    pin.on_conflict()
+                    pin("live")
+                    return "q", "已入原队列"
+                api.send_channel.side_effect = conflict
+                job, = self.d.batch(c["cid"])
+                result = self.d._submit_channel(api, c, c, c, {}, [job], [], [], "client")
+                self.assertEqual(result, ("q", "已入原队列"))
+                self.assertEqual(job["targetTurn"], "live")
+                api._desktop_turn.assert_called_once_with(c)
+                api.fork_idle.assert_not_called()
+
+    def test_room_supplements_steer_as_a_batch_but_never_merge_speakers(self):
+        c = self.group_message()
+        self.pump(c)
+        self.group_message(2, text="second")
+        self.group_message(4, who="B", text="separate")
+        self.group_message(3, text="third")
+        self.pump(c)
+        moves = [p for op, p in self.log if op == "turn/steer"]
+        self.assertEqual(len(moves), 1)
+        self.assertEqual([v["text"].splitlines()[0] for v in moves[0]["input"]],
+                         ["【飞书】second", "【飞书】third"])
+        self.finish(c, "reply A")
+        self.finish(c, "reply B")
+        self.assertEqual([(r["message"], r["text"]) for r in self.sent() if r["text"] != "收到"],
+                         [("om_group3", "reply A"), ("om_group4", "reply B")])
 
     def test_busy_turn_steers_supplements_in_order_with_one_final_reply(self):
         c = self.receive()
@@ -1479,6 +1542,186 @@ class DispatcherTest(TestCase):
         self.assertEqual(self.d.s.get(job["id"])["status"], "回执不明")
         self.assertEqual([r["text"] for r in self.sent()], ["收到", "Done", "收到"])
 
+    def interactive(self, c, method, **fields):
+        from native import _TurnFeedback
+        turn = self.current(c)
+        writer = _Connection(".")
+        writer._feedback = vars(self.team.mockapi).setdefault("_feedback", _TurnFeedback())
+        writer._input_client = [i["clientId"] for i in turn["items"] if i["type"] == "userMessage"][-1]
+        writer.resumed, writer.turn, writer.proc = c["thread"], turn["id"], Mock()
+        request = dict(method=method, id="call", params=dict(threadId=writer.resumed,
+                                                           turnId=writer.turn, **fields))
+        if method.endswith("/completed"):
+            writer._notice(writer.proc, request)
+        else:
+            reply = writer._respond(writer.proc, request)
+            if method == "item/tool/requestUserInput":
+                return reply["result"]
+            self.assertNotIn("result", reply)
+            return reply["error"]["code"]
+
+    def test_channel_hints_keep_destination_and_recover_queued_inputs(self):
+        from messages import (DESKTOP_HINTS, DM_HINTS, FEISHU_HINTS, GROUP_HINTS,
+                              PREVIOUS_GROUP_HINTS, without_channel_hint)
+        c = self.receive()
+        self.pump(c)
+        self.assertEqual(self.log[-1][1]["input"][0]["text"], "【飞书】First\n" + DM_HINTS[0])
+        for pair in (DESKTOP_HINTS, DM_HINTS, FEISHU_HINTS, GROUP_HINTS, PREVIOUS_GROUP_HINTS):
+            for suffix in pair:
+                self.assertEqual(without_channel_hint("sample\n" + suffix), "sample")
+        room = self.group_message(4)
+        b = self.d.batch(room["cid"])[-1]
+        current = self.d.note(room, b)
+        self.assertTrue(current.endswith(GROUP_HINTS[0]))
+        self.assertTrue(self.d.note(room, dict(b, queue_id="queued")).endswith(PREVIOUS_GROUP_HINTS[0]))
+        self.assertEqual(self.d.note(room, dict(b, queue_id="queued", queue_text=current)), current)
+
+    def test_approval_failure_reaches_original_room_once_without_raw_details(self):
+        room = self.group_message()
+        self.pump(room)
+        self.interactive(room, "item/autoApprovalReview/completed", action=dict(type="networkAccess"),
+                         review=dict(status="timedOut", rationale="private-review"))
+        self.current(room)["items"].append(dict(type="commandExecution", status="declined",
+                                                command="private-command"))
+        self.current(room).update(status="failed", completedAt=time.time(), error=dict(message="private-error"))
+        self.pump(room, 3)
+        self.assertEqual(len(self.sent()), 2)
+        msg = self.sent()[-1]
+        self.assertIn("联网", msg["text"])
+        self.assertIn("自动审核超时", msg["text"])
+        self.assertEqual(msg["chat"], "oc_room")
+        self.assertNotIn("private-", str(msg))
+        self.assertEqual(msg["text"].count("本轮"), 1)
+        self.start_dispatcher()
+        self.pump(room)
+        self.assertEqual(len(self.sent()), 2)
+        self.assertEqual(self.d.history(room, owner_view=True)[-1]["text"], msg["text"])
+
+    def test_running_review_is_progress_and_success_clears_it_without_erasing_history(self):
+        c = self.receive()
+        self.pump(c)
+        self.interactive(c, "item/autoApprovalReview/completed", action=dict(type="command"),
+                         review=dict(status="denied", rationale="private-review"))
+        turn = self.current(c)
+        turn["items"].append(dict(type="commandExecution", status="declined"))
+        self.pump(c)
+        row = self.d.history(c, owner_view=True)[-1]
+        self.assertTrue(row["mine"])
+        self.assertIn("仍在进行中", row["state"])
+        self.assertIn("有步骤未执行", row["state"])
+        self.assertNotIn("private-", str(row))
+        self.assertEqual(len(self.sent()), 1)
+        turn["items"].append(dict(type="commandExecution", status="completed", exitCode=0))
+        self.finish(c, "Result delivered.")
+        self.assertEqual(self.sent()[-1]["text"], "Result delivered.")
+        self.assertEqual(self.d.batch()[0]["reviewCodes"], ["command:denied"])
+        self.start_dispatcher()
+        rows = self.d.history(c, owner_view=True)
+        self.assertEqual(rows[-1]["text"], "Result delivered.")
+        self.assertNotIn("审核", str(rows))
+
+    def test_review_still_shown_when_step_blocked_despite_final_message(self):
+        room = self.group_message()
+        self.pump(room)
+        self.interactive(room, "item/autoApprovalReview/completed", action=dict(type="command"),
+                         review=dict(status="denied"))
+        self.current(room)["items"].extend([
+            dict(type="commandExecution", status="completed", exitCode=0),
+            dict(type="commandExecution", status="declined"),
+        ])
+        self.finish(room, "Unable to deliver.")
+        self.assertIn("Unable to deliver.", self.sent()[-1]["text"])
+        self.assertIn("Codex 自动审核未通过", self.sent()[-1]["text"])
+        self.assertIn("有步骤未执行", self.d.history(room, owner_view=True)[-1]["text"])
+
+    def test_review_preserves_missing_answer_and_manual_confirmation(self):
+        from messages import review_text
+        codes = ["command:denied", "file:unconfirmed"]
+        turn = dict(status="completed", items=[])
+        with patch.dict(os.environ, BANZI_LANG="en"):
+            for items in [[dict(type="agentMessage", phase="commentary", text="progress")],
+                          [dict(type="agentMessage", phase="final_answer", text=" ")],
+                          [dict(type="agentMessage", phase="final_answer", text="old answer"),
+                           dict(type="userMessage")]]:
+                turn["items"] = items
+                self.assertIn("Step not run", review_text(codes, turn))
+            turn["items"].append(dict(type="agentMessage", phase="final_answer", text="Done"))
+            text = review_text(codes, turn)
+            self.assertNotIn("automatic review", text)
+            self.assertIn("No valid team lead confirmation", text)
+            turn.update(status="interrupted", completedAt=None)
+            self.assertIn("Still working", review_text(codes, turn))
+            turn["completedAt"] = time.time()
+            self.assertIn("Step not run", review_text(codes, turn))
+            self.assertNotIn("Still working", review_text(codes, turn))
+
+    def test_review_summary_keeps_answer_excludes_args_and_other_turns(self):
+        c = self.receive()
+        self.pump(c)
+        self.assertEqual(self.interactive(c, "item/fileChange/requestApproval",
+                                          reason="private-reason"), -32601)
+        self.pump(c)
+        self.finish(c)
+        self.assertIn("Done", self.sent()[-1]["text"])
+        self.assertIn("修改文件", self.sent()[-1]["text"])
+        self.assertIn("当前连接无法显示确认窗口", self.sent()[-1]["text"])
+        self.assertNotIn("自动审核未通过", self.sent()[-1]["text"])
+        self.assertNotIn("private-", str(self.sent()))
+        self.receive(2, "1")
+        self.pump(c)
+        self.current(c)["items"].append(dict(type="commandExecution", status="failed"))
+        self.finish(c)
+        self.assertEqual(self.sent()[-1]["text"], "Done")
+
+    def test_web_native_question_and_declined_history_have_no_feishu_delivery(self):
+        c = self.app.owner("deputy")
+        self.d.accept(c, "web1", "Please review")
+        self.pump(c)
+        self.interactive(c, "item/tool/requestUserInput", itemId="choice", questions=[
+            dict(question="Which?", options=[dict(label="Spring")])])
+        self.pump(c)
+        self.assertEqual(self.d.history(c)[-1]["text"], "Which?\n1. Spring")
+        self.current(c)["items"].append(dict(type="fileChange", status="declined"))
+        self.finish(c)
+        history = self.d.history(c)
+        self.assertIn("修改文件", history[-1]["text"])
+        self.assertNotIn("Which?", str(history))
+        self.assertFalse(self.sent())
+
+    def test_native_questions_are_not_authorizations_and_late_review_is_reported(self):
+        c = self.receive()
+        self.pump(c)
+        for n in ("q1", "q2", "q2"):
+            result = self.interactive(c, "item/tool/requestUserInput", itemId=n, questions=[
+                dict(question=n + "?", options=[dict(label="Red"), dict(label="Blue")])])
+            self.assertEqual(result, dict(answers={}))
+        self.pump(c, 2)
+        self.assertEqual(len(self.sent()), 3)
+        self.assertIn("q1?\n1. Red\n2. Blue", self.sent()[1]["text"])
+        self.assertIn("q2?", self.sent()[2]["text"])
+        self.interactive(c, "item/permissions/requestApproval", reason="private-reason")
+        self.current(c).update(status="completed", completedAt=time.time())
+        self.pump(c, 2)
+        self.assertEqual(len(self.sent()), 4)
+        self.assertIn("申请额外权限", self.sent()[-1]["text"])
+        self.assertNotIn("Blue", self.sent()[-1]["text"])
+        self.assertNotIn("private-", str(self.sent()))
+
+    def test_native_question_superseded_by_steer_and_never_forwards_secrets(self):
+        c = self.receive()
+        self.pump(c)
+        self.interactive(c, "item/tool/requestUserInput", itemId="topic", questions=[dict(question="Old?")])
+        self.pump(c)
+        self.receive(2, "2")
+        self.pump(c, 2)
+        self.assertEqual(self.log[-1][0], "turn/steer")
+        self.interactive(c, "item/tool/requestUserInput", itemId="secret", questions=[
+            dict(isSecret=True, question="private-value")])
+        self.finish(c)
+        self.assertEqual(str(self.sent()).count("Old?"), 1)
+        self.assertNotIn("private-value", str(self.sent()))
+        self.assertIn("未转发", self.sent()[-1]["text"])
+
     def test_structured_question_goes_back_once_and_answer_steers_the_same_turn(self):
         c = self.receive()
         self.pump(c)
@@ -1584,6 +1827,111 @@ class DispatcherTest(TestCase):
         self.finish(c, "See C:\\local\\report.txt")
         self.assertNotIn("report.txt", self.sent()[-1]["text"])
         self.assertIn("隐私", self.sent()[-1]["text"])
+
+    def test_current_chat_attachments_deliver_once_without_local_addresses(self):
+        for index, c in enumerate((self.receive(11, who="owner"), self.receive(12), self.group_message(13))):
+            with self.subTest(index=index):
+                self.pump(c)
+                home = Path(c["cwd"])
+                folder = home / "附件" / "received"
+                folder.mkdir()
+                source = folder / "原片 (1).mov"
+                result = home / "交付" / "报告.xlsx"
+                source.write_bytes(b"original")
+                result.write_bytes(b"sheet")
+                link = f"[下载]({source.as_uri()})"
+                web = "https://example.org/home/demo"
+                report = (f"资料 {link} 与 [表格]({result.as_posix()})\n"
+                          f"核对 \x60{source}\x60。{web}\n"
+                          f"交付文件：{result}\nOutput file: 报告.xlsx\n"
+                          f'交付文件：附件/received/{source.name}\n'
+                          f':codex-file-citation{{purpose="output" path={json.dumps(str(source))}}}')
+                self.finish(c, report)
+                text, first, second = self.sent()[-3:]
+                self.assertEqual(text["text"], f"资料 {source.name} 与 {result.name}\n核对 \x60{source.name}\x60。{web}")
+                self.assertEqual([Path(item["file"]) for item in (first, second)], [result, source])
+                self.assertTrue(all(item["message"] == ("om_11", "om_12", "om_group13")[index]
+                                    for item in (text, first, second)))
+                self.assertNotIn("received", text["text"])
+
+    def test_code_sample_hides_path_without_upload_or_blocking_following_files(self):
+        c = self.receive()
+        home = Path(c["cwd"])
+        doc = home / "交付" / "sample.zip"
+        doc.write_bytes(b"example")
+        data = home / "交付" / "sheet.csv"
+        data.write_bytes(b"ok")
+        for marker in ("\x60\x60\x60", "~~~"):
+            answer = f"{marker}text\n{doc}\n{doc.as_uri()}\n[demo]({doc})\n{marker}\n{data}"
+            body, files, notice = feishu_delivery(c, answer)
+            self.assertFalse(notice)
+            self.assertNotIn(str(home), body)
+            self.assertNotIn(home.as_uri(), body)
+            self.assertIn(doc.name, body)
+            self.assertEqual(files, ["交付/sheet.csv"])
+
+    def test_large_file_does_not_block_text_or_other_attachments(self):
+        c = self.receive()
+        big = Path(c["cwd"]) / "交付" / "big.zip"
+        small = big.with_name("small.zip")
+        with big.open("wb") as f:
+            f.truncate(30 * 1024 * 1024 + 1)
+        small.write_bytes(b"ok")
+        answer = "摘要\n交付文件：big.zip\n交付文件：small.zip"
+        body, files, notice = feishu_delivery(c, answer)
+        self.assertFalse(notice)
+        self.assertNotIn(str(big.parent), body)
+        self.assertIn("big.zip", body)
+        self.assertIn("30 MB", body)
+        self.assertEqual(files, ["交付/small.zip"])
+        with big.open("wb") as f:
+            f.truncate(30 * 1024 * 1024)
+        self.assertEqual(feishu_delivery(c, answer), ("摘要", ["交付/big.zip", "交付/small.zip"], False))
+
+    def test_only_attached_files_from_current_workspace_are_sent(self):
+        c, other = self.receive(), self.receive(2, who="B")
+        home = Path(c["cwd"])
+        doc = home / "附件" / "原始 数据.csv"
+        doc.write_bytes(b"original")
+        another = Path(other["cwd"]) / "附件" / doc.name
+        another.write_bytes(b"other")
+        answers = (str(doc), doc.as_uri(), f"![图表]({doc.as_uri()})", f"[原件](<{doc.as_posix()}>)",
+                   f"附件：附件/{doc.name}", f"[源文件](附件/{doc.name})")
+        for text in answers:
+            body, files, notice = feishu_delivery(c, text)
+            self.assertFalse(notice)
+            self.assertEqual(files, ["附件/" + doc.name])
+            self.assertIn(doc.name, body)
+            self.assertNotIn("附件/", body)
+            self.assertNotIn(str(home), body)
+        for text in (f"[其他]({another})", f"交付文件：{another}", "交付文件：../使用偏好.md",
+                     "交付文件：附件/../AGENTS.md", f"[指引]({home / 'AGENTS.md'})",
+                     f"[文件]({doc})\nsecret=test", f"[文件]({doc})\nhttps://example.org/home/?token=sample"):
+            body, files, _ = feishu_delivery(c, text)
+            self.assertFalse(files)
+            self.assertNotIn(str(home), body)
+            self.assertNotIn(str(another), body)
+        self.assertFalse(feishu_delivery(dict(c, dialog="child"), answers[1])[1])
+        self.assertFalse(feishu_delivery(c, f"读取了 {doc}。")[1])
+        self.assertEqual(feishu_delivery(c, f"交付文件：[文件]({doc.as_uri()})"),
+                         ("", ["附件/" + doc.name], False))
+        doc.unlink()
+        self.assertFalse(feishu_delivery(c, answers[1])[1])
+
+    def test_attachments_reject_link_and_revalidate_before_send(self):
+        from messages import attachment_path
+
+        c = self.receive()
+        home = Path(c["cwd"])
+        original = home / "附件" / "source.pdf"
+        original.write_bytes(b"file")
+        _, refs, _ = feishu_delivery(c, f"[资料]({original})")
+        self.assertEqual(len(refs), 1)
+        original.unlink()
+        original.hardlink_to(home / "使用偏好.md")
+        self.assertFalse(feishu_delivery(c, f"[资料]({original})")[1])
+        with self.assertRaises(Rejected):
+            attachment_path(c, refs[0])
 
     def test_local_source_link_does_not_cancel_explicit_video_delivery(self):
         c = self.receive()

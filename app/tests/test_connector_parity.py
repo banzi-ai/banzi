@@ -12,12 +12,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import extensions
-import installed_skills
 import isolation
 import messages
 import native
-import scoped_browser
 import settings
+import space_guard
 import team
 import update_source
 
@@ -45,21 +44,17 @@ class ConnectorParity(unittest.TestCase):
         with self.assertRaises(native.Rejected):
             team.sender_context(store, state, c)
 
-    def test_release_and_updater_require_the_same_connectors(self):
+    def test_release_and_updater_do_not_load_retired_tools(self):
         script = Path(__file__).resolve().parents[2] / "tools" / "release.py"
         spec = importlib.util.spec_from_file_location("build", script)
         release = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(release)
-        names = {
-            "ego_recovery.py",
-            "ego_recovery.mjs",
-            "guest_browser.mjs",
-            "scoped_browser.py",
-            "shared_read.py",
-            "metric_tool.py",
-            "installed_skills.py",
-            "skill_clients.py",
-        }
+        names = {"ego_recovery.py", "ego_recovery.mjs", "installed_skills.py"}
+        for name in ("browser_tool.py", "scoped_browser.py", "guest_browser.mjs",
+                     "shared_read.py", "metric_tool.py", "skill_api.py", "skill_api_tool.py", "skill_clients.py"):
+            self.assertFalse((script.parents[1] / "app" / name).exists())
+            self.assertNotIn(name, update_source._REQUIRED)
+            self.assertNotIn(name, release.APP_FILES)
         self.assertTrue(names <= set(release.APP_FILES))
         self.assertTrue(names <= update_source._REQUIRED)
         self.assertTrue({f + ".py" for f in extensions._BUNDLED} <= names)
@@ -97,7 +92,7 @@ class ConnectorParity(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, CODEX_HOME=str(root / ".codex-community")))
         return t, home
 
-    def _pinned_skill(self, *, metrics=False):
+    def _local_skill(self):
         t, home = self._clean_install()
         slug = "fixture"
         skill = home / ".codex" / "skills" / slug / "SKILL.md"
@@ -107,51 +102,15 @@ class ConnectorParity(unittest.TestCase):
             "---\nname: fixture\ndescription: Test\n---\n", encoding="utf8"
         )
         site = "https://reports.example.org"
-        policy = dict(
-            version=1, skill=slug, sites=[site + "/team"], extra=[], rules={site: {}}
-        )
-        payload = {
-            "sites.json": json.dumps(policy).encode(),
-            "read-sites.json": json.dumps(dict(
-                version=1, skill=slug, reports=[
-                    dict(url="https://view.example.org/summary", numberKeys=["refid"]),
-                    dict(url=site + "/report", numberKeys=[]),
-                ],
-            )).encode(),
-            "ops.py": b"def operations(s): return {}",
-        }
-        if metrics:
-            payload["metric_tool.py"] = b"NAMES = ['sample_report']"
-            payload["shared_read.py"] = (
-                b"from types import SimpleNamespace\n"
-                b"client = SimpleNamespace(valid=lambda op, args: op=='sample_report' and not args)\n"
-                b"def needs_runtime(member): return 'fixture' in member['business']\n"
-                b"def fingerprints(): return {'sample': 'v1'}\n"
-                b"def query(grant, op, args): return {'rows': 3}\n"
-            )
-        for name, data in payload.items():
-            (api / name).write_bytes(data)
-        files = {k: hashlib.sha256(v).hexdigest() for k, v in payload.items()}
-        catalog = dict(version=1, files={slug: files}, entries={slug: [slug, "ops.py"]})
-        manifest = home / ".codex" / "banzi-local" / "registry.json"
-        manifest.parent.mkdir()
-        manifest.write_bytes(json.dumps(catalog).encode())
-        self.assertNotIn(str(skill), t.available_skills())
-        self.assertFalse(extensions.enabled(t))
-        pin = t.s.root / "installed_skills.sha256"
-        pin.write_text(
-            hashlib.sha256(manifest.read_bytes()).hexdigest(), encoding="ascii"
-        )
-        self.assertTrue(extensions.enabled(t))
-        self.assertEqual(t.available_skills()[str(skill)], slug)
-        self.assertEqual(t.assigned_skill(skill), str(skill))
-        return t, skill, site, pin
+        # Registry and website files must not be needed to bind a local Skill.
+        self.enterContext(patch.dict(os.environ, BANZI_DISCOVER_DESKTOP_SKILLS="1"))
+        (api / "shared_read.py").write_text("raise AssertionError('legacy code loaded')", encoding="utf8")
+        return t, skill, site
 
     def _receive_fixture(self, *, imported=False):
         from bridge import Bridge
 
         t, home = self._clean_install()
-        self.enterContext(patch("isolation.test"))
         self.enterContext(patch.object(native.Native, "create", side_effect=["direct", "room"]))
         for method in ("send", "send_channel"):
             self.enterContext(patch.object(native.Native, method, return_value=("turn", "已提交")))
@@ -190,60 +149,48 @@ class ConnectorParity(unittest.TestCase):
 
         return t, home, bridge, receive
 
-    def test_clean_install_verified_dm_and_group_get_only_their_browser(self):
-        import skill_api_tool
+    def test_clean_install_dm_and_room_use_native_ego_in_separate_spaces(self):
 
         t, home, bridge, receive = self._receive_fixture()
         home.mkdir(exist_ok=True)
         self.enterContext(patch("provider_config._local", (t.root / ".codex-community", home)))
-        self.assertFalse(extensions.enabled(t))
-        self.assertTrue(extensions.browser_enabled(t))
         dm, room = receive(1), receive(2, room=True)
         self.assertNotEqual(dm["verifiedProfile"], room["verifiedProfile"])
-        slots = []
         for chat in (dm, room):
             profile = chat["verifiedProfile"]
-            tools = t.client(chat).profile["desktopTools"]
-            self.assertEqual(set(tools), {"ego_browser"})
-            self.assertEqual(tools["ego_browser"]["args"][-1], profile)
-            self.assertEqual(tools["ego_browser"]["enabled_tools"], ["browser"])
-            self.assertEqual(t.client(chat)._connect().config(
-                t.get()["members"][chat["member"]], chat
-            )["config"]["mcp_servers"], tools)
+            tools = t.client(chat).profile.get("desktopTools", {})
+            self.assertEqual(tools, {})
+            member = t.get()["members"][chat["member"]]
+            start = t.client(chat)._connect().config(member, chat)
+            self.assertNotIn("mcp_servers", start["config"])
+            for field, value in native.thread_permissions(chat, False).items():
+                self.assertEqual(start[field], value)
             path = Path(chat["cwd"]) / ".codex" / "config.toml"
             config = tomllib.loads(path.read_text(encoding="utf8"))
-            self.assertEqual(config["mcp_servers"], tools)
-            self.assertFalse(config["permissions"][profile]["network"]["enabled"])
-            self.assertFalse(skill_api_tool.servers(profile))
+            self.assertNotIn("mcp_servers", config)
+            self.assertNotIn("permissions", config)
+            self.assertEqual(config["default_permissions"], ":workspace")
             self.assertIsNone(t.s.get("readgrant:" + profile))
-            grant = t.s.get("webgrant:" + profile)
-            self.assertNotIn(grant["nonce"], str(config))
-            self.assertTrue(scoped_browser.eligible(t.get(), chat, grant))
-            self.assertEqual((grant["cid"], grant["thread"]), (chat["cid"], chat["thread"]))
+            self.assertIsNone(t.s.get("webgrant:" + profile))
             guide = (Path(chat["cwd"]) / "AGENTS.md").read_text("utf8")
-            self.assertIn(scoped_browser.HELP, guide)
-            self.assertNotIn(grant["nonce"], guide)
-            slots.append(grant)
-        self.assertNotEqual(slots[0]["nonce"], slots[1]["nonce"])
-        self.assertFalse(scoped_browser.eligible(t.get(), dm, slots[1]))
-        # An assigned group tool alone does not prove a live mention.
-        with self.assertRaises(native.Rejected):
-            scoped_browser.serve(t, bridge, room["verifiedProfile"], slots[1]["nonce"],
-                                 "browser", {"action": "sites"})
+            self.assertIn("ego-browser nodejs", guide)
+            self.assertIn(space_guard.conversation_space(member, chat["uid"]), guide)
+            self.assertNotIn(member["spaceName"], guide)
+            self.assertIn(team.SKILL_HELP[0 if settings.language() == "zh" else 1], guide)
+            self.assertNotIn("banziread", guide)
+            self.assertNotIn("banziapi", guide)
         state = t.get()
         state["revoked"].append(dm["cid"])
         t.save(state)
-        self.assertFalse(extensions.guest_servers(t, dm))
         self.assertFalse(extensions.sync_local_guest(t, dm))
         self.assertFalse((Path(dm["cwd"]) / ".codex" / "config.toml").exists())
         self.assertTrue((Path(room["cwd"]) / ".codex" / "config.toml").exists())
-        self.assertEqual(set(extensions.guest_servers(t, room)), {"ego_browser"})
 
-    def test_duplicate_space_revokes_browser_without_losing_mentions(self):
+    def test_duplicate_space_does_not_issue_browser_grants_or_lose_mentions(self):
         t, _, bridge, receive = self._receive_fixture()
         room = receive(1, room=True)
         slot = "webgrant:" + room["verifiedProfile"]
-        before = t.s.get(slot)
+        self.assertIsNone(t.s.get(slot))
         client = t.client(room)
         state = t.get()
         other = "2" * 32
@@ -251,22 +198,20 @@ class ConnectorParity(unittest.TestCase):
         t.save(state)
         self.assertEqual(receive(2, room=True)["thread"], room["thread"])
         self.assertIsNone(t.s.get(slot))
-        self.assertFalse(client.profile["desktopTools"])
+        self.assertFalse(client.profile.get("desktopTools", {}))
         self.assertEqual(len(bridge.d.batch(room["cid"])), 2)
         state = t.get()
         state["members"].pop(other)
         t.save(state)
         self.assertEqual(receive(3, room=True)["thread"], room["thread"])
-        self.assertNotEqual(t.s.get(slot)["nonce"], before["nonce"])
-        self.assertEqual(set(client.profile["desktopTools"]), {"ego_browser"})
+        self.assertIsNone(t.s.get(slot))
+        self.assertEqual(client.profile.get("desktopTools", {}), {})
 
     def test_existing_room_upgrades_without_trusting_imported_files_or_a_broken_registry(self):
         t, home, _, receive = self._receive_fixture(imported=True)
-        # Simulate the pre-upgrade path: a verified room exists without a browser.
-        with patch("extensions.browser_enabled", return_value=False):
-            room = receive(1, room=True)
+        room = receive(1, room=True)
         cached = t.client(room)
-        self.assertEqual(cached.profile["desktopTools"], {})
+        self.assertEqual(cached.profile.get("desktopTools", {}), {})
         profile = room["verifiedProfile"]
         self.assertIsNone(t.s.get("webgrant:" + profile))
         self.assertIsNone(receive(2, ok=False))
@@ -275,24 +220,15 @@ class ConnectorParity(unittest.TestCase):
         manifest.parent.mkdir(parents=True)
         manifest.write_bytes(b"malformed")
         pin.write_text(hashlib.sha256(manifest.read_bytes()).hexdigest(), encoding="ascii")
-        self.assertFalse(extensions.enabled(t))
         self.assertEqual(receive(3, room=True)["thread"], room["thread"])
-        self.assertEqual(set(cached.profile["desktopTools"]), {"ego_browser"})
-        grant = t.s.get("webgrant:" + profile)
-        self.assertTrue(scoped_browser.eligible(t.get(), room, grant))
+        self.assertEqual(cached.profile.get("desktopTools", {}), {})
+        self.assertIsNone(t.s.get("webgrant:" + profile))
         self.assertFalse(t.s.get("readgrant:" + profile))
         self.assertEqual(receive(4, room=True)["thread"], room["thread"])
-        self.assertEqual(t.s.get("webgrant:" + profile), grant)
-        for attribute, value in (("demo", True), ("mockapi", Mock()), ("root", home)):
-            with patch.object(t, attribute, value, create=True):
-                self.assertFalse(extensions.browser_enabled(t))
-                self.assertFalse(extensions.guest_servers(t, room))
-        with patch.dict(os.environ, BANZI_ALLOW_GUESTS="0"):
-            self.assertFalse(extensions.browser_enabled(t))
-            self.assertFalse(extensions.guest_servers(t, room))
+        self.assertIsNone(t.s.get("webgrant:" + profile))
 
-    def test_fresh_install_pinned_skill_first_dm_and_read_only_page(self):
-        t, skill, site, pin = self._pinned_skill()
+    def test_local_skill_first_dm_uses_direct_skill_without_mcp_overrides(self):
+        t, skill, site = self._local_skill()
         root, slug, api = t.root, skill.parent.name, skill.parent / ".local-api"
         (t.s.root / "banzi-pages.json").write_text(
             json.dumps(
@@ -313,7 +249,7 @@ class ConnectorParity(unittest.TestCase):
             effort="medium",
             model="sample",
         )
-        p = isolation.profile(cwd, [skill.parent], member=m)
+        p = isolation.profile(cwd, [skill.parent])
         c = dict(
             uid=uid,
             member=mid,
@@ -333,14 +269,12 @@ class ConnectorParity(unittest.TestCase):
         t.save(state)
         t.s.put("isolate:" + cid, dict(p, desktopTools={"untrusted": {}}))
         client = t.client(c)
-        self.assertEqual(client.profile["desktopTools"], {})
+        self.assertEqual(client.profile.get("desktopTools", {}), {})
         t.guide = Mock()
         with patch("guest_config.install") as installer:
             extensions.sync_access(t, c)
             installer.assert_not_called()
-        self.assertEqual(
-            set(client.profile["desktopTools"]), {"ego_browser", "banziapi"}
-        )
+        self.assertEqual(client.profile.get("desktopTools", {}), {})
         writer = client._connect()
         with (
             patch("native.subprocess.Popen") as process,
@@ -353,30 +287,21 @@ class ConnectorParity(unittest.TestCase):
         config = tomllib.loads(
             "\n".join(argv[i + 1] for i, s in enumerate(argv) if s == "-c")
         )
-        self.assertEqual(
-            config["permissions"][p["name"]]["filesystem"][str(api)], "none"
-        )
-        active = config["mcp_servers"]
-        self.assertEqual(active["banzi_shared_page"]["enabled_tools"], ["banzi_page"])
-        self.assertEqual(active["ego_browser"]["enabled_tools"], ["browser"])
-        self.assertEqual(active["banziapi"]["enabled_tools"], ["skill_api"])
-        self.assertEqual(writer.config(m, c)["config"]["mcp_servers"], active)
+        self.assertNotIn("permissions", config)
+        self.assertNotIn(str(api), str(argv))
+        self.assertNotIn("mcp_servers", config)
+        self.assertNotIn("mcp_servers", writer.config(m, c)["config"])
+        self.assertIsNone(t.s.get("readgrant:" + p["name"]))
+        self.assertIsNone(t.s.get("webgrant:" + p["name"]))
         self.assertNotIn(site, str(argv))
         state["revoked"].append(cid)
         t.save(state)
-        self.assertFalse(extensions.guest_servers(t, c))
-        pin.write_bytes(b"changed")
-        self.assertFalse(installed_skills.enabled())
-        self.assertFalse(extensions.enabled(t))
 
     def test_dm_help_without_target_identity_only_reads_for_the_live_source(self):
-        from bridge import Bridge
 
-        t, skill, _, _ = self._pinned_skill(metrics=True)
+        t, skill, _ = self._local_skill()
         t.guide = Mock()
-        self.enterContext(patch("isolation.test"))
         self.enterContext(patch("extensions.sync_local_guest"))
-        self.enterContext(patch.object(native.Native, "project", return_value="team"))
         create = self.enterContext(
             patch.object(native.Native, "create", side_effect=["source", "base", "child"])
         )
@@ -428,51 +353,17 @@ class ConnectorParity(unittest.TestCase):
         self.assertEqual(t.get()["people"][uid], {start: "ou_sender"})
         self.assertIsNone(team.recipient_id(t.get(), dest))
         self.assertIsNone(t.s.get("direct:" + dest["cid"]))
-        self.assertEqual(set(t.client(dest).profile["desktopTools"]), {"banziread"})
+        self.assertEqual(t.client(dest).profile.get("desktopTools", {}), {})
         profile = dest["verifiedProfile"]
         self.assertIsNone(t.s.get("webgrant:" + profile))
-        read = t.s.get("readgrant:" + profile)
-        self.assertEqual(read["cid"], dest["cid"])
-        bridge = Bridge(t, d, pipe=Mock)
-        pipe = Mock()
-        pipe.call.return_value = {"ok": True}
-        bridge.pipes = {start: pipe, helper: Mock()}
-        self.assertIsNone(bridge.destination(job))
-
-        def query():
-            return extensions.serve_read(t, bridge, profile, read["nonce"], "sample_report", {})
-
-        self.assertEqual(query(), {"rows": 3})
-        self.assertEqual(pipe.call.call_count, 2)
-        pipe.call.assert_called_with("access", timeout=8, **fields)
-        bridge.pipes[helper].call.assert_not_called()
-        with self.assertRaises(native.Rejected):
-            scoped_browser.serve(t, bridge, profile, read["nonce"], "browser", {"action": "sites"})
-        with self.assertRaises(native.Rejected):
-            extensions.serve_skill(
-                t, bridge, profile, read["nonce"], "skill_api",
-                dict(skill=skill.parent.name, operation="list", args={}),
-            )
-        for original in (parent, job):
-            t.s.put(original["id"], dict(original, status="完成"))
-            try:
-                with self.assertRaises(native.Rejected):
-                    query()
-            finally:
-                t.s.put(original["id"], original)
-        state = t.get()
-        state["revoked"].append(source["cid"])
-        t.save(state)
-        with self.assertRaises(native.Rejected):
-            query()
+        self.assertIsNone(t.s.get("readgrant:" + profile))
+        self.assertNotIn("mcp_servers", t.client(dest)._connect().config(state["members"][helper], dest)["config"])
 
     def _prepare_group_help(self, t, skill=None):
         # Exercise the real store, workspace profiles, dispatcher and tool registry.
         # Replace Codex transport, filesystem sandbox probes and Feishu RPCs.
         t.guide = Mock()
-        self.enterContext(patch("isolation.test"))
         self.enterContext(patch("extensions.sync_local_guest"))
-        self.enterContext(patch.object(native.Native, "project", return_value="team"))
         create = self.enterContext(
             patch.object(native.Native, "create", side_effect=["source", "base", "child"])
         )
@@ -534,158 +425,144 @@ class ConnectorParity(unittest.TestCase):
         self.assertIsNone(team.recipient_id(t.get(), dest))
         with self.assertRaises(native.Rejected):
             team.sender_context(t.s, t.get(), dest)
-        self.assertEqual(set(extensions.guest_servers(t, source)), {"ego_browser"})
         return source, dest, parent, job, origin, start, helper
 
-    def test_clean_install_group_help_uses_only_the_helpers_own_browser(self):
+    def test_group_help_does_not_register_a_browser(self):
         t, _ = self._clean_install()
         source, dest, parent, job, origin, start, _ = self._prepare_group_help(t)
-        self.assertEqual(set(t.client(dest).profile["desktopTools"]), {"ego_browser"})
+        self.assertEqual(t.client(dest).profile.get("desktopTools", {}), {})
+        member = t.get()["members"][dest["member"]]
+        room_space = space_guard.conversation_space(member, dest["uid"])
+        self.assertNotEqual(room_space, member["spaceName"])
+        self.assertNotEqual(room_space, space_guard.conversation_space(
+            t.get()["members"][source["member"]], source["uid"]))
         profile = dest["verifiedProfile"]
-        grant = t.s.get("webgrant:" + profile)
+        self.assertIsNone(t.s.get("webgrant:" + profile))
         self.assertIsNone(t.s.get("readgrant:" + profile))
-        self.assertEqual((grant["cid"], grant["space"]), (dest["cid"], 2))
-        self.assertFalse(scoped_browser.eligible(t.get(), source, grant))
-        pipe = Mock()
-        pipe.call.return_value = {"ok": True}
-        bridge = SimpleNamespace(pipes={start: pipe})
+        self.assertNotIn("mcp_servers", t.client(dest)._connect().config(member, dest)["config"])
 
-        def sites():
-            return scoped_browser.serve(
-                t, bridge, profile, grant["nonce"], "browser", {"action": "sites"}
-            )
+    def _idle_reader(self, api, c):
+        replies = {
+            "thread/read": dict(thread=dict(id=c["thread"], cwd=c["cwd"], updatedAt=10,
+                                            status=dict(type="notLoaded"))),
+            "thread/queue/list": dict(data=[], nextCursor=None),
+            "thread/turns/list": dict(data=[dict(id="previous", status="completed", completedAt=9)]),
+        }
 
-        self.assertFalse(sites()["business"])
-        pipe.call.assert_called_with("access", timeout=8, **team.group_fields(origin))
-        for record in (parent, job):
-            t.s.put(record["id"], dict(record, status="完成"))
-            try:
-                with self.assertRaises(native.Rejected):
-                    sites()
-            finally:
-                t.s.put(record["id"], record)
+        def call(method, **kwargs):
+            self.assertEqual(kwargs["threadId"], c["thread"])
+            self.assertIn(method, replies)
+            if isinstance(replies[method], Exception):
+                raise replies[method]
+            return replies[method]
 
-    def test_group_help_uses_target_tools_and_only_the_live_source_mention(self):
-        t, skill, site, _ = self._pinned_skill(metrics=True)
-        source, dest, parent, job, origin, start, helper = self._prepare_group_help(t, skill)
-        self.assertEqual(
-            set(t.client(dest).profile["desktopTools"]), {"ego_browser", "banziapi", "banziread"}
-        )
-        profile = dest["verifiedProfile"]
-        grant = t.s.get("webgrant:" + profile)
-        read = t.s.get("readgrant:" + profile)
-        self.assertEqual(read["cid"], dest["cid"])
-        self.assertEqual((grant["cid"], grant["space"]), (dest["cid"], 2))
-        pipe = Mock()
-        pipe.call.return_value = {"ok": True}
-        bridge = SimpleNamespace(pipes={start: pipe})
+        self.enterContext(patch.object(api.reader, "call", side_effect=call))
+        self.enterContext(patch.object(api, "_desktop_turn", return_value=None))
+        return replies
 
-        def sites():
-            return scoped_browser.serve(
-                t, bridge, profile, grant["nonce"], "browser", {"action": "sites"}
-            )
-
-        def query():
-            return extensions.serve_read(t, bridge, profile, read["nonce"], "sample_report", {})
-
-        def operations():
-            return extensions.serve_skill(
-                t, bridge, profile, grant["nonce"], "skill_api",
-                dict(skill=skill.parent.name, operation="list", args={}),
-            )
-
-        self.assertEqual(sites()["business"], [site + "/team"])
-        self.assertEqual(sites()["reports"], ["https://view.example.org/summary"])
-        self.assertIn("https://view.example.org/summary", sites()["sites"])
-        self.assertNotIn("https://view.example.org/summary", grant["sites"])
-        self.assertFalse(scoped_browser.report_sites({"business": {}}))
-        self.assertEqual(query(), {"rows": 3})
-        self.assertEqual(operations(), dict(skill=skill.parent.name, operations={}))
-        pipe.call.assert_called_with("access", timeout=8, **team.group_fields(origin))
-        with (
-            patch("space_guard.snapshot_store") as reader,
-            patch("bridge.Pipe", return_value=pipe),
-            patch.object(scoped_browser, "_space_lease") as lease,
-        ):
-            reader.return_value.__enter__.return_value = t.s
-            pipe.call.return_value = dict(principal="test", ok=True)
-            info = extensions.direct_ego(profile, grant["nonce"], "browser", {"action": "sites"})
-            self.assertEqual(info["business"], [site + "/team"])
-            lease.assert_called_once_with(t.get()["members"][helper]["spaceName"])
-            pipe.call.assert_any_call("verify", timeout=12, app=dict(name="First"), principal="test")
-
-        # A new mention in the same room cannot implicitly reauthorize a prior job.
-        other = dict(origin, message="om_next", **{"from": "ou_next"})
-        # Both access checks can succeed individually while the authenticated
-        # mention changes during a long operation. Never deliver across them.
-        def change_sender(*args, **kwargs):
-            t.s.put(parent["id"], dict(parent, origin=other))
-            self.assertEqual(team.connector_context(t.s, t.get(), dest), team.group_fields(other))
-            return {"rows": 4}
-
-        def read_page():
-            return scoped_browser.serve(
-                t, bridge, profile, grant["nonce"], "browser", {"action": "read"}
-            )
-
-        def invoke():
-            return extensions.serve_skill(
-                t, bridge, profile, grant["nonce"], "skill_api",
-                dict(skill=skill.parent.name, operation="probe", args={}),
-            )
-
-        reader = extensions._adapter("shared_read")._reader()
-        with (
-            patch("shared_read._reader", return_value=reader),
-            patch("skill_clients.operations", return_value={"probe": "status"}),
-        ):
-            for call, module, name in (
-                (query, reader, "query"),
-                (read_page, scoped_browser, "operate"),
-                (invoke, extensions._adapter("skill_clients"), "invoke"),
-            ):
-                with self.subTest(operation=name), patch.object(module, name, side_effect=change_sender) as op:
-                    try:
-                        with self.assertRaises(native.Rejected):
-                            call()
-                        op.assert_called_once()
-                    finally:
-                        t.s.put(parent["id"], parent)
-        other_id = "msg:" + native.key(source["cid"], "飞书", other["message"])
-        t.s.put(other_id, dict(parent, id=other_id, request=other["message"], origin=other))
-        t.s.put("group-turn:" + source["cid"], other_id)
-        self.assertEqual(team.sender_context(t.s, t.get(), source), team.group_fields(other))
-        with self.assertRaises(native.Rejected):
-            query()
-        t.s.put("group-turn:" + source["cid"], parent["id"])
-        slot = "group-assist:" + dest["cid"]
-        original = t.s.get(slot)
-        t.s.put(slot, {**original, other_id: other_id})
-        with self.assertRaises(native.Rejected):
-            query()
-        t.s.put(slot, original)
-        for original, change in (
-            (parent, dict(status="完成")),
-            (parent, dict(origin=dict(origin, chat="oc_other"))),
-            (job, dict(status="完成")),
-            (job, dict(cid=source["cid"])),
-            (job, dict(thread=dest["thread"])),
-            (job, dict(help=dict(job["help"], destination="other"))),
-        ):
-            with self.subTest(job=original["via"], change=change):
-                t.s.put(original["id"], dict(original, **change))
-                try:
-                    for call in (sites, query, operations):
-                        with self.assertRaises(native.Rejected):
-                            call()
-                finally:
-                    t.s.put(original["id"], original)
-        self.assertEqual(sites()["business"], [site + "/team"])
+    def test_transient_lock_keeps_exact_original_chat_for_all_senders(self):
+        self.enterContext(patch.object(native._Connection, "call", side_effect=AssertionError("live RPC")))
+        t, _, bridge, receive = self._receive_fixture()
+        dm, room = receive(1), receive(2, room=True)
         state = t.get()
-        state["apps"][start]["version"] = "changed"
-        t.save(state)
-        with self.assertRaises(native.Rejected):
-            sites()
+        member = state["members"][dm["member"]]
+        with patch.object(native.Native, "create", return_value="original"):
+            owner = t.chat(state, member, "owner")
+        bridge.d.accept(owner, "request-web", "Hello", via="web")
+        bridge.d.check = Mock(return_value=True)
+        for attempt, base in enumerate((owner, dm, room)):
+            with self.subTest(chat=base["thread"]):
+                api = t.client(base)
+                self._idle_reader(api, base)
+                clients = []
+
+                def send(m, c, payload, client, pin):
+                    self.assertEqual(c, base)
+                    clients.append(client)
+                    if len(clients) <= 1 + attempt % 2:
+                        pin.on_conflict()
+                        self.fail("must not enqueue an idle conflict")
+                    return "live", "已提交"
+
+                with (patch.object(api, "send_channel", side_effect=send),
+                      patch.object(api, "fork_idle") as fork,
+                      patch("messages.time.sleep") as wait):
+                    bridge.d.pump(base["cid"])
+                [record] = bridge.d.batch(base["cid"])
+                self.assertEqual(record["status"], "已提交")
+                self.assertEqual(clients, [record["client"]] * (2 + attempt % 2))
+                self.assertEqual(wait.call_count, len(clients) - 1)
+                fork.assert_not_called()
+                self.assertEqual(messages.dialogs.execution(t, base), base)
+
+    def test_idle_retry_never_forks_after_ambiguous_ack_or_changed_conditions(self):
+        self.enterContext(patch.object(native._Connection, "call", side_effect=AssertionError("live RPC")))
+        t, _, bridge, receive = self._receive_fixture()
+        c = receive(1, room=True)
+        api, d = t.client(c), bridge.d
+        d.check = Mock(return_value=True)
+        [job] = d.batch(c["cid"])
+        d.change(job, "提交中", client="one")
+        member = t.get()["members"][c["member"]]
+        for case in ("changed", "queued", "active", "unknown", "revoked", "stale", "lost"):
+            with self.subTest(case=case):
+                replies = self._idle_reader(api, c)
+                d.check.return_value = True
+                count = 0
+
+                def send(m, target, payload, client, pin):
+                    nonlocal count
+                    count += 1
+                    if count == 1:
+                        pin.on_conflict()
+                    raise native.Unknown("unconfirmed start")
+
+                def wait(_):
+                    if case == "changed":
+                        replies["thread/read"]["thread"]["updatedAt"] += 1
+                    if case == "queued":
+                        replies["thread/queue/list"]["data"] = [{"id": "other"}]
+                    if case == "active":
+                        replies["thread/turns/list"]["data"][0].update(status="interrupted", completedAt=None)
+                    if case == "unknown":
+                        replies["thread/turns/list"] = native.Unknown()
+                    if case == "revoked":
+                        d.check.return_value = False
+                    if case == "stale":
+                        t.s.put(job["id"], dict(job, status="已停止"))
+
+                with (patch.object(api, "send_channel", side_effect=send),
+                      patch.object(api, "fork_idle") as fork,
+                      patch("messages.time.sleep", side_effect=wait),
+                      self.assertRaises(native.Unknown if case == "lost" else native.Busy)):
+                    d._submit_channel(api, c, c, c, member, [job], [], [], "one")
+                t.s.put(job["id"], job)
+                self.assertEqual(count, 2 if case == "lost" else 1)
+                fork.assert_not_called()
+
+    def test_late_queue_receipt_during_grace_period_is_never_reverted_to_pending(self):
+        self.enterContext(patch.object(native._Connection, "call", side_effect=AssertionError("live RPC")))
+        t, _, bridge, receive = self._receive_fixture()
+        c = receive(1)
+        api, d = t.client(c), bridge.d
+        self._idle_reader(api, c)
+        d.check = Mock(return_value=True)
+
+        def late_receipt(_):
+            [job] = d.batch(c["cid"])
+            d.change(job, "核实中", queue_id="accepted")
+
+        def conflict(m, target, payload, client, pin):
+            pin.on_conflict()
+
+        with (patch.object(api, "send_channel", side_effect=conflict) as send,
+              patch.object(api, "fork_idle") as fork,
+              patch("messages.time.sleep", side_effect=late_receipt)):
+            d.pump(c["cid"])
+        [record] = d.batch(c["cid"])
+        self.assertEqual((record["status"], record["queue_id"]), ("核实中", "accepted"))
+        send.assert_called_once()
+        fork.assert_not_called()
 
     def test_idle_writer_conflict_keeps_dm_and_group_delivery_separate(self):
         import dialogs
@@ -737,7 +614,9 @@ class ConnectorParity(unittest.TestCase):
                     self.assertIs(sender, api)
                     return read(c)["turns"]
 
+                self._idle_reader(api, base)
                 with (
+                    patch("messages.time.sleep") as wait,
                     patch.object(api, "fork_idle", create=True, return_value=child) as fork,
                     patch.object(api, "send_channel", side_effect=send),
                     patch.object(api, "read", side_effect=read),
@@ -753,7 +632,8 @@ class ConnectorParity(unittest.TestCase):
                     self.assertEqual(dialogs.execution(t, base)["thread"], child)
                     self.assertEqual(receive(n + 2, room=base is room)["thread"], original)
                     d.pump(cid)
-                    self.assertEqual(requests, [original, child, child])
+                    self.assertEqual(requests, [original] * 3 + [child, child])
+                    self.assertEqual([call.args[0] for call in wait.call_args_list], [0.25, 0.75])
                     fork.assert_called_once()
                     self.assertEqual(fork.call_args.args[-1], first["client"])
                     jobs = d.batch(cid)

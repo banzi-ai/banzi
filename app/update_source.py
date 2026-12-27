@@ -29,8 +29,7 @@ _REQUIRED = frozenset(
     """
 launch.py settings.py team.py native.py site_app.py bridge.py codex_runtime.py
 live_units.py local_units.py updater.py update_source.py messages.py template.md
-extensions.py ego_recovery.py ego_recovery.mjs scoped_browser.py guest_browser.mjs
-installed_skills.py skill_clients.py shared_read.py metric_tool.py browser_tool.py skill_api.py skill_api_tool.py
+extensions.py ego_recovery.py ego_recovery.mjs installed_skills.py guest_config.py space_service.py
 ui.js index.html package.json package-lock.json Start-Windows.cmd Start-Mac.command
 requirements-macos.txt
 """.split()

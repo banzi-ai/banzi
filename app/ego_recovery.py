@@ -289,6 +289,11 @@ class Guard:
                 policy = self.policy()
                 require(policy["instance"] == live[0], "other_instance")
             self.recover(live, entries, policy, row)
+        # The on-demand guard owns its own lock and receipt for each chat.
+        # Complete the member pass first so a chat cannot enroll the instance.
+        from space_service import restore_registered
+
+        restore_registered(self.store, live, self.stop)
 
     def recover(self, live, entries, policy, row):
         names = [name for _, name, _ in entries]

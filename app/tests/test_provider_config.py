@@ -130,12 +130,16 @@ class ProviderTests(unittest.TestCase):
                 self.assertNotIn("cli_auth_credentials_store", str(cmd))
                 self.assertIn("features.hooks=false", cmd)
                 self.assertNotIn("private-fixture", str(cmd))
-                cfg = tomllib.loads(next(x for x in cmd if x.startswith("mcp_servers=")))
-                self.assertEqual(cfg["mcp_servers"]["personal"], {"enabled": False})
+                self.assertNotIn("mcp_servers", str(cmd))
+                if not conn.guest:
+                    owner_command, owner_env = cmd, child["env"]
+                else:
+                    self.assertEqual(cmd, owner_command)
+                    self.assertEqual(child["env"], owner_env)
                 if conn.guest:
-                    self.assertIn("features.memories=false", cmd)
-                    self.assertIn("features.skip_host_skill_discovery=true", cmd)
-                    self.assertIn('default_permissions="' + conn.profile["name"] + '"', cmd)
+                    self.assertNotIn("features.memories=false", cmd)
+                    self.assertNotIn("features.skip_host_skill_discovery=true", cmd)
+                    self.assertNotIn("default_permissions", str(cmd))
 
         for mode in ("setup", "run", "setup"):
             probe, login = self.start(mode, on_serve=check)
@@ -146,24 +150,47 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(self.auth.read_text(), "must never parse or copy")
         self.assertEqual(self.config.read_text(), initial)
 
-    def test_extra_tools_fail_closed_and_name_collisions_stay_separate(self):
-        self.config.write_text('[mcp_servers.ego_browser]\ncommand="personal"')
+    def test_existing_codex_tools_are_inherited_without_overrides(self):
+        personal = '[mcp_servers.ego_browser]\ncommand="personal"'
+        self.config.write_text(personal)
         launch.prepare(self.root)
-        conn = native._Connection(self.root)
-        with (
-            providers.session(self.source, self.home, "auto", probe=lambda p: True),
-            patch("native.subprocess.Popen"),
-            patch("native.threading.Thread"),
-            patch("native.codex_executable", return_value="codex"),
-            patch.object(conn, "call", return_value={
-                "config": {"mcp_servers": {"unexpected": {"enabled": True}}}
-            }),
-            patch.object(conn, "close") as close,
-        ):
-            tools = providers.scoped_servers({"ego_browser": {"command": "scoped"}})
-            self.assertEqual(tools["ego_browser"], {"enabled": False})
-            self.assertEqual(tools["banzi_ego_browser"], {"command": "scoped"})
-            with self.assertRaises(native.Rejected):
+        guest = self.root / "项目" / ("a" * 64) / "helper"
+        guest.mkdir(parents=True)
+        flags = []
+        with providers.session(self.source, self.home, "auto", probe=lambda p: True):
+            for conn in (native._Connection(self.root),
+                         native._Connection(guest, True, isolation.profile(guest, []))):
+                with (
+                    patch("native.subprocess.Popen") as process,
+                    patch("native.threading.Thread"),
+                    patch("native.codex_executable", return_value="codex"),
+                    patch.object(conn, "call", return_value={
+                        "config": {"mcp_servers": {"ego_browser": {"enabled": True}}}
+                    }),
+                    patch.object(conn, "close") as close,
+                ):
+                    conn.start()
+                    close.assert_not_called()
+                    args = process.call_args.args[0]
+                    self.assertNotIn("mcp_servers", str(args))
+                    self.assertNotIn("personal", str(args))
+                    flags.append(args)
+        self.assertEqual(flags[0], flags[1])
+        self.assertEqual(self.config.read_text(), personal)
+
+    def test_unrequested_hooks_still_fail_closed(self):
+        launch.prepare(self.root)
+        for unsafe in ({"features": {"hooks": True}}, {"notify": ["unexpected"]}):
+            conn = native._Connection(self.root)
+            with (
+                providers.session(self.source, self.home, "auto", probe=lambda p: True),
+                patch("native.subprocess.Popen"),
+                patch("native.threading.Thread"),
+                patch("native.codex_executable", return_value="codex"),
+                patch.object(conn, "call", return_value={"config": unsafe}),
+                patch.object(conn, "close") as close,
+                self.assertRaises(native.Rejected),
+            ):
                 conn.start()
             close.assert_called_once()
 

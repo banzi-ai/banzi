@@ -131,8 +131,7 @@ class App:
         self.t = team
         self.port = port
         self.demo = getattr(team, "demo", False)
-        # Management remains limited to the original launcher. Scoped connectors
-        # have separate per-conversation grants, independent of the web role.
+        # Management remains limited to the original launcher.
         self.desktop = settings.desktop() and not self.demo
         self.roles = ("owner", "management") if self.desktop else ("owner",)
         self.d = Dispatcher(team)
@@ -651,11 +650,6 @@ class Handler(BaseHTTPRequestHandler):
         ensure(len(self.headers.get_all("Content-Length", [])) == 1)
         n = int(self.headers["Content-Length"])
         ensure(n >= 0)
-        scoped = route in ("/api/scoped-read", "/api/scoped-skill")
-        if scoped:
-            from extensions import enabled
-
-            ensure(n <= 128 * 1024 and not app.demo and (app.desktop or enabled(app.t)))
         ensure(
             route == "/upload" or n <= 2 * 1024 * 1024,
             tr("请求过大", "Request too large."),
@@ -682,34 +676,6 @@ class Handler(BaseHTTPRequestHandler):
             )
             x = json.loads(self.rfile.read(n))
             ensure(isinstance(x, dict))
-            if scoped:
-                # Access to each operation is independently checked by the
-                # extension against the server-side conversation and grant.
-                ensure(
-                    set(x) == {"profile", "op", "args"}
-                    and len(self.headers.get_all("X-Read-Grant", [])) == 1
-                )
-                if route == "/api/scoped-skill":
-                    from extensions import serve_skill as serve
-
-                    message = "本次业务接口调用不可用，请核对绑定和参数。"
-                else:
-                    from extensions import serve_read as serve
-
-                    message = "本次只读汇总不可用"
-                try:
-                    result = serve(
-                        app.t,
-                        app.f,
-                        x["profile"],
-                        self.headers["X-Read-Grant"],
-                        x["op"],
-                        x["args"],
-                    )
-                except Exception:
-                    raise Rejected(message) from None
-                self.reply(200, result)
-                return
             if route == "/api/file":
                 ensure(role == "owner" and x.get("conversation", "") == "")
                 chat = dialogs.select(app.t, app.owner(x["mid"]), x.get("dialog", ""))

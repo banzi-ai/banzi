@@ -1,4 +1,4 @@
-"""Service-owned, on-demand recovery for an owner's registered Ego space.
+"""Service-owned, on-demand recovery for a conversation's own Ego space.
 
 Each workspace has one fixed mailbox. There is no command, path, browser ID,
 name or URL in a request. The same binding guard serves startup and guests.
@@ -12,6 +12,7 @@ import time
 import space_guard as guard
 from messages import Collaboration
 from space_guard import require
+from team import connector_context, connector_member, group_origin, key, recipient_id, request_slot
 
 REQUEST = re.compile(r"space-request-([A-Za-z0-9_-]{12,48})\.json")
 MAX_AGE = 120
@@ -30,6 +31,54 @@ def _read(path):
     return json.loads(data.decode("utf-8-sig"))
 
 
+def _binding(store, roster, chat):
+    """Verify the fixed workspace and its current Feishu binding, not a speaker."""
+    cid, uid = chat["cid"], chat["uid"]
+    profile = store.get("isolate:" + cid)
+    require(profile and profile.get("name") == chat["verifiedProfile"]
+            and profile.get("cwd") == chat["cwd"] and uid not in roster.get("owners", ()))
+    origin = connector_member(roster, chat, read_only=True)
+    source = roster["chats"][uid + ":" + origin]
+    version = roster["apps"][origin]["version"]
+    recipient = recipient_id(roster, source)
+    require(version and recipient and Collaboration.enabled(roster, source))
+    return source, guard.digest([Collaboration.scope(chat), Collaboration.scope(source),
+                                 chat["cwd"], origin, version, recipient,
+                                 roster["apps"][chat["member"]]["version"]])
+
+
+def restore_registered(store, live, stop):
+    """A known space may be restored after restart, never a mere chat listing."""
+    # The desktop restart worker supplies a Path, the isolated guard a string.
+    live = live[0], live[1], str(live[2]), live[3]
+    registered = store.get("team")
+    for cid, chat in registered.get("chats", {}).items():
+        if stop.is_set():
+            return
+        try:
+            mid, uid = chat["member"], chat["uid"]
+            if uid == "owner" or not (proof := store.get(guard.chat_slot(mid, uid))):
+                continue
+            name = guard.conversation_space(registered["members"][mid], uid)
+
+            def authorize():
+                roster = store.get("team")
+                current = roster["chats"][cid]
+                require(current["cid"] == cid == uid + ":" + mid and Collaboration.enabled(roster, current))
+                cwd = guard.root() / "项目" / uid / mid
+                require(str(cwd) == current["cwd"] and cwd.resolve(strict=True) == cwd and cwd.is_dir())
+                _, binding = _binding(store, roster, current)
+                require(proof == store.get(guard.chat_slot(mid, uid))
+                        == guard.digest([live[0], name, binding]))
+
+            guard.ensure_space(store, mid, uid=uid, expected_name=name, expected_live=live,
+                               authorize=authorize, stop=stop)
+        except Exception:
+            # A revoked/changed chat or ambiguous receipt must not block any
+            # other chat. The next actual request still gets a fresh check.
+            continue
+
+
 class Inbox:
     def __init__(self, team, stop, gate=None):
         self.team = team
@@ -40,7 +89,6 @@ class Inbox:
         self.refresh_at = 0
 
     def _folder(self, chat):
-        require(chat["uid"] == "owner")
         folder = self.team.check_path(chat) / ".banzi-help"
         require(folder.is_dir() and folder.resolve(strict=True) == folder)
         return folder
@@ -52,7 +100,37 @@ class Inbox:
         require(Collaboration.enabled(roster, chat) and chat["cid"] == cid)
         require(self._folder(chat) == path.parent and Collaboration.scope(chat) == scope)
         require(_stamp(guard.file_ok(path)) == stamp)
-        return chat["member"]
+        uid, mid = chat["uid"], chat["member"]
+        if uid == "owner":
+            return mid, uid, None, None
+
+        # The mailbox is shared by turns in this conversation. Check the
+        # current binding on each pass, never a sender supplied in a file.
+        store = self.team.s
+        source, binding = _binding(store, roster, chat)
+        identity = [binding]
+        if source.get("group") or source != chat:
+            # Validate the running mention (or its verified collaboration).
+            # Old mail may not attach itself to a later speaker's request.
+            rid = store.get(request_slot(source))
+            # A direct Codex turn in this room has no running Feishu sender.
+            # It can recover only the room itself, never a helper's space.
+            if source == chat and rid is None:
+                return mid, uid, binding, None
+            job = store.get(rid) if rid else None
+            require(job and 0 < job.get("requestStartNs", 0) <= stamp[0])
+            if source == chat and job.get("status") in ("飞书已接受", "完成", "明确失败", "回执不明"):
+                origin = job.get("origin")
+                require(job.get("id") == rid and job.get("cid") == cid and job.get("via") == "飞书"
+                        and job.get("thread") == chat["thread"] and group_origin(roster, chat, origin)
+                        and job.get("request") == origin["message"]
+                        and rid == "msg:" + key(cid, "飞书", origin["message"]))
+                context = None
+            else:
+                context = connector_context(store, roster, chat, read_only=True)
+            require(store.get(request_slot(source)) == rid)
+            identity.extend([rid, context])
+        return mid, uid, binding, guard.digest(identity)
 
     def _handle(self, cid, path, stamp, tag):
         folder = path.parent
@@ -61,10 +139,11 @@ class Inbox:
         require(isinstance(request, dict) and set(request) == {"scope", "id"})
         scope = request["scope"]
         require(request["id"] == tag)
-        mid = self._verify(cid, path, stamp, scope)
+        identity = self._verify(cid, path, stamp, scope)
+        mid, uid, binding, _ = identity
 
         def authorize():
-            require(self._verify(cid, path, stamp, scope) == mid)
+            require(self._verify(cid, path, stamp, scope) == identity)
             require(_read(path) == request)
 
         def reply(status):
@@ -94,14 +173,15 @@ class Inbox:
         authorize()
         guard.record(marker, "1")
         try:
-            name, _ = guard.binding(self.team.s, mid)
+            name = guard.conversation_space(self.team.s.get("team")["members"][mid], uid)
         except Exception:
             reply("failed")
             return
         reply("pending")
         try:
             guard.ensure_space(
-                self.team.s, mid, authorize=authorize, expected_name=name, stop=self.stop
+                self.team.s, mid, uid=uid, authorize=authorize, expected_name=name, stop=self.stop,
+                chat_binding=binding,
             )
         except Exception:
             pending = private / ("ego-pending-" + guard.digest([mid, name]))
@@ -141,7 +221,7 @@ class Inbox:
             folders = {}
             for cid, chat in roster.get("chats", {}).items():
                 try:
-                    if chat.get("uid") == "owner" and Collaboration.enabled(roster, chat):
+                    if Collaboration.enabled(roster, chat):
                         folders[cid] = self._folder(chat)
                 except Exception:
                     continue

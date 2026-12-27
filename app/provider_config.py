@@ -112,25 +112,6 @@ def _file_key(auth):
     return auth.get("OPENAI_API_KEY") or ""
 
 
-def scoped_servers(tools):
-    """Codex merges MCP tables, so an empty table does not disable user servers."""
-    if _local is None:
-        return tools
-    home = _local[1]
-    inherited = {}
-    for cfg in (_document(home, "config.toml", tomllib.loads), _config(home)):
-        servers = cfg.get("mcp_servers", {})
-        if not isinstance(servers, dict):
-            raise RuntimeError(tr("请检查 Codex 工具配置。", "Check your Codex tool settings."))
-        inherited.update({name: {"enabled": False} for name in servers})
-    for name, tool in tools.items():
-        # Never merge a teammate's scoped tool with a personal server definition.
-        while name in inherited:
-            name = "banzi_" + name
-        inherited[name] = tool
-    return inherited
-
-
 def _missing():
     return RuntimeError(
         tr(

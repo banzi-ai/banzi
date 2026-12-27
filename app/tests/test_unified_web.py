@@ -320,74 +320,39 @@ class WebModes(TestCase):
                 main()
             team.assert_not_called()
 
-    def scoped(self, app, action, *, grants=("bound",), extra=None, length=None):
+    def scoped(self, app, action, *, grants, token):
         request = Handler.__new__(Handler)
         request.server = SimpleNamespace(app=app, server_port=app.port)
         request.path = "/api/scoped-" + action
         request.headers = Message()
         host = "127.0.0.1:" + str(app.port)
         body = json.dumps(
-            dict(profile="profile", op="op", args={}, **(extra or {}))
+            dict(mid="deputy", profile="profile", op="op", args={})
         ).encode()
         request.headers["Host"] = host
         request.headers["Origin"] = "http://" + host
         request.headers["Content-Type"] = "application/json"
-        request.headers["Content-Length"] = str(length or len(body))
+        request.headers["Content-Length"] = str(len(body))
+        if token:
+            request.headers["X-Banzi"] = token
         for grant in grants:
             request.headers["X-Read-Grant"] = grant
         request.rfile = io.BytesIO(body)
         request.reply = Mock()
         request.handle_call(True)
-        request.reply.assert_called_once_with(200, {"ok": True})
+        self.fail("Removed endpoint accepted a request")
 
-    def test_scoped_routes_reject_untrusted_context_before_dispatch(self):
-        desktop, standalone = make_app(True), make_app(False)
-        with patch("extensions.direct_ego") as direct:
-            for app in (standalone, desktop):
-                with self.assertRaises(Rejected):
-                    self.scoped(app, "browser")
-            direct.assert_not_called()
-        for action in ("read", "skill"):
-            with (
-                self.subTest(action=action),
-                patch("extensions.serve_" + action, return_value={"ok": True}) as serve,
-            ):
-                for app, args in (
-                    (standalone, {}),
-                    (desktop, {"grants": ()}),
-                    (desktop, {"grants": ("first", "second")}),
-                    (desktop, {"extra": {"sender": "wrong"}}),
-                    (desktop, {"length": 128 * 1024 + 1}),
-                ):
-                    with self.assertRaises(Rejected):
-                        self.scoped(app, action, **args)
-                serve.assert_not_called()
-                self.scoped(desktop, action)
-                serve.assert_called_once_with(
-                    desktop.t, desktop.f, "profile", "bound", "op", {}
-                )
-                serve.side_effect = RuntimeError("private detail")
-                with self.assertRaises(Rejected) as rejected:
-                    self.scoped(desktop, action)
-                self.assertNotIn("private detail", str(rejected.exception))
-
-    def test_registered_connectors_do_not_enable_legacy_management(self):
+    def test_no_business_endpoints_even_with_old_grant(self):
+        for app in (make_app(True), make_app(False)):
+            for action in ("browser", "read", "skill"):
+                for grants in ((), ("bound",), ("first", "second")):
+                    with self.subTest(desktop=app.desktop, action=action, grants=grants):
+                        for token in ("", "old-owner"):
+                            with self.assertRaises(Rejected):
+                                self.scoped(app, action, grants=grants, token=token)
         app = make_app(False)
         self.assertIsNone(app.role("old-manager"))
         self.assertEqual(app.roles, ("owner",))
-        with patch("extensions.enabled", return_value=True):
-            for action in ("read", "skill"):
-                with patch("extensions.serve_" + action, return_value={"ok": True}) as serve:
-                    self.scoped(app, action)
-                    serve.assert_called_once()
-                    for args in (dict(grants=()), dict(grants=("a", "b")), dict(extra={"path":"file"})):
-                        with self.assertRaises(Rejected):
-                            self.scoped(app, action, **args)
-                    app.demo = True
-                    with self.assertRaises(Rejected):
-                        self.scoped(app, action)
-                    app.demo = False
-                    serve.assert_called_once()
 
 
 class SummaryPages(TestCase):

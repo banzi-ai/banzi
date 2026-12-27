@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -86,6 +87,53 @@ class UnifiedBridgeTest(TestCase):
             "files": [],
         }
         self.bridge.receive("helper", self.binding, event)
+
+    def test_transient_inbox_write_uses_one_message_and_no_duplicate_receipt(self):
+        save = self.team.s.put
+        for committed, sender in ((False, "owner"), (True, "second")):
+            attempts = []
+
+            def fault(*args, **kwargs):
+                if not args[0].startswith("msg:"):
+                    return save(*args, **kwargs)
+                attempts.append(args[0])
+                if len(attempts) == 1:
+                    if committed:
+                        save(*args, **kwargs)
+                    raise sqlite3.OperationalError("temporary")
+                return save(*args, **kwargs)
+
+            with patch.object(self.team.s, "put", side_effect=fault):
+                self.receive(sender)
+                self.assertEqual(len(attempts), 1 if committed else 2)
+            self.receive(sender)
+        self.assertEqual(len(self.d.batch()), 2)
+        self.pipe.call.assert_not_called()
+
+    def test_room_lane_survives_a_failed_hold_write(self):
+        lane = Mock()
+        lane.get.side_effect = [("a",), ("b",), None]
+        self.bridge.inbox.put(1)
+        self.bridge.inbox.put(2)
+        with patch.object(self.bridge, "_dispatch", side_effect=[sqlite3.OperationalError(), None]) as dispatch:
+            with self.assertLogs("bridge"):
+                self.bridge._room_worker(lane)
+        self.assertEqual(dispatch.call_count, 2)
+        self.assertEqual(self.bridge.inbox.unfinished_tasks, 0)
+
+    def test_attachment_rejection_does_not_disconnect_dm_or_prevent_followup(self):
+        self.receive("owner")
+        [job] = self.d.batch()
+        self.bridge.status["helper"] = dict(state="已连接")
+        self.pipe.call.side_effect = [
+            dict(ok=True), dict(state="明确失败", reason="mediaTooLarge"),
+            dict(ok=True), dict(state="飞书已接受", receipt="ok"),
+        ]
+        self.assertEqual(self.bridge.send(job, "", ["test.zip"])[0], "明确失败")
+        self.assertEqual(self.bridge.info("helper")["state"], "已连接")
+        self.assertIn("30 MB", self.bridge.info("helper")["mediaWarning"])
+        self.assertEqual(self.bridge.send(job, "", ["other.zip"])[0], "飞书已接受")
+        self.assertNotIn("mediaWarning", self.bridge.info("helper"))
 
     def test_confirmed_desktop_owner_pinned_to_app_and_original_dialog(self):
         self.receive("second")

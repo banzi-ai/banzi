@@ -23,13 +23,13 @@ Demo-Mac.command Demo-Windows.cmd Start-Mac.command Start-Windows.cmd requiremen
 guides/banzi-common/SKILL.md guides/banzi-common/牛.md guides/banzi-common/马.md
 guides/banzi-skill-management/SKILL.md guides/banzi-team-operations/SKILL.md guides/ego.md
 skills/brief/SKILL.md skills/content-planning/SKILL.md skills/data-analysis/SKILL.md skills/operations/SKILL.md
-banzi.png avatars.json feishu-avatars.json bridge.py browser_tool.py chat_format.js codex_runtime.py demo.py deputy.py
+banzi.png avatars.json feishu-avatars.json bridge.py chat_format.js codex_runtime.py demo.py deputy.py
 desktop_steer.ps1 ego.mjs extensions.py feishu.cjs guest_config.py i18n.js index.html install.py isolation.py
-ego_recovery.py ego_recovery.mjs scoped_browser.py guest_browser.mjs
-installed_skills.py skill_clients.py shared_read.py metric_tool.py
+ego_recovery.py ego_recovery.mjs
+installed_skills.py
 forecast.py horse_plans.py launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json plan_reports.py protect.py
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
-skill_api.py skill_api_tool.py provider_config.py updater.py update_source.py space_guard.py space_guard.mjs space_service.py
+provider_config.py updater.py update_source.py space_guard.py space_guard.mjs space_service.py
 """.split()
 APP_FILES.extend(["dialogs.py", "referral.py", "banzi_inference.py", "help_updates.py", "local_sidebar.py"])
 APP_FILES.extend(["live_units.py", "local_units.py"])
@@ -42,11 +42,13 @@ REPO_ONLY = """
 tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
+test_workspace_ego_guide.py test_dispatcher_recovery.py
+test_approval_dm.py test_approval_inbound.py test_approval_native.py
 __init__.py test_dialogs.py test_banzi_inference.py test_referral.py test_local_sidebar.py test_horse_plans.py test_plan_reports.py test_forecast.py
 test_comm_unit.py test_web_unit.py test_task_unit.py test_live_units.py test_local_units.py test_hot_execution.py test_live_supervisor.py
-test_recovery_parity.py test_scoped_browser.py test_guest_browser.cjs test_installed_skills.py test_connector_parity.py
+test_recovery_parity.py test_installed_skills.py test_connector_parity.py
 test_referral_install.py test_portable.py
-test_space_guard.py test_space_service.py test_skill_api.py test_skill_api_tool.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
+test_space_guard.py test_space_service.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
 test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py test_outgoing.cjs test_pair_window.py
 test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py

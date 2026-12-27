@@ -8,11 +8,17 @@ from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import ego_recovery as restart
 import space_guard as guard
 import space_service as service
 from messages import Collaboration
-from team import Team
+from team import Team, group_uid, key, request_slot
 from updater import Gate
+
+
+class Store(dict):
+    put = dict.__setitem__
+    put_many = dict.update
 
 
 class SpaceServiceTests(TestCase):
@@ -32,7 +38,8 @@ class SpaceServiceTests(TestCase):
         self.team = Team.__new__(Team)
         self.team.root = self.root
         self.team.mockapi = None
-        self.team.s = {"team": self.roster}
+        self.team.s = Store(team=self.roster)
+        self.team.s.root = self.private
         self.folder = cwd / ".banzi-help"
         self.folder.mkdir(parents=True)
         self.request = dict(id="request_001A", scope=Collaboration.scope(self.chat))
@@ -64,6 +71,206 @@ class SpaceServiceTests(TestCase):
 
     def status(self, status):
         self.assertEqual(json.loads(self.reply.read_bytes()), dict(id=self.request["id"], status=status))
+
+    def guest(self, room=None):
+        self.enterContext(patch("settings.is_guest_enabled", return_value=True))
+        version = "binding-v1"
+        uid = group_uid(self.mid, version, room) if room else "a" * 64
+        cid = uid + ":" + self.mid
+        cwd = self.root / "项目" / uid / self.mid
+        self.folder = cwd / ".banzi-help"
+        self.folder.mkdir(parents=True)
+        self.chat = dict(uid=uid, member=self.mid, cwd=str(cwd), cid=cid,
+                         verifiedProfile="profile-" + uid, thread="thread-" + uid)
+        self.roster["chats"][cid] = self.chat
+        self.roster["apps"] = {self.mid: dict(version=version)}
+        self.roster.setdefault("people", {})[uid] = {self.mid: "ou_sender"}
+        self.team.s["isolate:" + cid] = dict(name=self.chat["verifiedProfile"], cwd=str(cwd))
+        if room:
+            self.chat["group"] = True
+            self.roster["people"][uid] = dict(group=True, room=room, member=self.mid, binding=version)
+            origin = dict(group=True, person=uid, version=version, chat=room, message="om_first",
+                          groupProof="c" * 64, at=1)
+            origin["from"] = "ou_sender"
+            rid = "msg:" + key(cid, "飞书", origin["message"])
+            self.job = dict(id=rid, via="飞书", origin=origin, request=origin["message"],
+                            thread=self.chat["thread"], cid=cid, status="已提交", requestStartNs=1)
+            self.team.s[request_slot(self.chat)] = rid
+            self.team.s[rid] = self.job
+        self.request.update(scope=Collaboration.scope(self.chat))
+        self.inbox.refresh_at = 0
+        return guard.conversation_space(self.member, uid)
+
+    def test_same_request_tag_has_independent_owner_direct_and_room_spaces(self):
+        names = [self.name]
+        self.send()
+        self.status("ready")
+        for room in (None, "oc_first", "oc_second"):
+            names.append(self.guest(room))
+            self.probe.side_effect = [self.missing] * 3 + [self.present] * 2
+            self.send()
+            self.status("ready")
+        self.assertEqual(len(set(names)), 4)
+        self.assertEqual([call.args[1] for call in self.probe.call_args_list if len(call.args) == 3],
+                         names[1:])
+        self.assertEqual(len(list(self.private.glob("space-request-*"))), 4)
+        self.assertEqual(guard.binding(self.team.s, self.mid), (self.name, 8))
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+
+    def test_invalid_profile_revoked_contact_or_wrong_scope_cannot_create(self):
+        owner_scope = self.request["scope"]
+        self.guest()
+        self.send(scope=owner_scope)
+        self.send(name=self.name)
+        self.send(uid="owner")
+        self.send(space=8)
+        self.roster["revoked"].append(self.chat["cid"])
+        self.send()
+        self.roster["revoked"].clear()
+        self.roster["owners"] = [self.chat["uid"]]
+        self.send()
+        self.roster["owners"].clear()
+        profile = self.team.s["isolate:" + self.chat["cid"]]
+        profile["name"] = "different"
+        self.send()
+        profile["name"] = self.chat["verifiedProfile"]
+        self.roster["people"][self.chat["uid"]].clear()
+        self.send()
+        self.assertFalse(self.reply.exists())
+        self.instance.assert_not_called()
+
+    def test_group_turn_requires_current_room_message_and_fresh_mail(self):
+        self.guest("oc_first")
+        self.job["status"] = "排队"
+        self.send()
+        self.job["status"] = "已提交"
+        self.job["origin"]["chat"] = "oc_wrong"
+        self.send()
+        self.job["origin"]["chat"] = "oc_first"
+        self.job["requestStartNs"] = 2 ** 63
+        self.send()
+        self.job["requestStartNs"] = 1
+        self.roster["apps"][self.mid]["version"] = "rebound"
+        self.send()
+        self.assertFalse(self.reply.exists())
+        self.instance.assert_not_called()
+
+    def test_group_sender_replacement_during_inventory_prevents_creation(self):
+        self.guest("oc_live")
+        def change(*args):
+            self.job["origin"]["from"] = "ou_another"
+            return self.missing
+        self.probe.side_effect = change
+        self.send()
+        self.status("pending")
+        self.assertTrue(all(len(c.args) == 2 for c in self.probe.call_args_list))
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+
+    def test_direct_codex_room_request_needs_no_previous_speaker(self):
+        name = self.guest("oc_codex")
+        slot = request_slot(self.chat)
+        rid = self.team.s.pop(slot)
+        self.probe.side_effect = [self.missing] * 3 + [self.present] * 2
+        self.send()
+        self.status("ready")
+        self.assertEqual([c.args[1] for c in self.probe.call_args_list], [name] * 5)
+        self.team.s[slot] = rid
+        self.job["status"] = "飞书已接受"
+        self.request["id"] = "new_codex_turn"
+        self.probe.side_effect = None
+        self.send()
+        self.status("ready")
+        self.assertEqual(self.probe.call_count, 6)
+        self.assertEqual(self.job["status"], "飞书已接受")
+        self.request["id"] = "forged_binding"
+        self.job["origin"]["chat"] = "oc_other"
+        self.send()
+        self.assertFalse(self.reply.exists())
+        self.assertEqual(self.probe.call_count, 6)
+
+    def test_restart_uses_verified_members_and_chats_only_once(self):
+        direct = self.guest()
+        self.send()
+        self.status("ready")
+        room = self.guest("oc_ops")
+        self.send()
+        self.status("ready")
+        self.job["status"] = "飞书已接受"
+        self.guest("oc_never_used")
+        # A file in a writable workspace cannot enroll anything.
+        self.reply.write_text(json.dumps(dict(id=self.request["id"], status="ready")))
+        self.probe.reset_mock()
+        self.probe.side_effect = [self.missing] * 3 + [self.present] * 2 + [self.present]
+        batch = Mock(return_value=dict(states=["present"], fingerprint="1" * 64))
+        worker = restart.Guard(self.team.s, self.stop, portable=True, identify=lambda: self.live,
+                               probe=batch, now=lambda: 500)
+        worker.cycle()
+        worker.cycle()
+        self.assertEqual(batch.call_count, 3)
+        self.assertEqual([c.args[1] for c in self.probe.call_args_list], [direct] * 5 + [room])
+        self.assertEqual(self.member["space"], 8)
+        self.assertEqual(self.team.s[restart.LAST], self.live[1])
+        self.assertFalse(list(self.private.glob("ego-pending-*")))
+
+    def test_restart_skips_revoked_rebound_or_unconfirmed_conversations(self):
+        self.guest()
+        self.send()
+        self.status("ready")
+        self.roster["revoked"].append(self.chat["cid"])
+        self.guest("oc_changed")
+        self.send()
+        self.status("ready")
+        self.chat["thread"] = "changed"
+        self.guest("oc_timeout")
+        self.probe.side_effect = TimeoutError()
+        self.send()
+        self.status("failed")
+        self.probe.reset_mock()
+        self.instance.reset_mock()
+        service.restore_registered(self.team.s, self.live, self.stop)
+        self.instance.assert_not_called()
+        self.probe.assert_not_called()
+
+    def test_desktop_restart_requires_same_instance_and_rechecks_while_waiting(self):
+        with patch("settings.desktop", return_value=True):
+            self.member["spaceName"] = "Desk · c0ffee"
+            self.guest("oc_desktop")
+            self.send()
+            self.status("ready")
+            self.probe.reset_mock()
+            service.restore_registered(self.team.s, ("c" * 64, *self.live[1:]), self.stop)
+            self.probe.assert_not_called()
+            self.instance.return_value = (self.live[0], "b" * 63 + "c", "fake", 110)
+            service.restore_registered(self.team.s, self.live, self.stop)
+            self.probe.assert_not_called()
+            self.instance.return_value = self.live
+            self.probe.return_value = self.missing
+            self.stop.wait.side_effect = lambda _: self.roster["revoked"].append(self.chat["cid"])
+            desktop_live = (*self.live[:2], Path(self.live[2]), self.live[3])
+            service.restore_registered(self.team.s, desktop_live, self.stop)
+            self.assertEqual(self.probe.call_count, 3)
+            self.assertTrue(all(len(c.args) == 2 for c in self.probe.call_args_list))
+            self.assertFalse(list(self.private.glob("ego-pending-*")))
+
+    def test_missing_restart_storage_does_not_disable_live_room(self):
+        name = self.guest("oc_live")
+        with patch.object(self.team.s, "put", side_effect=PermissionError):
+            self.send()
+        self.status("ready")
+        self.probe.assert_called_once_with("fake", name)
+        service.restore_registered(self.team.s, self.live, self.stop)
+        self.assertEqual(self.probe.call_count, 1)
+
+    def test_missing_room_creation_timeout_is_uncertain_only_for_that_room(self):
+        name = self.guest("oc_live")
+        self.probe.side_effect = [self.missing] * 3 + [TimeoutError()]
+        self.send()
+        self.status("uncertain")
+        self.assertTrue((self.private / ("ego-pending-" + guard.digest([self.mid, name]))).exists())
+        self.guest()
+        self.probe.side_effect = None
+        self.send()
+        self.status("ready")
 
     def test_only_mail_triggers_check_and_zero_is_present(self):
         self.inbox.scan()
