@@ -610,3 +610,121 @@ class StandaloneSidebar(unittest.TestCase):
             state[layout.ASSIGN][child["thread"]],
             state[layout.ASSIGN][self.c["thread"]],
         )
+
+    def successor(self, chat, *, handoff=False):
+        source = dialogs.execution(self.team, chat)
+        tid = str(uuid.uuid4())
+        name = dialogs.continued_name(dialogs.codex_name(self.team, self.m, chat), tid)
+        self.create(dict(self.m, name=name), dict(chat, thread=tid))
+        self.meta[tid].update(
+            projectId=self.meta[source["thread"]]["projectId"], status=dict(type="active")
+        )
+        row = dict(id="msg:" + native.key(tid), client=tid, cid=chat["cid"],
+                   thread=chat["thread"], status="提交中")
+        advance = dialogs.continue_idle
+        if handoff:
+            row.update(status="核实中", handoff="creating", queue_text="Follow up")
+            advance = dialogs.handoff
+        self.team.s.put(row["id"], row)
+        self.service.wake.clear()
+        advance(self.team, chat, source, tid, [row])
+        self.assertTrue(self.service.wake.is_set())
+        self.team.client(chat).writers[tid] = object()
+        return tid
+
+    def test_active_successors_join_only_their_own_managed_projects(self):
+        self.desktop()
+        guest, room = self.visitor(), self.visitor("oc_example")
+        child = dialogs.create(self.team, self.c, title="Second")
+        helper = dialogs.create_help(self.team, self.c, "msg:" + "a" * 64)
+        self.reconcile()
+        expected = self.state()
+        self.assertNotIn(helper["thread"], expected[layout.ASSIGN])
+        clients = [self.api, *(v._connect() for v in self.team.visitors.values())]
+        for api in clients:
+            api.reset_mock()
+        before = self.team.get()
+        for chat in (self.c, child, guest, room):
+            tid = self.successor(chat)
+            expected[layout.ASSIGN][tid] = expected[layout.ASSIGN][chat["thread"]]
+            expected[layout.HOSTS][tid] = "local"
+        self.reconcile()
+        self.assertEqual(self.state(), expected)
+        self.assertEqual(self.team.get(), before)
+        for api in clients:
+            api.call.assert_not_called()
+        self.assertTrue(all(c.args[0]["uid"] == "owner" for c in self.api.read.call_args_list))
+        for chat in (room, guest):
+            self.assertIsNone(self.service.link(dialogs.execution(self.team, chat)))
+
+    def test_successive_handoffs_show_the_latest_writer_without_replaying_stale_links(self):
+        self.desktop()
+        self.reconcile()
+        old = self.successor(self.c)
+        new = self.successor(self.c, handoff=True)
+        self.api.reset_mock()
+        self.reconcile()
+        self.assertEqual(set(self.state()[layout.ASSIGN]), {self.c["thread"], new})
+        self.assertEqual(self.service.link(dialogs.execution(self.team, self.c)), new)
+        self.assertFalse(any(c.args[0]["thread"] == old for c in self.api.read.call_args_list))
+        backups = list(self.team.s.root.glob("*.bak"))
+        self.reconcile()
+        self.assertCountEqual(backups, self.team.s.root.glob("*.bak"))
+        self.api.call.assert_not_called()
+
+    def test_busy_successor_rejects_manual_moves_archives_and_wrong_projects(self):
+        self.desktop()
+        self.visitor()
+        self.reconcile()
+        tid = self.successor(self.c)
+        self.api.reset_mock()
+        row = self.meta[tid].copy()
+        original = self.state()
+        changes = self.state()[layout.SECTIONS]
+        changes["example"]["sections"][1]["itemKeys"].append("codex:thread:local:" + tid)
+        for k, value in (
+            (layout.SECTIONS, changes),
+            (layout.ASSIGN, dict(original[layout.ASSIGN], **{tid: dict(projectKind="local", projectId="other")})),
+            (layout.HOSTS, dict(original[layout.HOSTS], **{tid: "remote"})),
+            ("projectless-thread-ids", [tid]),
+        ):
+            with self.subTest(key=k):
+                self.write(k, value)
+                before = self.state()
+                self.reconcile()
+                self.assertEqual(self.state(), before)
+                self.write(k, original[k])
+        for change in (dict(projectId="p1"), dict(section=dict(id="mine")),
+                       dict(archived=True), dict(path="/archived_sessions/example"),
+                       dict(name="Custom"), dict(ephemeral=True)):
+            with self.subTest(change=change):
+                self.meta[tid] = dict(row, **change)
+                self.reconcile()
+                self.assertEqual(self.state(), original)
+        self.api.call.assert_not_called()
+        self.assertIsNone(self.team.s.get(sidebar._slot(dialogs.execution(self.team, self.c))))
+
+    def test_room_binding_revoked_between_successor_reads(self):
+        self.desktop()
+        room = self.visitor("oc_original")
+        self.reconcile()
+        before = self.state()
+        tid = self.successor(room)
+        api = self.team.visitors[room["cid"]]._connect()
+        api.reset_mock()
+        reads = []
+
+        def revoke(chat, full):
+            if chat["thread"] == tid:
+                reads.append(tid)
+                if len(reads) == 2:
+                    t = self.team.get()
+                    t["apps"][self.m["id"]]["version"] = "replaced"
+                    self.team.save(t)
+            return self.meta[chat["thread"]].copy()
+
+        api.read.side_effect = revoke
+        self.reconcile()
+        self.assertEqual(reads, [tid, tid])
+        self.assertEqual(self.state(), before)
+        api.call.assert_not_called()

@@ -72,6 +72,24 @@ def execution_for_receipt(team, chat, tid):
     return _successor(chat, tid)
 
 
+def sidebar_chats(team, base):
+    """Ordinary conversations and their current writers, never internal help jobs."""
+    with team.s.lock:
+        chats = []
+        for ident in _data(team, base):
+            original = select(team, base, ident)
+            chats.append(original)
+            target = execution(team, original)
+            if target != original:
+                chats.append(target)
+        return chats
+
+
+def _wake_sidebar(team):
+    if getattr(team, "local_sidebar", None):
+        team.local_sidebar.wake.set()
+
+
 def handoff(team, chat, source, tid, records):
     """Advance only the verified unsent batch. Never move the original active turn."""
     with team.s.lock:
@@ -90,6 +108,7 @@ def handoff(team, chat, source, tid, records):
                 row.pop(field, None)
             changes[row["id"]] = row
         team.s.put_many(changes)
+        _wake_sidebar(team)
 
 
 def idle_revision(api, chat):
@@ -132,6 +151,7 @@ def continue_idle(team, chat, source, tid, records):
         }})
         for b in records:
             b["executionThread"] = tid
+        _wake_sidebar(team)
         return _successor(chat, tid)
 
 
@@ -337,8 +357,7 @@ def _create(team, base, title, request, *, helping):
                 thread=tid, title=title, updated=time.time(), nativeTitle=title
             )
             team.s.put(_slot(base), normal)
-        if getattr(team, "local_sidebar", None):
-            team.local_sidebar.wake.set()
+        _wake_sidebar(team)
     return target
 
 
@@ -414,15 +433,6 @@ class Router:
                     item["codexThread"] = tid
                     item["busy"] |= tid in self.team.api.writers
         return items
-
-    def label(self, c, body):
-        base = self.team.get()["chats"].get(c["cid"])
-        if base and body:
-            data = _data(self.team, base)
-            title = _titles(data).get(c.get("dialog", ""), "")
-            if len(data) > 1 and title:
-                return "【" + title + "】\n" + body
-        return body
 
     def remember(self, b, receipts):
         if not receipts or not b.get("origin") or b["origin"].get("group"):

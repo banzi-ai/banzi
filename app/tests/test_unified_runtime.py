@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import deputy
+import dialogs
 import extensions
 import guest_config
 import isolation
@@ -242,7 +243,8 @@ class InstalledRuntime(unittest.TestCase):
         team = Team.__new__(Team)
         team.root = self.workspace
         team.lock = threading.RLock()
-        team.s = SimpleNamespace(root=self.root)
+        records = {}
+        team.s = SimpleNamespace(root=self.root, lock=team.lock, get=records.get, put=records.__setitem__)
         team.mockapi = None
         team.api = Mock()
         team.api.reader = Mock()
@@ -254,7 +256,8 @@ class InstalledRuntime(unittest.TestCase):
 
         def read(c, full):
             self.assertFalse(full)
-            return dict(name=c["member"], id=c["thread"], projectId="server")
+            return dict(name=dialogs.codex_name(team, team.get()["members"][c["member"]], c),
+                        id=c["thread"], projectId="server", cwd=c["cwd"])
 
         team.api.reader.read.side_effect = read
         roster = dict(chats={}, members={}, revoked=[])
@@ -264,7 +267,7 @@ class InstalledRuntime(unittest.TestCase):
             path = self.owner.parent / mid
             path.mkdir(exist_ok=True)
             cid = "owner:" + mid
-            roster["members"][mid] = dict(name=mid, id=mid)
+            roster["members"][mid] = dict(name=mid, id=mid, ready=True)
             roster["chats"][cid] = dict(
                 cid=cid, uid="owner", member=mid, thread=mid, cwd=str(path), project="server"
             )
@@ -278,6 +281,104 @@ class InstalledRuntime(unittest.TestCase):
             return {k: json.loads(v) for k, v in db.execute("select key,value from settings")}
 
         return team, hire, put, state
+
+    def test_busy_successor_gets_only_the_missing_local_link(self):
+        team, hire, put, state = self.sidebar_fixture()
+        cid = hire("editor")
+        base = team.get()["chats"][cid]
+        self.assertEqual(sidebar.reconcile_owner(team), (1, 0))
+        slot = dialogs._continuations(team, base)[0]
+        team.s.put(slot, ["older", "active"])
+        team.s.put(dialogs._help_slot(base), {"f"*32: dict(thread="internal")})
+        original = state()
+        read = team.api.reader.read.side_effect
+        team.api.reader.read.side_effect = lambda c, full: dict(read(c, full), status={"type": "active"})
+        self.assertEqual(sidebar.reconcile_owner(team, dry=True), (1, 0))
+        self.assertEqual(state(), original)
+        self.assertEqual(sidebar.reconcile_owner(team), (1, 0))
+        original[sidebar.ASSIGN]["active"] = original[sidebar.ASSIGN]["editor"]
+        original[sidebar.HOSTS]["active"] = "local"
+        self.assertEqual(state(), original)
+        team.api.reader.reset_mock()
+        self.assertEqual(sidebar.reconcile_owner(team), (0, 0))
+        team.api.reader.read.assert_not_called()
+        self.assertEqual(base["thread"], "editor")
+        self.assertEqual(team.s.get(slot), ["older", "active"])
+
+    def test_repair_follows_only_current_public_dialog_and_rechecks_after_read(self):
+        team, hire, put, state = self.sidebar_fixture()
+        base = team.get()["chats"][hire("editor")]
+        sidebar.reconcile_owner(team)
+        ident = "f"*32
+        team.s.put(dialogs._slot(base), {"": dict(thread="editor"),
+                    ident: dict(thread="other", nativeTitle="Second")})
+        slot = dialogs._continuations(team, dialogs.select(team, base, ident))[0]
+        team.s.put(slot, ["fork"])
+        read = team.api.reader.read.side_effect
+        def advance(c, full):
+            data = read(c, full)
+            team.s.put(slot, ["fork", "next"])
+            return data
+        team.api.reader.read.side_effect = advance
+        self.assertEqual(sidebar.reconcile_owner(team), (0, 1))
+        team.api.reader.read.side_effect = read
+        self.assertEqual(sidebar.reconcile_owner(team), (1, 0))
+        self.assertEqual(set(state()[sidebar.ASSIGN]), {"editor", "next"})
+
+    def test_successor_does_not_overwrite_manual_placements_or_claim_wrong_threads(self):
+        team, hire, put, state = self.sidebar_fixture()
+        base = team.get()["chats"][hire("editor")]
+        sidebar.reconcile_owner(team)
+        slot = dialogs._continuations(team, base)[0]
+        team.s.put(slot, ["active"])
+        before = state()
+        read = team.api.reader.read.side_effect
+        for patch_data in (dict(archived=True), dict(path="/archived_sessions/t"),
+                           dict(ephemeral=True), dict(section={"id":"elsewhere"}),
+                           dict(name="custom"), dict(projectId="unknown"), dict(id="another")):
+            team.api.reader.read.side_effect = lambda c, full: dict(read(c, full), **patch_data)
+            self.assertEqual(sidebar.reconcile_owner(team)[0], 0)
+            self.assertEqual(state(), before)
+        team.api.reader.read.side_effect = read
+        put("projectless-thread-ids", ["active"])
+        self.assertEqual(sidebar.reconcile_owner(team)[0], 0)
+        self.assertNotIn("active", state()[sidebar.HOSTS])
+
+    def test_guest_and_group_only_link_verified_current_successor(self):
+        from team import group_uid
+        team, hire, put, state = self.sidebar_fixture()
+        t = team.get()
+        mid = "editor"
+        c = t["chats"].pop(hire(mid))
+        t["apps"] = {mid: dict(version="v")}
+        for uid, person in [
+            ("a"*64, {mid: "ou_sample"}),
+            (group_uid(mid, "v", "oc_room"), dict(group=True, member=mid, room="oc_room", binding="v")),
+        ]:
+            path = self.workspace / "项目" / uid / mid
+            path.mkdir(parents=True)
+            cid = uid + ":" + mid
+            chat = dict(c, cid=cid, uid=uid, cwd=str(path), group=bool(person.get("group")),
+                        verifiedProfile="profile")
+            t["chats"] = {cid: chat}
+            t["people"] = {uid: person}
+            put(sidebar.PROJECTS, {"p": dict(id="p", name="Sample", rootPaths=[str(path.parent)])})
+            team.api.reader.rows.side_effect = lambda method: (
+                [dict(name="班子", id="s")] if method=="threadSection/list"
+                else [dict(name="Sample", id="server", roots=[dict(path=str(path.parent))])])
+            team.s.put(dialogs._continuations(team, chat)[0], ["next-"+uid])
+            read = team.api.reader.read.side_effect
+            def revoke(c, full):
+                result = read(c, full)
+                t["people"] = {}
+                return result
+            team.api.reader.read.side_effect = revoke
+            self.assertEqual(sidebar.reconcile_owner(team)[0], 0)
+            team.api.reader.read.side_effect = read
+            t["people"] = {uid: person}
+            self.assertEqual(sidebar.reconcile_owner(team), (1, 0))
+            self.assertIn("next-"+uid, state()[sidebar.ASSIGN])
+            self.assertNotIn("editor", state()[sidebar.ASSIGN])
 
     def test_owner_links_heal_after_success_without_pending_flag(self):
         team, hire, put, state = self.sidebar_fixture()

@@ -54,7 +54,7 @@ def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False,local_s
         for k in GLOBAL:
             # An unused desktop may not have created its lists of exclusions
             # or assignments yet. Never invent an account, host or section.
-            optional=standalone and k in (PROJECTS,ORDER,ASSIGN,HOSTS,'projectless-thread-ids')
+            optional=standalone and not links_only and k in (PROJECTS,ORDER,ASSIGN,HOSTS,'projectless-thread-ids')
             read(k,'global',optional)
             if k not in state:state[k]=[] if k in (ORDER,'projectless-thread-ids') else {}
         read(SECTIONS)
@@ -73,7 +73,9 @@ def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False,local_s
         account,section=matches[0]
         if standalone:
             require(local_section in ('班子','Banzi') and section['name']==local_section)
-            require(not links_only and len(projects)==1)
+            require(len(projects)==1)
+            if links_only:
+                require(projects[0].get('local_id') and not projects[0].get('flat'))
             sections=[s for data in state[SECTIONS].values() for s in data['sections']]
             require(all(isinstance(s['itemKeys'],list) for s in sections))
         require(isinstance(section['itemKeys'],list))
@@ -129,7 +131,7 @@ def sync(db,host,section_id,projects,backup,*,dry=False,links_only=False,local_s
                 continue
             if existing:
                 pid=existing[0];p=state[PROJECTS][pid]
-                if standalone and known and p['name']!=project['name']:
+                if standalone and not links_only and known and p['name']!=project['name']:
                     require(_title_digest(server,project['uid'],p['name'])==project.get('label_digest'))
                     p.update(name=project['name'],updatedAt=int(time.time()*1000))
                 require(p['id']==pid and len(p['rootPaths'])==1 and p['name']==project['name'])
@@ -195,7 +197,7 @@ def local_database(team):
     require(path.resolve(strict=True)==path and path.is_file() and path.stat().st_nlink==1)
     return path
 
-def mirror_local(team,section,project,*,dry=False):
+def mirror_local(team,section,project,*,dry=False,links_only=False):
     """Persist one verified project. The desktop owns every unrelated key."""
     path=local_database(team)
     host='local:'+str(path.parent)
@@ -211,7 +213,7 @@ def mirror_local(team,section,project,*,dry=False):
     mode='ro' if dry else 'rw'
     with closing(sqlite3.connect(path.as_uri()+'?mode='+mode,uri=True,timeout=0.25)) as db:
         return sync(db,host,section['id'],[project],save,
-                    dry=dry,local_section=section['name'])
+                    dry=dry,local_section=section['name'],links_only=links_only)
 
 def restore_local(team,backup):
     """Undo the local settings transaction only when its exact images survive."""
@@ -334,6 +336,26 @@ def _desktop_db():
     require(path.resolve()==path and path.is_file())
     return path
 
+def _repair_binding(team,t,chat):
+    """Check the live head again at commit time. Never use a message as a thread ID."""
+    import dialogs
+    from team import recipient_id
+    cid=chat['cid']
+    base=t['chats'].get(cid)
+    require(base and cid not in t['revoked'])
+    member=team.member(t,base['member'])
+    team.check_path(base)
+    if chat==base:
+        require(base['uid']=='owner')
+        return member['name']
+    require(chat.get('continuedFrom') and member.get('ready'))
+    if base['uid']!='owner':
+        require(base.get('verifiedProfile') and base['uid'] not in t.get('owners',{})
+                and recipient_id(t,base))
+    logical=dialogs.select(team,base,chat.get('dialog',''))
+    require(dialogs.execution(team,logical)==chat)
+    return dialogs.codex_name(team,member,chat)
+
 def verified(team,channels,*,dry=False,name_guard=None,repair=None,stop=None):
     require(settings.desktop())
     from protect import _WindowsUserCodec
@@ -341,9 +363,8 @@ def verified(team,channels,*,dry=False,name_guard=None,repair=None,stop=None):
     t=team.get();api=team.api
     if name_guard:require(len(channels)==1 and name_guard(t))
     if repair is not None:
-        require(not name_guard and channels==[repair['cid']] and repair['uid']=='owner'
-                and t['chats'].get(repair['cid'])==repair)
-        team.check_path(repair)
+        require(not name_guard and channels==[repair['cid']])
+        expected=_repair_binding(team,t,repair)
         # Metadata reads must not queue behind the writer for a busy conversation.
         api=api.reader
     def running():
@@ -355,7 +376,7 @@ def verified(team,channels,*,dry=False,name_guard=None,repair=None,stop=None):
     available={x['id']:x for x in api.rows('project/list')}
     targets={}
     for cid in channels:
-        c=t['chats'][cid]
+        c=repair if repair is not None else t['chats'][cid]
         m=team.member(t,c['member'])
         uid=c['uid'];owner=uid=='owner'
         if c.get('group') or t.get('people',{}).get(uid,{}).get('group'):
@@ -367,7 +388,11 @@ def verified(team,channels,*,dry=False,name_guard=None,repair=None,stop=None):
         running()
         check=api.read(c,False)
         running()
-        require(check.get('name')==m['name'] and check.get('projectId')==c['project'] and check['id']==c['thread'])
+        require(check.get('name')==(expected if repair is not None else m['name'])
+                and check.get('projectId')==c['project'] and check['id']==c['thread'])
+        if repair is not None:
+            require(not check.get('ephemeral') and not check.get('archived') and not check.get('section')
+                    and 'archived_sessions' not in Path(check.get('path') or '').parts)
         p=available[c['project']]
         require(len(p['roots'])==1 and Path(p['roots'][0]['path'])==root)
         if owner:require(p['name']=='班长')
@@ -394,14 +419,14 @@ def verified(team,channels,*,dry=False,name_guard=None,repair=None,stop=None):
             with team.lock:
                 running()
                 now=team.get()
-                require(now['chats'].get(cid)==repair and cid not in now['revoked']
-                        and team.member(now,repair['member'])['name']==m['name'])
-                team.check_path(repair)
+                require(now['chats'].get(cid)==t['chats'][cid]
+                        and _repair_binding(team,now,repair)==expected)
                 return sync(db,'local:'+str(home),sections[0],[group],save,dry=dry,links_only=True)
         return sync(db,'local:'+str(home),sections[0],list(targets.values()),save,dry=dry)
 
-def reconcile_owner(team,stop=None):
-    """Return repairs and skipped candidates. Even successful writes can go stale."""
+def reconcile_owner(team,stop=None,*,dry=False):
+    """Repair owner links and current continuations in existing verified projects."""
+    import dialogs
     if not settings.desktop() or team.mockapi:return 0,0
     path=_desktop_db()
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
@@ -413,27 +438,35 @@ def reconcile_owner(team,stop=None):
     require(all(isinstance(state[k],dict) for k in (ASSIGN,HOSTS,SECTIONS)))
     t=team.get()
     count=skipped=0
-    for cid,c in t['chats'].items():
+    for cid,base in t['chats'].items():
         if stop is not None and stop.is_set():break
-        tid=c.get('thread')
-        if (not tid or c.get('uid')!='owner' or not c.get('project')
-                or cid!=c.get('cid') or cid in t['revoked']
-                or t['members'].get(c['member'],{}).get('retired')
-                or tid in state['projectless-thread-ids']
-                or state[HOSTS].get(tid,'local')!='local'
-                or (tid in state[ASSIGN] and tid in state[HOSTS])
-                or any(_in_section(a,tid) for a in state[SECTIONS].values())):
+        if (not base.get('thread') or not base.get('project') or cid!=base.get('cid')
+                or cid in t['revoked'] or t['members'].get(base['member'],{}).get('retired')):
             continue
         try:
-            result=verified(team,[cid],repair=c,stop=stop)
-        except LayoutError:
-            skipped+=1
-            continue  # A conflicting link must not block an unrelated repair.
+            chats=dialogs.sidebar_chats(team,base)
         except Exception:
             skipped+=1
-            logging.getLogger(__name__).warning('Unable to verify a sidebar link. Will retry.')
             continue
-        count+=bool(result['changes'])
+        for c in chats:
+            if stop is not None and stop.is_set():break
+            tid=c['thread']
+            if (not (c==base and c['uid']=='owner' or c.get('continuedFrom'))
+                    or tid in state['projectless-thread-ids']
+                    or state[HOSTS].get(tid,'local')!='local'
+                    or (tid in state[ASSIGN] and tid in state[HOSTS])
+                    or any(_in_section(a,tid) for a in state[SECTIONS].values())):
+                continue
+            try:
+                result=verified(team,[cid],repair=c,stop=stop,dry=dry)
+            except LayoutError:
+                skipped+=1
+                continue
+            except Exception:
+                skipped+=1
+                logging.getLogger(__name__).warning('Unable to verify a sidebar link. Will retry.')
+                continue
+            count+=bool(result['changes'])
     return count,skipped
 
 def watch_owner(team,stop):
@@ -443,7 +476,7 @@ def watch_owner(team,stop):
     while not stop.is_set():
         try:
             repaired,skipped=reconcile_owner(team,stop)
-            retry=repaired or skipped
+            retry=skipped and not repaired
         except Exception:
             logging.getLogger(__name__).warning('Sidebar unavailable. Will retry.')
             retry=True

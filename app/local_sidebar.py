@@ -134,7 +134,7 @@ class LocalSidebar:
         if chat.get("uid") == "owner" and _slot(chat) in self.verified:
             return chat["thread"]
 
-    def _current(self, chat, client):
+    def _current(self, chat, client, *, links_only=False):
         team = self.team
         t = team.get()
         base = t["chats"].get(chat["cid"])
@@ -144,7 +144,7 @@ class LocalSidebar:
             and member.get("ready")
             and not member.get("retired")
             and dialogs.matches(team, base, chat, include_help=True)
-            and chat["thread"] not in client.writers
+            and (links_only or chat["thread"] not in client.writers)
             and (
                 chat["uid"] == "owner"
                 or (
@@ -155,8 +155,8 @@ class LocalSidebar:
             )
         )
 
-    def _read(self, api, chat, client, stop):
-        if stop.is_set() or not self._current(chat, client):
+    def _read(self, api, chat, client, stop, *, links_only=False):
+        if stop.is_set() or not self._current(chat, client, links_only=links_only):
             raise Busy()
         self.team.check_path(chat)
         row = api.read(chat, False)
@@ -164,17 +164,47 @@ class LocalSidebar:
             row["id"] != chat["thread"]
             or Path(row["cwd"]) != Path(chat["cwd"])
             or row.get("ephemeral")
+            or row.get("archived")
             or row.get("originator") != "banzi_community"
             or "archived_sessions" in Path(row.get("path") or "").parts
         ):
             raise Rejected()
-        if stop.is_set() or not self._current(chat, client):
+        if stop.is_set() or not self._current(chat, client, links_only=links_only):
             raise Busy()
         if chat["uid"] == "owner":
             self.verified.add(_slot(chat))
-        if row["status"]["type"] not in ("idle", "notLoaded"):
+        if not links_only and row["status"]["type"] not in ("idle", "notLoaded"):
             raise Busy()
         return row
+
+    def _link_successor(self, chat, client, api, stop):
+        # A fork inherits its server project. A running turn needs no metadata
+        # changes: restore only the missing local links to that exact project.
+        team = self.team
+        row = self._read(api, chat, client, stop, links_only=True)
+        pid, uid = row.get("projectId"), chat["uid"]
+        if not pid or row.get("section"):
+            return False
+        root = Path(chat["cwd"]).parent
+        prior = team.s.get("local-sidebar:project:" + key(str(root), pid), {})
+        section = team.s.get(SECTION, {})
+        if not prior.get("local_id") or not section.get("id"):
+            return False
+        title = settings.tr("班长", "Owner") if uid == "owner" else teammate_name(team.get(), uid, project=True)
+        project = _project(api, root, title, create=False)
+        if not project or project["id"] != pid or project["name"] != title:
+            return False
+        latest = self._read(api, chat, client, stop, links_only=True)
+        with team.lock:
+            if (stop.is_set() or latest.get("projectId") != pid or latest.get("section")
+                    or not self._current(chat, client, links_only=True)
+                    or team.s.get(SECTION) != section
+                    or latest.get("name") != dialogs.codex_name(team, team.get()["members"][chat["member"]], chat)):
+                raise Busy()
+            data = dict(id=pid, root=root, name=title, threads=[chat["thread"]], local_id=prior["local_id"])
+            sidebar.mirror_local(team, section, data, links_only=True)
+            team.s.put(_slot(chat), dict(project=pid, section=section["id"]))
+        return True
 
     def _place(self, chat, client, api, stop, desktop):
         team = self.team
@@ -183,6 +213,8 @@ class LocalSidebar:
         slot = _slot(chat)
         done = team.s.get(slot)
         if done == "manual" and slot in self.verified:
+            return
+        if desktop and chat.get("continuedFrom") and not done and self._link_successor(chat, client, api, stop):
             return
 
         def read():
@@ -402,7 +434,7 @@ class LocalSidebar:
                                 continue
                             client = team.client(base)
                             api = guest.enter_context(closing(client._connect()))
-                        for chat in dialogs.all_chats(team, base):
+                        for chat in dialogs.sidebar_chats(team, base):
                             if stop.is_set():
                                 break
                             if not UUID.fullmatch(chat.get("thread") or ""):

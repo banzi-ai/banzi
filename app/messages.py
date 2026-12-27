@@ -2234,7 +2234,7 @@ class Dispatcher:
             if answer and any(j["via"] == horse_plans.VIA and find_turn([turn], j) for j in todo):
                 answer = horse_plans.display(answer)
             body, files, notice = feishu_delivery(c, answer) if answer else ("", [], False)
-            body = self.dialogs.label(c, "\n\n".join(filter(None, (body, review))))
+            body = "\n\n".join(filter(None, (body, review)))
             with self.s.lock:
                 if not self.valid(self.team.get(), b):
                     self.change(b, "已停止")
