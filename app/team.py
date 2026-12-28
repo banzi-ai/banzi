@@ -432,10 +432,27 @@ def recipient_id(t, c):
     return p.get(mid)
 
 
+def group_peer(t, recipient, app_id):
+    """Only an active teammate identified by Feishu can address another bot."""
+    if not isinstance(app_id, str) or not re.fullmatch(r"cli_[\w-]{1,128}", app_id):
+        return None
+    ids = [mid for mid, a in t.get("apps", {}).items()
+           if a.get("app", {}).get("client_id") == app_id]
+    if len(ids) != 1 or ids[0] == recipient:
+        return None
+    member = t.get("members", {}).get(ids[0])
+    if member and not member.get("retired"):
+        return member
+
+
 def group_origin(t, c, o):
     if not isinstance(o, dict) or o.get("group") is not True or c.get("group") is not True:
         return False
     p = group_record(t, c["uid"])
+    if "botMention" in o or "senderApp" in o:
+        if (o.get("botMention") is not True
+                or not group_peer(t, c["member"], o.get("senderApp"))):
+            return False
     return bool(
         p and recipient_id(t, c) == c["uid"] == o.get("person")
         and p["room"] == o.get("chat") and p["binding"] == o.get("version")
@@ -447,7 +464,9 @@ def group_origin(t, c, o):
 
 
 def group_fields(o):
-    return {k: o[k] for k in ("group", "groupProof", "from", "chat", "message", "at")}
+    fields = {k: o[k] for k in ("group", "groupProof", "from", "chat", "message", "at")}
+    fields.update({k: o[k] for k in ("botMention", "senderApp") if k in o})
+    return fields
 
 
 def teammate_label(t, uid, *, project=False):

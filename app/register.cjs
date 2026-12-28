@@ -26,8 +26,9 @@ async function register(appPreset, emit, { registerApp, render }) {
         // contact.v3.user.get and its name field have separate read permissions.
         scopes: { tenant: ['im:message:send_as_bot', 'im:message.p2p_msg:readonly', 'application:application:self_manage', 'im:resource', 'im:message:readonly',
           'contact:contact.base:readonly', 'contact:user.base:readonly',
-          // Mention-only dispatch, room label and bounded human discussion.
-          'im:message.group_at_msg:readonly', 'im:chat:read', 'im:message.group_msg'] },
+          // Keep the history grant. Bot-inclusive events do not replace it.
+          'im:message.group_at_msg:readonly', 'im:chat:read', 'im:message.group_msg',
+          'im:message.group_at_msg.include_bot:readonly', 'im:message.group_msg.include_bot:read'] },
         events: { items: { tenant: ['im.message.receive_v1'] } },
       },
       onStatusChange({ status }) {

@@ -309,6 +309,57 @@ test('a group mention is bound to its bot, original message, author and room aft
  assert.equal((await (await groupFixture(t,m,{block:true})).run(read)).ok,false);
  assert.deepEqual(other.creates,[]);assert.equal(other.sent.length,2);
 });
+function botPing(body){
+ const m=groupMessage(body,'ou_peer');
+ m.senderType=m.raw.sender.sender_type='bot';
+ m.senderIsBot=true;
+ return m;
+}
+test('a peer bot needs a native mention, a matching app author and a room-bound proof on every reply',async t=>{
+ const m=botPing(),f=await groupFixture(t,m,{block:true});
+ await f.push(m);
+ const row=f.events[0];
+ assert.equal(row.type,'in');assert.equal(row.botMention,true);
+ assert.equal(row.from,'ou_peer');assert.equal(row.text,'sample');
+ assert.equal(f.policy.botLoopGuard.enabled,true);
+ assert.equal(f.policy.botLoopGuard.scope,'chat');
+ assert.equal(f.policy.botLoopGuard.onTrip,'reject');
+ const read={cmd:'access',from:row.from,...f.scope(),botMention:true,includeName:true};
+ for(const s of [f.item.sender,{id:'cli_test'},{id:'ou_peer'},{id:'cli_peer',id_type:'open_id'}]){
+  f.item.sender={sender_type:'app',id_type:'app_id',...s};
+  assert.equal((await f.run(read)).ok,false);
+ }
+ f.item.sender={sender_type:'app',id_type:'app_id',id:'cli_peer',sender_name:'Owner'};
+ f.item.mentions=[{key:'@_user_1',id:'cli_test',id_type:'app_id'}];
+ const result=await f.run(read);
+ assert.equal(result.ok,true);assert.equal(result.senderApp,'cli_peer');
+ assert.equal(result.name,undefined);assert.notEqual(result.groupProof,row.groupProof);
+ const pinned={...f.scope(),botMention:true,senderApp:result.senderApp,groupProof:result.groupProof};
+ const send={cmd:'send',to:row.from,...pinned,text:'收到',token:'ack'};
+ for(const change of [{groupProof:row.groupProof},{senderApp:'cli_another'},{botMention:false},
+   {to:'ou_test'},{to:'ou_other'},{chat:'oc_other'},{message:undefined},{group:undefined}]){
+  assert.equal((await f.run({...send,...change})).state,'已停止');
+ }
+ assert.equal((await f.run(send)).state,'飞书已接受');
+ f.item.sender.id='cli_replaced';
+ assert.equal((await f.run(send)).state,'已停止');
+ assert.equal(f.sent.length,1);assert.equal(f.sent[0].path.message_id,'om_mention');
+ assert.equal(f.creates.length,0);
+});
+test('bot events never become private chats, @all, self messages or spoofed mentions',async t=>{
+ const m=botPing(),f=await groupFixture(t,m);
+ for(const edit of [x=>{x.mentionedBot=false},x=>{x.mentionAll=true},x=>{x.senderIsBot=false},
+  x=>{x.senderType='user'},x=>{x.raw.sender.sender_type='user'},
+  x=>{x.senderId=x.raw.sender.sender_id.open_id='ou_bot'},
+  x=>{x.senderId=x.raw.sender.sender_id.open_id='ou_test'},
+  x=>{x.chatType=x.raw.message.chat_type='p2p'},x=>{x.raw.message.mentions=[]},
+  x=>{x.raw.message.content='{"text":"@Helper"}'}]){
+  const copy=structuredClone(m);edit(copy);await f.push(copy);
+ }
+ assert.equal(f.events.some(e=>e.type==='in'),false);
+ const other=await groupFixture(t,m,{env:{BANZI_ALLOW_GUESTS:'0'}});
+ await other.push(m);assert.deepEqual(other.events,[]);
+});
 function mentionMany(m){
  const rows=[
   ['ou_agent','Helper','bot'],['ou_bot','Here','bot'],
@@ -558,7 +609,44 @@ test('a standalone mention ignores posts with mentions, media or a different roo
  assert.deepEqual(f.requests,[]);
  assert.deepEqual(f.sent,[]);
 });
-test('history drops other rooms, late edits, bot replies, attachments, deleted posts and other mentions',async t=>{
+test('another app’s unaddressed text and Markdown are group background only, even before a bare mention',async t=>{
+ for(const [lang,label] of [['zh','机器人'],['en','Bot']]){
+  const m=groupMessage({text:'@_user_1'});
+  const sender={sender_type:'app',id_type:'app_id',id:'cli_peer',sender_name:'Helper'};
+  const mine=ordinary(1,{sender:{...ordinary(1).sender,id:m.senderId}});
+  const text=ordinary(2,{sender});
+  const post=ordinary(3,{sender:{...sender,sender_type:'bot',sender_name:'cli_peer'},
+   msg_type:'post',body:{content:JSON.stringify({zh_cn:{content:[[{tag:'md',text:'**Sample**'}]]}})}});
+  const items=[post,text,mine,text];
+  const f=await groupFixture(t,m,{env:{BANZI_LANG:lang},list:async()=>({code:0,data:{items}})});
+  await f.push(m);
+  const result=await f.run({cmd:'access',from:m.senderId,includeName:true,...f.scope()});
+  assert.deepEqual(result.groupContext,[
+   {at:12001,speaker:'A',text:'note 1'},
+   {at:12002,speaker:label+' · Helper',text:'note 2'},
+   {at:12003,speaker:label,text:'**Sample**'}
+  ]);
+  assert.equal(f.events.length,1);assert.deepEqual(f.sent,[]);assert.deepEqual(f.requests,[]);
+ }
+});
+test('bot context rejects our own app, invalid senders, mentions, attachments and foreign rooms',async t=>{
+ const m=groupMessage(),sender={sender_type:'app',id_type:'app_id',id:'cli_peer'};
+ const items=[
+  {sender:{...sender,id:'cli_test'}},{sender:{...sender,id:m.senderId}},
+  {sender:{...sender,id_type:'open_id'}},{sender:{...sender,sender_type:'user'}},
+  {sender:{...sender,id:['cli_test']}},{sender:{...sender,sender_type:'system'}},
+  {mentions:[{id:'cli_other'}]},{body:{content:'{"text":"@_user_1 hello"}'}},
+  {msg_type:'post',body:{content:JSON.stringify({content:[[{tag:'md',text:'<at id="cli_peer"/>hello'}]]})}},
+  {chat_id:'oc_other'},{chat_type:'p2p'},{deleted:true},{updated:true,update_time:'12346'},
+  {msg_type:'image'},{msg_type:'file'},{msg_type:'post',body:{content:JSON.stringify({content:[[picture]]})}}
+ ].map((extra,i)=>ordinary(i,{sender,...extra}));
+ const f=await groupFixture(t,m,{list:async()=>({code:0,data:{items}})});
+ await f.push(m);
+ const result=await f.run({cmd:'access',from:m.senderId,includeName:true,...f.scope()});
+ assert.equal(result.ok,true);assert.equal(result.groupContext,undefined);
+ assert.deepEqual(f.requests,[]);assert.deepEqual(f.sent,[]);
+});
+test('history drops other rooms, late edits, self replies, attachments, deleted posts and other mentions',async t=>{
  const m=groupMessage();const items=[
   {chat_id:'oc_other'},{chat_type:'p2p'},{deleted:true},{create_time:'12346'},
   {create_time:'12345'},{create_time:'0'},{updated:true,update_time:'12400'},

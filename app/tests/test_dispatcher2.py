@@ -161,6 +161,48 @@ class DispatcherTest(TestCase):
         uid = group_uid("deputy", self.binding["version"], x["chat"])
         return self.team.get()["chats"].get(uid + ":deputy")
 
+    def test_peer_mention_keeps_group_route_across_restart_and_unbinding(self):
+        t = self.team.get()
+        t["members"]["helper"] = dict(t["members"]["deputy"], id="helper", name="Helper")
+        t["apps"]["helper"] = dict(version="peer", app=dict(client_id="cli_peer"))
+        self.team.save(t)
+        def access(op, **params):
+            if op == "access" and params.get("includeName"):
+                return dict(ok=True, group=True, senderApp="cli_peer", groupProof="b"*64, name="Owner")
+            return self.pipe(op, **params)
+        self.b.pipes["deputy"].call = access
+        room = self.group_message(8, who="peer", botMention=True)
+        self.group_message(8, who="peer", botMention=True)
+        self.start_dispatcher()
+        self.pump(room)
+        job, = self.d.batch(room["cid"])
+        self.assertEqual(job["origin"]["senderApp"], "cli_peer")
+        self.assertNotIn("plan", job)
+        prompt = self.current(room)["items"][0]["content"][0]["text"]
+        self.assertIn("机器人 · Helper", prompt)
+        self.assertNotIn("Owner", prompt)
+        self.assertNotIn("cli_peer", prompt)
+        self.assertFalse(self.b.dialogues("deputy", self.binding))
+        self.finish(room)
+        self.assertEqual([r["text"] for r in self.sent()], ["收到","Done"])
+        for r in self.sent():
+            self.assertTrue(r["group"] and r["botMention"])
+            self.assertEqual(r["senderApp"], "cli_peer")
+            self.assertEqual(r["groupProof"], "b"*64)
+            self.assertEqual(r["message"], "om_group8")
+        self.assertTrue(self.b.destination(job))
+        t = self.team.get()
+        del t["apps"]["helper"]
+        self.team.save(t)
+        self.assertFalse(self.b.destination(job))
+
+    def test_peer_mention_does_not_trust_unbound_apps_or_human_sender_fields(self):
+        for sender in ("cli_test", "cli_unbound", "ou_person", None):
+            self.b.pipes["deputy"].call = lambda *a,**kw: dict(
+                ok=True, group=True, senderApp=sender, groupProof="a"*64, name="Helper")
+            self.assertIsNone(self.group_message(3, who="peer", botMention=True))
+        self.assertFalse(self.sent())
+
     def test_room_isolation_owner_mentions_never_authorize_management(self):
         from team import teammate_name
 

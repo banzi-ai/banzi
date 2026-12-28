@@ -16,7 +16,8 @@ function start(b){
  // Do not enumerate the roster. Only read names for a verified message.
  ch=createLarkChannel({appId:app.client_id,appSecret:app.client_secret,logger,resolveSenderNames:false,includeRawEvent:true,
   policy:{...(allowGuests?{dmMode:'open'}:{dmMode:'allowlist',dmAllowlist:[app.user_info.open_id]}),
-    requireMention:true,respondToMentionAll:false},
+    requireMention:true,respondToMentionAll:false,
+    botLoopGuard:{enabled:true,scope:'chat',onTrip:'reject'}},
   safety:{chatQueue:{enabled:true,mergeWhileBusy:false},batch:{text:{maxMessages:1,delayMs:0,longDelayMs:0}}}});
 }
 async function proof(){
@@ -59,12 +60,15 @@ async function verifiedBotId(channel){
 }
 function groupProof(who,row,type,body,slots,self=botId()){
  const fields=[app.client_id,self,who,row.chat,row.message,row.at,type,body];
+ // Events identify a bot by open ID. Only the authenticated message GET
+ // below establishes its app ID. Pin both for every subsequent access.
+ if(row.botMention===true)return signMessage(['banzi-peer-mention-v1',...fields,slots,row.senderApp||'']);
  return slots?signMessage(['banzi-mention-v2',...fields,slots]):signMessage(['banzi-mention-v1',...fields]);
 }
 // Some message reads omit parent_id. Bind only the direct quote from the
 // original event, never an ancestor, to the verified mention and its bot.
 const quoteProof=(proof,id)=>signMessage(['banzi-group-quote-v1',proof,id]);
-const groupCommand=j=>Object.hasOwn(j,'group')||Object.hasOwn(j,'groupProof');
+const groupCommand=j=>['group','groupProof','botMention','senderApp'].some(k=>Object.hasOwn(j,k));
 async function originalPost(j){
  const get=async params=>{
   try{return await ch.rawClient.im.v1.message.get({path:{message_id:j.message},params})}
@@ -77,7 +81,7 @@ async function originalPost(j){
  }
  return get(params);
 }
-// Only a signed human mention may create a group reply. Recheck just that
+// Only a signed mention may create a group reply. Recheck just that
 // message before dispatch and every send, including after a restart or upload.
 // No DM grants, directory names, chat history or other messages prove a mention.
 async function groupAccess(who,j){
@@ -88,7 +92,11 @@ async function groupAccess(who,j){
     ||typeof j.message!=='string'||!/^om_[\w-]+$/.test(j.message)||!Number.isSafeInteger(j.at)||j.at<=0
     ||['boundDirect','confirmedRevision','readRevision','referralAvatar','mediaProof','planGuest','planOwner']
       .some(k=>Object.hasOwn(j,k)))return denied;
- if(who===app.user_info.open_id){
+ const bot=j.botMention===true,initial=j.cmd==='access'&&j.includeName===true;
+ if(bot){
+  if(who===app.user_info.open_id||(!initial&&!j.senderApp))return denied;
+ }else if(Object.hasOwn(j,'botMention')||Object.hasOwn(j,'senderApp'))return denied;
+ else if(who===app.user_info.open_id){
   if(await proof()!==principal)return denied;
  }else{
   const res=await ch.rawClient.application.v6.applicationVisibility.checkWhiteBlackList({
@@ -107,7 +115,10 @@ async function groupAccess(who,j){
  const item=rows[0],s=item?.sender;
  if(item?.message_id!==j.message||item.chat_id!==j.chat||Number(item.create_time)!==j.at
     ||(item.chat_type!=null&&item.chat_type!=='group')||item.deleted!==false||typeof item.updated!=='boolean'
-    ||s?.sender_type!=='user'||s.id_type!=='open_id'||s.id!==who
+    ||!s||(bot
+     ?(!['app','bot'].includes(s.sender_type)||s.id_type!=='app_id'||typeof s.id!=='string'
+       ||!/^cli_[\w-]{1,128}$/.test(s.id)||s.id===app.client_id||(j.senderApp!==undefined&&j.senderApp!==s.id))
+     :(s.sender_type!=='user'||s.id_type!=='open_id'||s.id!==who))
     ||typeof item.body?.content!=='string')return denied;
  // GET may omit chat_type and mentions. The event signature also binds the
  // current bot and the original body; reject any contradictory GET metadata.
@@ -126,15 +137,18 @@ async function groupAccess(who,j){
  // first mention can match this fallback. Legacy proofs also require no edit.
  const expected=slots??[['@_user_1',true]];
  if(groupProof(who,j,item.msg_type,body,expected,self)!==j.groupProof
-    &&(item.updated||groupProof(who,j,item.msg_type,body,undefined,self)!==j.groupProof))return denied;
+    &&(bot||item.updated||groupProof(who,j,item.msg_type,body,undefined,self)!==j.groupProof))return denied;
  const status={ok:true,group:true};
- if(j.includeName===true&&typeof s.sender_name==='string'&&s.sender_name.trim()){
+ if(bot){
+  status.senderApp=s.id;
+  status.groupProof=groupProof(who,{...j,senderApp:s.id},item.msg_type,body,expected,self);
+ }else if(j.includeName===true&&typeof s.sender_name==='string'&&s.sender_name.trim()){
   status.from=who;status.name=s.sender_name.trim();
  }
  // Only the initial, verified receive requests background. Sending a reply,
  // retries of its delivery and all direct messages must never load history.
- if(j.cmd==='access'&&j.includeName===true){
-  const history=await groupBackground(j,item.parent_id);
+ if(initial){
+  const history=await groupBackground(bot?{...j,from:s.id}:j,item.parent_id);
   if(history.context.length)status.groupContext=history.context;
   if(channel!==ch||channel!==verifiedChannel)return denied;
   try{await groupSupplement(j,item,body,history.rows,status,startedAt,self)}
@@ -192,12 +206,16 @@ async function groupBackground(j,parent){
   const previous=before[0];
   for(const row of rows){
    const at=Number(row?.create_time),sender=row?.sender;
+   if(typeof sender?.id!=='string')continue;
+   const human=sender.sender_type==='user'&&sender.id_type==='open_id'&&/^ou_[\w-]+$/.test(sender.id);
+   const peer=(sender.sender_type==='app'||sender.sender_type==='bot')&&sender.id_type==='app_id'
+      &&/^cli_[\w-]+$/.test(sender.id)&&sender.id!==app.client_id;
+   if(!human&&!peer)continue;
    if(!Number.isSafeInteger(at)||at<=0||at<start||at>=j.at||row.chat_id!==j.chat
       ||(row.chat_type!=null&&row.chat_type!=='group')||row.message_id===j.message
       ||row.message_id===parent||row.message_id===j.groupQuote?.message
       ||typeof row.message_id!=='string'||!/^om_[\w-]+$/.test(row.message_id)||seen.has(row.message_id)
       ||row.deleted!==false||!['text','post'].includes(row.msg_type)||typeof row.body?.content!=='string'
-      ||sender?.sender_type!=='user'||sender.id_type!=='open_id'||!/^ou_[\w-]+$/.test(sender.id)
       ||(row.mentions!=null&&(!Array.isArray(row.mentions)||row.mentions.length)))continue;
    if(row.updated!==false&&!(row.updated===true&&Number(row.update_time)>=at&&Number(row.update_time)<j.at))continue;
    let raw;
@@ -207,9 +225,12 @@ async function groupBackground(j,parent){
    if(!chars.length)continue;
    seen.add(row.message_id);
    const name=typeof sender.sender_name==='string'?sender.sender_name.trim():'';
-   const speaker=/(?:ou|on|om|oc|cli)_[\w-]+/.test(name)?'':Array.from(name).slice(0,40).join('');
+   const safeName=/(?:ou|on|om|oc|cli)_[\w-]+|[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069\ud800-\udfff]/u.test(name)?'':name;
+   const label=peer?(english?'Bot':'机器人'):'';
+   const speaker=Array.from([label,safeName].filter(Boolean).join(' · ')).slice(0,40).join('');
    const entry={at,speaker,text:chars.join('')};
-   if(row===previous&&sender.id===j.from&&chars.length===full.length
+   // Peer replies are context only, never a request carried by a bare mention.
+   if(human&&row===previous&&sender.id===j.from&&chars.length===full.length
       &&(!before[1]||Number(before[1].create_time)<at))entry.previousBySender=true;
    context.push(entry);
    remaining-=chars.length;
@@ -669,9 +690,14 @@ function contentParts(type,data,mention){
  if(mention)text=mention.finish(text);
  return {text,media};
 }
+function peerMention(m){
+ return m.chatType==='group'&&m.senderType==='bot'&&m.senderIsBot===true
+    &&m.raw?.sender?.sender_type==='bot'&&m.senderId!==app.user_info.open_id;
+}
 function parse(m){
  const raw=m?.raw,s=raw?.sender?.sender_id,p=raw?.message;
- check((m.chatType==='p2p'||m.chatType==='group')&&m.senderType==='user'&&!m.senderIsBot&&raw?.sender?.sender_type==='user');
+ const peer=peerMention(m);
+ check(peer||((m.chatType==='p2p'||m.chatType==='group')&&m.senderType==='user'&&!m.senderIsBot&&raw?.sender?.sender_type==='user'));
  check((!raw.app_id||raw.app_id===app.client_id)&&p?.chat_type===m.chatType&&s?.open_id===m.senderId&&m.messageId===p.message_id);
  check(!p.deleted);
  check(/^om_[\w-]+$/.test(m.messageId)&&/^ou_[\w-]+$/.test(m.senderId)&&/^oc_[\w-]+$/.test(p.chat_id));
@@ -697,6 +723,7 @@ function parse(m){
   if(typeof p[k]==='string'&&/^om_[\w-]{1,128}$/.test(p[k]))row[k]=p[k];
  }
  if(mention){
+  if(peer){row.botMention=true;row.name='';row.union=''}
   row.group=true;row.groupProof=groupProof(row.from,row,p.message_type,data,mention.slots);
   if(mentionOnly)row.mentionOnly=true;
   if(row.parent_id)row.groupQuote={message:row.parent_id,proof:quoteProof(row.groupProof,row.parent_id)};
@@ -816,7 +843,8 @@ async function incoming(m){
  // Check before parsing content or fetching any attachment, including replay.
  if(!allowGuests&&(m?.chatType==='group'||m?.senderId!==app.user_info.open_id))return;
  if(m?.chatType==='group'&&m.raw?.message?.chat_type==='group'
-    &&(!m.mentionedBot||m.mentionAll||m.senderType!=='user'||m.senderIsBot||!m.mentions?.length))return;
+    &&(!m.mentionedBot||m.mentionAll||!m.mentions?.length
+       ||(!peerMention(m)&&(m.senderType!=='user'||m.senderIsBot))))return;
  const r=parse(m);r.files=[];
  try{
   if(r.group)r.groupName=await groupName(r.chat);

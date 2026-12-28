@@ -19,7 +19,7 @@ from messages import preview_avatar, ticket
 from native import Rejected, Unknown, key
 from settings import is_guest_enabled, language, tr
 from team import (BASE, allowed, ensure, group_fields, group_origin,
-                  group_record, group_uid, sender_name)
+                  group_peer, group_record, group_uid, sender_name)
 
 
 def permitted_sender(binding, sender):
@@ -340,7 +340,8 @@ def media_check_fields(source):
     """The proof is produced by the receiving pipe. Never reconstruct it from a filename."""
     origin = source.get("origin") or source
     if origin.get("group") is True:
-        return dict(group=True, groupProof=origin["groupProof"])
+        keys = ("group", "groupProof", "botMention", "senderApp")
+        return {k: origin[k] for k in keys if k in origin}
     if not source.get("files"):
         return {}
     fields = {"hasMedia": True}
@@ -1114,6 +1115,7 @@ class Bridge:
         stage = self.s.root / "接收" / version
         ensure(x.get("group") is True and isinstance(room, str)
                and re.fullmatch(r"oc_[\w-]{1,128}", room))
+        ensure("senderApp" not in x and ("botMention" not in x or x["botMention"] is True))
         uid = group_uid(mid, version, room)
         cid = uid + ":" + mid
         origin = dict(group_fields(x), version=version, person=uid)
@@ -1171,6 +1173,17 @@ class Bridge:
             if result.get("ok") is not True or result.get("group") is not True:
                 self._reject_media(mid, version, x, "unverified")
                 return
+            peer = None
+            if x.get("botMention"):
+                peer = group_peer(t, mid, result.get("senderApp"))
+                pinned = result.get("groupProof")
+                if not peer or not isinstance(pinned, str) or not re.fullmatch("[0-9a-f]{64}", pinned):
+                    discard_duplicates(stage, x["files"])
+                    return
+                origin.update(senderApp=result["senderApp"], groupProof=pinned)
+            elif "senderApp" in result:
+                discard_duplicates(stage, x["files"])
+                return
             m = self.team.member(t, mid)
             room_info = t["people"].setdefault(uid, dict(
                 group=True, name="", member=mid, binding=version, room=room))
@@ -1183,10 +1196,13 @@ class Bridge:
                     self.s.put("sidebar:pending", True)
                 if getattr(self.team, "local_sidebar", None):
                     self.team.local_sidebar.wake.set()
-            speakers = room_info.setdefault("speakers", {})
-            number = speakers.setdefault(key(x["from"]), len(speakers) + 1)
-            name = sender_name(result.get("name")) if result.get("from") == x["from"] else ""
-            origin["speaker"] = name or tr(f"班友 {number:02d}", f"Teammate {number:02d}")
+            if peer:
+                origin["speaker"] = tr("机器人 · ", "Bot · ") + sender_name(peer["name"])
+            else:
+                speakers = room_info.setdefault("speakers", {})
+                number = speakers.setdefault(key(x["from"]), len(speakers) + 1)
+                name = sender_name(result.get("name")) if result.get("from") == x["from"] else ""
+                origin["speaker"] = name or tr(f"班友 {number:02d}", f"Teammate {number:02d}")
             self.team.save(t)
             c = self.team.chat(t, m, uid)
             ensure(group_origin(t, c, origin))
@@ -1216,7 +1232,7 @@ class Bridge:
         # conversation after returning from the network.
         t = self.team.get()
         ensure(t["apps"].get(mid) == a)
-        if "group" in x or "groupProof" in x or "groupName" in x:
+        if any(k in x for k in ("group", "groupProof", "groupName", "botMention", "senderApp")):
             return self._receive_group(mid, a, x)
         if not permitted_sender(a, x["from"]):
             return
