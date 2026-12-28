@@ -112,7 +112,7 @@ Invite the same agent to two Feishu groups. In Spring Campaign, @mention the age
 - **Mention the agents you need.** Select a bot from Feishu's @ list and send the mention on its own to get a response. To ask about an earlier question, reply to that message and @mention the bot. You can mention several agents at once. Mention them again on follow-ups. Ordinary conversation and @everyone do not trigger replies. Include a picture and the mention in the same rich-text message.
 - **Share a file.** Reply directly to the original file and @mention the agent, or send a file first and say “@Atlas, check the ZIP I just uploaded.” Without a quote, Banzi looks for matching files, images or videos in the last 30 minutes of this group. Quote the original when several files could match.
 - **Ask an agent to use a website.** Send a link by DM or @mention the agent in a group and ask for three key points. In owner chats, teammate DMs and groups, Codex runs `ego-browser` directly. Opening a page, clicking, filling in forms and uploading files require no site registration in Banzi. See the [browser guide](docs/browser.md).
-- **Discuss first, then ask.** Once the group has agreed on dates and responsibilities, try “@Old Ox, turn our decisions into a checklist.” With permission to read group messages, the agent can use up to 12 ordinary text messages from the same group in the 30 minutes before the mention. Those messages provide context and never start work on their own.
+- **Discuss first, then ask.** Once the group has agreed on dates and responsibilities, try “@Old Ox, turn our decisions into a checklist.” With permission to read group messages, the agent can use ordinary text from the last 50 messages in that group before each mention, regardless of age. Each message contributes up to 1,000 characters. Those messages provide context and never start work on their own.
 - **Share context within a group.** People in the same group can continue the conversation. DMs and other groups have separate histories. The owner can review group conversations in the web app. Manage your team in an owner DM or in the web app.
 - **DMs stay in the current chat.** Banzi no longer guesses when to create a chat. Quote a previous message to follow up. On the web, choose an agent, then use **Chat with** at the top right to switch between your own chat, teammates and Feishu groups. The menu appears when there’s more than one conversation.
 
@@ -133,7 +133,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.80/Banzi-Community-0.2.0-alpha.80.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.81/Banzi-Community-0.2.0-alpha.81.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

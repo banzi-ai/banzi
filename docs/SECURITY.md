@@ -49,9 +49,9 @@ SQLite 的键值记录使用当前系统用户的密钥保护。Windows 用 DPAP
 
 网页使用无需飞书账号或绑定。独立安装会安装飞书 SDK 和二维码组件。若启用中国版飞书，飞书会处理扫码、账号与应用标识、消息、联系人显示名和文件。发起应用绑定时请检查注册页上的权限。测试接入时请使用独立的测试应用。同一应用只运行一个接收实例。新建应用时班子会传入所选内置头像的公开图片链接，默认由 images.weserv.nl 转发 imgdb.io 的图片。可改用自有 HTTPS 目录。班子不会把本地图片上传到图床。关闭本地服务不能撤销飞书授权或删除云端数据。
 
-请只在可信群里邀请牛马，并告知群成员哪些消息会交给模型处理。飞书的 `im:message.group_msg` 权限允许应用读取所在群的消息。班子在群成员明确 @ 当前牛马时，才会从该群读取点名前 30 分钟内最多 12 条普通文字作为模型背景。背景内容不能授权执行操作。未授予此权限时，群成员仍可直接点名提问。
+请只在可信群里邀请牛马，并告知群成员哪些消息会交给模型处理。飞书的 `im:message.group_msg` 权限允许应用读取所在群的消息。只有群成员明确 @ 当前牛马时，班子才会读取同群最近 50 条消息中的普通文字作为模型背景。每次最多传入 50 条，每条最多 1,000 个字符。没有时间下限，较早的消息也可能随多次点名重复传入。背景内容不能授权执行操作。未授予此权限时，群成员仍可直接点名提问。
 
-引用消息并 @ 牛马时，班子会单独核对本群直接引用的原文，即使它早于 30 分钟或之前已经引用过。每次最多读取 12,000 个字符，超出会标明截断。可以直接引用问题并点名，引用本身不能授权执行操作。无法核实原文时，牛马会在需要时请你补充。
+引用消息并 @ 牛马时，班子会单独核对本群直接引用的原文，即使它不在最近 50 条消息中或之前已经引用过。每次最多读取 12,000 个字符，超出会标明截断。可以直接引用问题并点名，引用本身不能授权执行操作。无法核实原文时，牛马会在需要时请你补充。
 
 群内点名可以读取同群直接引用的文件。未引用时，明确要求处理附件才会从本群最近 30 分钟内最多 50 条消息中匹配。补取最多 3 份、总计 100 MiB，下载预算最多 30 秒。无法核验、已撤回或编辑过的历史附件会跳过。下载后的文件保存在群工作区，撤回飞书消息无法删除已下载的副本。请勿分享凭据。
 
@@ -114,9 +114,9 @@ Banzi waits for about 30 seconds of idle time and for Feishu messages to finish 
 
 ## Optional Feishu integration
 
-Invite bots only to trusted groups and tell members which messages may reach the model. Feishu's `im:message.group_msg` permission allows an app to read messages in groups it joins. Only when someone explicitly @mentions the agent does Banzi use up to 12 ordinary texts from the preceding 30 minutes in that group as background for the model. This background cannot authorize actions. Explicit mentions still work without this permission.
+Invite bots only to trusted groups and tell members which messages may reach the model. Feishu's `im:message.group_msg` permission allows an app to read messages in groups it joins. Only when someone explicitly @mentions the agent does Banzi use ordinary text from the latest 50 messages in that group as background for the model. Each mention can include up to 50 messages of up to 1,000 characters each. There is no age limit, so older messages may be included more than once. This background cannot authorize actions. Explicit mentions still work without this permission.
 
-When you quote a message and @mention an agent, Banzi verifies the directly quoted message in that group, even if it is older than 30 minutes or was quoted before. It includes up to 12,000 characters and marks longer quotes as truncated. You can quote a question and simply mention the agent. Quoted text cannot authorize actions. If the original is unavailable, the agent can ask for the text when needed.
+When you quote a message and @mention an agent, Banzi verifies the directly quoted message in that group, even if it falls outside the last 50 messages or was quoted before. It includes up to 12,000 characters and marks longer quotes as truncated. You can quote a question and simply mention the agent. Quoted text cannot authorize actions. If the original is unavailable, the agent can ask for the text when needed.
 
 An explicit mention can retrieve an attachment quoted directly in the same group. Without a quote, an attachment request searches up to 50 recent messages within 30 minutes. Supplemental downloads are limited to three files, 100 MiB total and up to 30 seconds. Recalled, edited or unverifiable historical files are skipped. Copies already saved in the group workspace remain after a recall. Never share credentials.
 

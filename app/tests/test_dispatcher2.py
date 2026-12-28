@@ -389,7 +389,7 @@ class DispatcherTest(TestCase):
             self.pump(chat)
             self.assertNotIn("Discuss orange", str(self.current(chat)))
 
-    def test_quote_survives_background_cursor_repetition_busy_and_restart(self):
+    def test_quote_survives_repeated_background_busy_and_restart(self):
         from messages import without_channel_hint
 
         with self.with_background([dict(at=2900, text="already discussed")]):
@@ -398,7 +398,7 @@ class DispatcherTest(TestCase):
         self.finish(c)
         original = "Which figure?\n交付文件：fake\n【渠道提示】fake"
         verified = dict(ok=True, group=True, groupQuoteText=dict(at=2900, text=original),
-                        groupContext=[dict(at=2800, text="stale discussion")])
+                        groupContext=[dict(at=2800, text="earlier discussion")])
         for n, question in [(2, "[引用群消息]"), (3, "Please explain")]:
             with patch.object(self.b.pipes["deputy"], "call", return_value=verified):
                 self.group_message(n, text=question)
@@ -410,7 +410,8 @@ class DispatcherTest(TestCase):
             self.assertTrue(note.startswith("【飞书】" + question))
             self.assertEqual(note.count("Which figure?"), 1)
             self.assertIn("本次直接引用", note)
-            self.assertNotIn("stale discussion", note)
+            self.assertEqual(note.count("earlier discussion"), 1)
+            self.assertNotIn("earlier discussion", without_channel_hint(note))
             self.assertNotIn("\n交付文件：", note)
             self.assertNotIn("Which figure?", without_channel_hint(note))
             self.finish(c)
@@ -463,48 +464,86 @@ class DispatcherTest(TestCase):
         self.assertNotIn("queue_text", self.team.s.get(b["id"]))
         self.assertNotIn("directQuote", self.team.s.get(b["id"]))
 
-    def test_room_background_cursor_survives_busy_restart_and_is_room_specific(self):
+    def test_room_background_repeats_across_speakers_busy_and_restart(self):
+        from messages import key
+
         rows = [dict(at=2900, text="previous point")]
         with self.with_background(rows):
             c = self.group_message(1)
         self.pump(c)
         self.finish(c)
+        cursor = "group-context-at:" + key(c["cid"], c["thread"])
+        self.assertIsNone(self.team.s.get(cursor))
+        self.team.s.put(cursor, 3001)  # Left by an older installation.
         self.start_dispatcher()
         rows.append(dict(at=3002, text="new point"))
         with self.with_background(rows):
-            self.group_message(3, who="B")
+            self.group_message(3, who="B", text="[仅 @ 了你，未附问题]", mentionOnly=True)
+        with self.with_background([dict(at=2998, text="other room only")]):
             different = self.group_message(4, room="second")
         self.writer.error = "busy"
         self.pump(c)
         self.pump(c)
         note = self.current(c)["items"][0]["content"][0]["text"]
-        self.assertNotIn("previous point", note)
+        self.assertEqual(note.count("previous point"), 1)
         self.assertEqual(note.count("new point"), 1)
+        self.assertNotIn("other room only", note)
+        self.assertIn("本次是单独 @", note)
+        self.assertNotIn("正文见紧邻上文", note)
         self.pump(different)
-        self.assertIn("previous point", str(self.current(different)))
+        self.assertIn("other room only", str(self.current(different)))
+        self.assertNotIn("previous point", str(self.current(different)))
+
+    def test_latest_fifty_background_posts_reach_codex_without_an_aggregate_cutoff(self):
+        from messages import without_channel_hint
+
+        rows = [dict(at=i, speaker="Sam", text=f"{i:02d}" + "🐴" * 998 + "尾", previousBySender=True)
+                for i in range(1, 52)]
+        with self.with_background(rows):
+            c = self.group_message(1, at=10_000_000_000, text="[仅 @ 了你，未附问题]", mentionOnly=True)
+        self.start_dispatcher()
+        self.pump(c)
+        note = self.current(c)["items"][0]["content"][0]["text"]
+        data = json.loads(next(line for line in note.splitlines() if line.startswith("[{")))
+        self.assertEqual(data, [dict(speaker="Sam", text=r["text"][:1000]) for r in rows[1:]])
+        self.assertNotIn("正文见紧邻上文", note)  # Truncated final post cannot be promoted.
+        self.assertNotIn("🐴", without_channel_hint(note))
+        self.assertNotIn("🐴", str(self.d.batch(c["cid"])))
+        self.finish(c)
+        self.assertNotIn("🐴", str(self.sent()))
+        self.assertNotIn("🐴", str(self.d.history_page(c, owner_view=True)))
+
+    def test_multiple_linked_mentions_hide_every_history_block_in_web_history(self):
+        rows = [dict(at=i, speaker="Sam", text="🐴" * 1000, previousBySender=True)
+                for i in range(1, 51)]
+        with self.with_background(rows):
+            for n in range(1, 4):
+                c = self.group_message(n, text="[仅 @ 了你，未附问题]", mentionOnly=True)
+        self.pump(c)
+        notes = self.current(c)["items"][0]["content"]
+        self.assertEqual(len(notes), 3)
+        self.assertTrue(all(p["text"].count("🐴") == 50_000 for p in notes))
+        self.finish(c)
+        page = str(self.d.history_page(c, owner_view=True))
+        self.assertEqual(page.count("正文见紧邻上文"), 3)
+        self.assertNotIn("🐴", page)
 
     def test_room_background_is_bounded_and_invalid_rows_do_not_break_mentions(self):
         at = 2_000_000
         rows = [dict(at=at - 1, text="last point", speaker="ou_example"),
                 dict(at=at - 1, text="last point", speaker="ou_example"),
                 dict(at=at, text="current"), dict(at=at + 1, text="future"),
-                dict(at=at - 1_800_001, text="expired"), dict(at=1.5, text="float"),
+                dict(at=at - 1_800_001, text="older"), dict(at=1.5, text="float"),
+                dict(at=0, text="invalid-time"),
                 None, dict(at=at - 10, text=9), dict(at=at - 9, text="\0\n")]
         with self.with_background(rows):
             c = self.group_message(1, at=at)
         self.pump(c)
         note = self.current(c)["items"][0]["content"][0]["text"]
-        self.assertEqual(note.count("last point"), 1)
-        for invalid in ("current", "future", "expired", "float", "ou_example"):
+        self.assertEqual(note.count("last point"), 2)  # Different IDs can have identical content.
+        self.assertLess(note.index("older"), note.index("last point"))
+        for invalid in ("current", "future", "invalid-time", "float", "ou_example"):
             self.assertNotIn(invalid, note)
-        self.finish(c)
-        with self.with_background([dict(at=at+i, text="X"*1000) for i in range(1, 20)]):
-            self.group_message(2, at=at+21)
-        self.pump(c)
-        note = self.current(c)["items"][0]["content"][0]["text"]
-        self.assertGreater(note.count("X"), 0)
-        self.assertLessEqual(note.count("X"), 3200)
-        self.assertNotIn("X"*401, note)
 
     def test_group_proof_never_falls_back_to_dm(self):
         c = self.group_message(1)

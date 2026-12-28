@@ -187,22 +187,44 @@ function ordinaryText(row){
  }
  return plain;
 }
+// Retry only the read, never the inbound event, its acknowledgement or a download.
+async function listGroupHistory(channel,params){
+ for(const ms of [1500,3000]){
+  if(channel!==ch||channel!==verifiedChannel)return;
+  let timer;
+  try{
+   return await Promise.race([channel.rawClient.im.v1.message.list({params}),
+    new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('timeout')),ms)})]);
+  }catch(err){
+   if(err?.message!=='timeout'&&err?.name!=='TimeoutError'
+      &&!['ETIMEDOUT','ECONNABORTED','UND_ERR_CONNECT_TIMEOUT'].includes(err?.code)
+      &&![408,504].includes(err?.response?.status))return;
+  }finally{clearTimeout(timer)}
+ }
+}
 async function groupBackground(j,parent){
- const start=Math.max(0,j.at-30*60*1000);
- const params={container_id_type:'chat',container_id:j.chat,start_time:String(Math.floor(start/1000)),
+ const params={container_id_type:'chat',container_id:j.chat,
   end_time:String(Math.floor(j.at/1000)+1),sort_type:'ByCreateTimeDesc',page_size:50};
- let timer;
  try{
   // A tenant without the history grant can still address its bot normally.
-  const result=await Promise.race([ch.rawClient.im.v1.message.list({params}),
-   new Promise(resolve=>{timer=setTimeout(()=>resolve(null),1500)})]);
+  const channel=ch,result=await listGroupHistory(channel,params);
   if(result?.code!==0||!Array.isArray(result.data?.items))return {context:[]};
   const seen=new Set(),context=[];
-  let remaining=3200;
-  const rows=result.data.items.slice(0,50).sort((a,b)=>Number(b?.create_time)-Number(a?.create_time));
+  // Feishu uses second precision for end_time. Replace only positions occupied
+  // by this mention or later posts, without scanning past filtered history.
+  const prior=row=>row?.message_id!==j.message&&Number(row?.create_time)<=j.at;
+  const page=result.data.items.slice(0,params.page_size);
+  const rows=page.filter(prior);
+  const missing=page.length-rows.length,token=result.data.page_token;
+  if(missing&&result.data.has_more===true&&typeof token==='string'&&token){
+   const extra=await listGroupHistory(channel,{...params,page_token:token,page_size:missing});
+   if(extra?.code===0&&Array.isArray(extra.data?.items))
+    rows.push(...extra.data.items.slice(0,missing).filter(prior));
+  }
+  rows.sort((a,b)=>Number(b.create_time)-Number(a.create_time));
   // Check adjacency before filtering. A file, another mention or a tied
   // timestamp must not make an older post look like part of the same request.
-  const before=rows.filter(r=>r?.chat_id===j.chat&&r.message_id!==j.message&&Number(r.create_time)<=j.at);
+  const before=rows.filter(r=>r.chat_id===j.chat);
   const previous=before[0];
   for(const row of rows){
    const at=Number(row?.create_time),sender=row?.sender;
@@ -211,7 +233,7 @@ async function groupBackground(j,parent){
    const peer=(sender.sender_type==='app'||sender.sender_type==='bot')&&sender.id_type==='app_id'
       &&/^cli_[\w-]+$/.test(sender.id)&&sender.id!==app.client_id;
    if(!human&&!peer)continue;
-   if(!Number.isSafeInteger(at)||at<=0||at<start||at>=j.at||row.chat_id!==j.chat
+   if(!Number.isSafeInteger(at)||at<=0||at>=j.at||row.chat_id!==j.chat
       ||(row.chat_type!=null&&row.chat_type!=='group')||row.message_id===j.message
       ||row.message_id===parent||row.message_id===j.groupQuote?.message
       ||typeof row.message_id!=='string'||!/^om_[\w-]+$/.test(row.message_id)||seen.has(row.message_id)
@@ -221,7 +243,7 @@ async function groupBackground(j,parent){
    let raw;
    try{raw=ordinaryText(row)}catch{continue}
    if(typeof raw!=='string'||/@_(?:user_\d+|all)\b|<at\b/i.test(raw))continue;
-   const full=Array.from(raw.trim()),chars=full.slice(0,Math.min(400,remaining));
+   const full=Array.from(raw.trim()),chars=full.slice(0,1000);
    if(!chars.length)continue;
    seen.add(row.message_id);
    const name=typeof sender.sender_name==='string'?sender.sender_name.trim():'';
@@ -233,12 +255,9 @@ async function groupBackground(j,parent){
    if(human&&row===previous&&sender.id===j.from&&chars.length===full.length
       &&(!before[1]||Number(before[1].create_time)<at))entry.previousBySender=true;
    context.push(entry);
-   remaining-=chars.length;
-   if(!remaining||context.length===12)break;
   }
   return {context:context.reverse(),rows};
  }catch{return {context:[]}}
- finally{clearTimeout(timer)}
 }
 // Look for a request in the signed mention itself, never in background text,
 // file names from history, a sender's display name or an unrelated message.

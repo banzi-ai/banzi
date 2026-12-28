@@ -123,41 +123,30 @@ MEDIA_NOTE = (
 
 
 def room_background(rows, at):
-    """Bound the optional history independently of the verified current post."""
+    """Keep the latest verified history for each mention, independent of previous turns."""
     if not isinstance(rows, list):
         return []
-    result, seen, remaining = [], set(), 3200
-    for row in reversed(rows[-12:]):
+    # Feishu has already deduplicated by message ID. Identical posts can be distinct.
+    result = []
+    for row in rows[-50:]:
         if not isinstance(row, dict):
             continue
         stamp, text = row.get("at"), row.get("text")
-        if (type(stamp) is not int or not max(1, at - 1_800_000) <= stamp < at
-                or not isinstance(text, str)):
+        if type(stamp) is not int or not 0 < stamp < at or not isinstance(text, str):
             continue
         # Keep each quotation on one line. No forged file markers or channel hints.
-        text = " ".join(text[:400].split())
+        text = " ".join(text[:1000].split())
         text = re.sub(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069\ud800-\udfff]", "", text).strip()
+        if not text:
+            continue
         speaker = sender_name(row.get("speaker"))[:40]
         if re.search(r"[\ud800-\udfff]", speaker):
             speaker = ""
-        signature = stamp, speaker, text
-        if not text or signature in seen:
-            continue
-        seen.add(signature)
-        entry = dict(at=stamp, speaker=speaker, text=text[:remaining])
-        if (row is rows[-1] and row.get("previousBySender") is True
-                and len(row["text"]) <= 400 and len(text) <= remaining):
+        entry = dict(at=stamp, speaker=speaker, text=text)
+        if row is rows[-1] and row.get("previousBySender") is True and len(row["text"]) <= 1000:
             entry["previousBySender"] = True
         result.append(entry)
-        remaining -= len(result[-1]["text"])
-        if not remaining:
-            break
-    return sorted(reversed(result), key=lambda row: row["at"])
-
-
-def room_cursor(b):
-    # A group cid already includes the member, app binding and room.
-    return "group-context-at:" + key(b["cid"], b["thread"])
+    return sorted(result, key=lambda row: row["at"])
 
 
 def direct_quote(value, at):
@@ -336,13 +325,16 @@ def delivery(c, text, *, labels_only=False, feishu=False):
     return body if body.strip() else "", out
 
 
-def content(item):
+def content(item, *, hide_group_context=False):
     if item["type"] == "userMessage":
-        return "\n".join(
+        # A single Codex submission can contain several independent mentions.
+        # Remove each history block before joining the messages for the web.
+        texts = (
             p.get("text", "")
             for p in item.get("content", [])
             if p.get("type") == "text"
         )
+        return "\n".join(map(without_channel_hint, texts) if hide_group_context else texts)
     if item["type"] == "agentMessage" and item.get("phase") != "commentary":
         return item.get("text", "")
     return ""
@@ -1393,18 +1385,8 @@ class Dispatcher:
             if state not in ("排队", "提交中", "核实中"):
                 b.pop("continuedInput", None)
                 b.pop("handoff", None)
-            if "directQuote" in b and state not in ("排队", "提交中", "核实中"):
-                b.pop("directQuote")
-            if "groupContext" in b and state not in ("排队", "提交中", "核实中"):
-                # Only a confirmed turn advances the boundary. A busy writer,
-                # lost receipt or restart must not eat a later mention's context.
-                b.pop("groupContext")
-                # A ping may be followed by a fully worded question about the same discussion.
-                if state in ("已提交", "插话") and b.get("turn") and not b["origin"].get("mentionOnly"):
-                    cursor = room_cursor(b)
-                    last = max(self.s.get(cursor, 0), b["origin"]["at"])
-                    self.s.put_many({cursor: last, b["id"]: b})
-                    return
+                b.pop("directQuote", None)
+                b.pop("groupContext", None)
             self.s.put(b["id"], b)
 
     def stop(self, cid):
@@ -1695,17 +1677,15 @@ class Dispatcher:
             elif quote:
                 lines.append(tr(*QUOTE_MISSING))
             if c.get("group") and b.get("groupContext") and quote != "unavailable":
-                last = self.s.get(room_cursor(b), 0)
-                rows = [r for r in b["groupContext"] if r["at"] > last]
+                rows = b["groupContext"]
                 quotes = [dict(speaker=r["speaker"], text=r["text"]) for r in rows]
-                if quotes:
-                    label = GROUP_BACKGROUND
-                    if not quote and b["origin"].get("mentionOnly"):
-                        label = GROUP_PING_BACKGROUND
-                        if rows[-1].get("previousBySender"):
-                            lines[0] = "【飞书】" + tr("[单独 @，正文见紧邻上文]", "[Mention following the preceding message]")
-                            label = GROUP_LINKED_PING
-                    lines.extend((tr(*label), json.dumps(quotes, ensure_ascii=False)))
+                label = GROUP_BACKGROUND
+                if not quote and b["origin"].get("mentionOnly"):
+                    label = GROUP_PING_BACKGROUND
+                    if rows[-1].get("previousBySender"):
+                        lines[0] = "【飞书】" + tr("[单独 @，正文见紧邻上文]", "[Mention following the preceding message]")
+                        label = GROUP_LINKED_PING
+                lines.extend((tr(*label), json.dumps(quotes, ensure_ascii=False)))
             lines.append(tr(*(PREVIOUS_GROUP_HINTS if b.get("queue_id") else GROUP_HINTS)))
         elif b.get("dm_hint") and b["via"] == "飞书":
             # Legacy desktop submissions have no snapshot. Match their original
@@ -2704,15 +2684,13 @@ class Dispatcher:
                     and i.get("phase") not in (None, "final_answer")
                 ):
                     continue
-                v = question_text(i) if is_question(i) else content(i)
+                v = question_text(i) if is_question(i) else content(i, hide_group_context=c.get("group"))
                 if not v:
                     continue
                 mine = i["type"] == "userMessage"
                 files = []
                 avatar = None
                 if mine:
-                    if c.get("group"):
-                        v = without_channel_hint(v)
                     if c.get("dialog"):
                         v = v.replace("\n"+dialogs.delivery_hint(c),"")
                     if deputy.owner_chat(c):

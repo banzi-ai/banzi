@@ -536,7 +536,9 @@ test('a separate mention recognises the preceding speaker by verified ID, never 
   assert.ok(data.some(x=>x.text==='note 3'));
   assert.ok(data.every(x=>!x.previousBySender));
  }
- items=[{...mine,body:{content:JSON.stringify({text:'a'.repeat(401)})}}];
+ items=[{...mine,body:{content:JSON.stringify({text:'😀'.repeat(1000)})}}];
+ assert.equal((await f.run(read)).groupContext[0].previousBySender,true);
+ items=[{...mine,body:{content:JSON.stringify({text:'😀'.repeat(1001)})}}];
  assert.equal((await f.run(read)).groupContext[0].previousBySender,undefined);
  assert.equal(f.sent.length,0);
 });
@@ -558,7 +560,7 @@ test('only a verified incoming mention can request ordinary history, never a rep
  const result=await f.run({...read,includeName:true});
  assert.deepEqual(result.groupContext,[1,2,3].map(n=>({at:12000+n,speaker:'A',text:'note '+n})));
  assert.equal(calls.length,1);
- assert.deepEqual(calls[0],{container_id_type:'chat',container_id:'oc_room',start_time:'0',
+ assert.deepEqual(calls[0],{container_id_type:'chat',container_id:'oc_room',
    end_time:'13',sort_type:'ByCreateTimeDesc',page_size:50});
  assert.equal(f.sent.length,1);
 });
@@ -661,23 +663,81 @@ test('history drops other rooms, late edits, self replies, attachments, deleted 
  assert.deepEqual(result.groupContext,[{at:12013,speaker:'',text:'plain'}]);
  assert.equal(f.sent.length,0);assert.equal(f.requests.length,0);
 });
-test('group context is recent, bounded, and optional on denied or unavailable history',async t=>{
- const m=groupMessage(),at=1900000;m.raw.message.create_time=String(at);
- let items=Array.from({length:19},(_,k)=>ordinary(k,{create_time:String(at-100+k)}));
+test('group context keeps 50 older messages with 1000 code points each and no shared budget',async t=>{
+ const m=groupMessage(),at=90*86400000;m.raw.message.create_time=String(at);
+ const items=Array.from({length:51},(_,k)=>ordinary(51-k,{
+   body:{content:JSON.stringify({text:'中'.repeat(999)+'😀尾'})}}));
  const f=await groupFixture(t,m,{list:async()=>({code:0,data:{items}})});
  await f.push(m);
  const read={cmd:'access',from:m.senderId,includeName:true,...f.scope(),at};
- const recent=(await f.run(read)).groupContext;
- assert.equal(recent.length,12);assert.equal(recent[0].text,'note 7');
- items=[ordinary(1,{create_time:'99999'}),ordinary(2,{create_time:'100000'})];
- assert.deepEqual((await f.run(read)).groupContext.map(x=>x.text),['note 2']);
- items=Array.from({length:14},(_,k)=>ordinary(k,{create_time:String(at-100+k),
-   body:{content:JSON.stringify({text:'z'.repeat(500)})}}));
- const large=(await f.run(read)).groupContext;
- assert.equal(large.length,8);assert.equal(large[0].text.length,400);
+ const context=(await f.run(read)).groupContext;
+ assert.deepEqual(context.map(x=>x.at),Array.from({length:50},(_,i)=>12002+i));
+ assert.ok(context.every(x=>x.text==='中'.repeat(999)+'😀'));
+});
+test('the current mention and newer posts do not take slots from the 50 prior messages',async t=>{
+ const m=groupMessage(),calls=[];
+ const items=[ordinary(346),ordinary(345,{message_id:m.messageId}),
+  ...Array.from({length:48},(_,k)=>ordinary(50-k))];
+ const f=await groupFixture(t,m,{list:async q=>{
+  calls.push(q.params);
+  if(q.params.page_token)return {code:0,data:{items:[ordinary(2),ordinary(1)],has_more:true,page_token:'more'}};
+  return {code:0,data:{items,has_more:true,page_token:'previous'}};
+ }});
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,includeName:true,...f.scope()};
+ const context=(await f.run(read)).groupContext;
+ assert.deepEqual(context.map(x=>x.at),Array.from({length:50},(_,i)=>12001+i));
+ assert.deepEqual(calls,[calls[0],{...calls[0],page_size:2,page_token:'previous'}]);
+ f.channel.rawClient.im.v1.message.list=async q=>q.params.page_token
+  ?{code:99991672}:{code:0,data:{items,has_more:true,page_token:'previous'}};
+ assert.equal((await f.run(read)).groupContext.length,48);
+});
+test('history timeouts retry just the read once, ignoring a late first result',async t=>{
+ const m=groupMessage(),calls=[],timers=[];
+ let finish;
+ const f=await groupFixture(t,m,{deadline:15,timers,list:async q=>{
+  calls.push(q.params);
+  if(calls.length===1)return new Promise(resolve=>{finish=resolve});
+  return {code:0,data:{items:[ordinary(2)]}};
+ }});
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,includeName:true,...f.scope()};
+ const result=await f.run(read);
+ assert.deepEqual(timers.slice(-2),[1500,3000]);
+ assert.equal(calls.length,2);assert.deepEqual(calls[0],calls[1]);
+ finish({code:0,data:{items:[ordinary(1)]}});
+ await wait(1);
+ assert.deepEqual(result.groupContext.map(x=>x.text),['note 2']);
+ assert.equal(f.events.length,1);assert.equal(f.sent.length,0);
+});
+test('SDK timeouts retry once and exhausted timeouts still deliver the mention',async t=>{
+ const m=groupMessage(),f=await groupFixture(t,m,{deadline:15});
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,includeName:true,...f.scope()};
+ for(const error of [{code:'ETIMEDOUT'},{code:'ECONNABORTED'},{name:'TimeoutError'},{response:{status:504}}]){
+  let calls=0;
+  f.channel.rawClient.im.v1.message.list=async()=>{
+   if(++calls===1)throw Object.assign(Error('deadline'),error);
+   return {code:0,data:{items:[ordinary(1)]}};
+  };
+  assert.equal((await f.run(read)).groupContext[0].text,'note 1');
+  assert.equal(calls,2);
+ }
+ let calls=0;
+ f.channel.rawClient.im.v1.message.list=()=>{calls++;return new Promise(()=>{})};
+ const result=await f.run(read);
+ assert.equal(calls,2);assert.equal(result.ok,true);assert.equal(result.groupContext,undefined);
+ assert.equal(f.events.length,1);assert.equal(f.sent.length,0);
+});
+test('denied or invalid history does not trigger a retry',async t=>{
+ const m=groupMessage(),f=await groupFixture(t,m);
+ await f.push(m);
+ const read={cmd:'access',from:m.senderId,includeName:true,...f.scope()};
  for(const list of [async()=>({code:99991672}),async()=>{throw Error('unavailable')}, async()=>({code:0,data:{}})]){
-  f.channel.rawClient.im.v1.message.list=list;
+  let calls=0;
+  f.channel.rawClient.im.v1.message.list=()=>{calls++;return list()};
   const res=await f.run(read);assert.equal(res.ok,true);assert.equal(res.groupContext,undefined);
+  assert.equal(calls,1);
  }
 });
 const archive={file_key:'file_archive',file_name:'Example.zip'};
