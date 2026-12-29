@@ -84,7 +84,7 @@ class ExecutionUpdate(TestCase):
         case.receive(1, "First")
         case.pump(first)
         self.assertEqual([(item["to"], item["text"]) for item in case.sent()], [
-            ("ou_A", "收到"), ("ou_B", "收到"), ("ou_B", version + " New answer"),
+            ("ou_A", "已读"), ("ou_B", "已读"), ("ou_B", version + " New answer"),
             ("ou_A", "Original answer"),
         ])
         self.assertEqual(sum(op == "turn/start" for op, _ in case.log), 3)

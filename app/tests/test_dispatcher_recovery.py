@@ -18,6 +18,45 @@ class DispatcherRecovery(TestCase):
     helper = base.DispatcherTest.helper
     sent = base.DispatcherTest.sent
 
+    def test_partial_member_records_cannot_block_intake_or_receive_help(self):
+        chat = self.app.owner("deputy")
+        t = self.team.get()
+        current = t["members"]["deputy"]
+        t["members"] = dict(deputy=current, creating={}, missing=dict(ready=True),
+                            wrong=dict(id="another", ready=True))
+        self.team.save(t)
+        self.assertEqual(self.d.help.roster(t, chat), [])
+        self.assertEqual(self.d.accept(chat, "ordinary", "hello"), "排队")
+        self.assertNotIn("returnTo", self.d.batch(chat["cid"])[0])
+
+    def test_bare_group_ping_keeps_verified_photos_across_restart(self):
+        from uuid import uuid4
+
+        stage = self.team.s.root / "接收" / self.binding["version"]
+        stage.mkdir(parents=True, exist_ok=True)
+        names = [str(uuid4()) + ext for ext in (".jpg", ".jpg", ".pdf", ".zip", ".mp4")]
+        for n, name in enumerate(names):
+            (stage / name).write_bytes(bytes([n]))
+        proof = dict(ok=True, group=True, groupFileSource="recent", groupFiles=names, groupFileIssue="partial",
+                     groupContext=[dict(at=2995, speaker="Other", text="Comment")])
+        with patch.object(self.b.pipes["deputy"], "call", return_value=proof) as pipe:
+            for _ in range(2):
+                c = base.DispatcherTest.group_message(self, 42, text="[仅 @ 了你，未附问题]", mentionOnly=True)
+        self.assertEqual(pipe.call_count, 1)
+        self.start_dispatcher()
+        job, = self.d.batch(c["cid"])
+        self.assertNotIn("mentionOnly", job["origin"])
+        self.assertEqual(job["groupFileSource"], "recent")
+        self.assertEqual([(Path(c["cwd"]) / "附件" / p).read_bytes() for p in job["files"]],
+                         [bytes([n]) for n in range(len(names))])
+        note = self.d.note(c, job)
+        self.assertIn("附本人发送的附件", note)
+        self.assertIn("仅收到部分群附件", note)
+        self.assertNotIn("未附问题", note)
+        self.assertIn("Comment", note)
+        self.pump(c)
+        self.assertEqual(self.sent()[0]["message"], "om_group42")
+
     def test_transient_store_error_does_not_kill_the_only_poll_loop(self):
         chat = self.receive(who="owner")
         index = self.d._index_jobs
@@ -38,7 +77,7 @@ class DispatcherRecovery(TestCase):
         self.assertEqual(wait.call_count, 4)
         self.assertEqual(len(logs.output), 2)
         self.assertNotIn("private path", str(logs.output))
-        self.assertEqual([r["text"] for r in self.sent()], ["收到"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读"])
         self.assertEqual(self.d.batch(chat["cid"])[0]["status"], "已提交")
         self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
 
@@ -105,7 +144,7 @@ class DispatcherRecovery(TestCase):
         self.assertEqual(self.d.batch(chat["cid"])[0]["status"], "交付中")
         self.pump(chat, 3)
         self.assertEqual(self.d.batch(chat["cid"])[0]["status"], "回执不明")
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Done"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "Done"])
         self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
 
     def test_worker_start_failure_does_not_block_next_job(self):

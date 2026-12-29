@@ -42,9 +42,16 @@ EGO_GUIDE = (
     "For browser tasks read the assigned-space guide first.",
 )
 EGO_WORKSPACE_GUIDE = ".banzi-ego.md"
-EGO_CLAIM = (
+FIXED_EGO_CLAIM = (
     '每次用 listTaskSpaces() 唯一匹配上述完整名称（含尾码），按当前编号接续，编号可能变化或为 0。接续后复核名称与当前编号，不借用其他空间。保留原有标签页。 finish({keep:"all"})',
     'Each time, use listTaskSpaces() to find the unique full name including its suffix. Use the current ID, which can change or be 0. Recheck name and ID after claiming. Never substitute another space. Keep existing tabs. finish({keep:"all"})',
+)
+EGO_CLAIM = (
+    "若班子为本协作单附带【协作临时空间】及专用 scope，只按指南的协作步骤申请、接续该单空间，不用上方常驻空间或下方恢复流程。"
+    "其余会话按以下常驻规则执行。" + FIXED_EGO_CLAIM[0],
+    "If Banzi supplies [Temporary help space] and a dedicated scope for this team request, "
+    "follow the guide's temporary space steps only. Skip the fixed space above and recovery below. "
+    "For other chats, follow these fixed space rules. " + FIXED_EGO_CLAIM[1],
 )
 LEGACY_RECOVERY = (
     "仅当专属空间全名缺失时，从本会话工作目录自动执行一次下列命令，再重新核对全名。不要自行创建或重放业务操作。",
@@ -200,9 +207,11 @@ def _localize_ego_guide(lines):
     for lang, heading in enumerate(EGO_GUIDE):
         old = heading + " " + str(GUIDES / "ego.md")
         for i, line in enumerate(lines):
-            if (line == old and i and lines[i-1].startswith(EGO_NAME[lang] + " ")
-                    and lines[i+1:i+2] == [EGO_CLAIM[lang]]):
+            if (line in (old, heading + " " + EGO_WORKSPACE_GUIDE)
+                    and i and lines[i-1].startswith(EGO_NAME[lang] + " ")
+                    and lines[i+1:i+2] in ([FIXED_EGO_CLAIM[lang]], [EGO_CLAIM[lang]])):
                 lines[i] = heading + " " + EGO_WORKSPACE_GUIDE
+                lines[i+1] = EGO_CLAIM[lang]
 
 
 def refresh_recovery_line(lines):
@@ -284,14 +293,24 @@ HELP_DIRECTORY = (
     "including in Feishu, web and Codex. Read scope and select a member by name and role from members. "
     "Never use a thread ID as a subagent ID.",
 )
-HELP_REQUEST = (
+LEGACY_HELP_REQUEST = (
     "用工作区编辑工具一次性新建 .banzi-help/ask-<id>.json。每个新请求用唯一编号 [A-Za-z0-9_-]{12,48}。"
     '严格按 {"scope":"目录中的scope","to":"成员全名","task":"必要的任务、范围及交付要求"} 填写，不传凭据。',
     "Use the workspace editor to create .banzi-help/ask-<id>.json once with a fresh unique ID "
     'matching [A-Za-z0-9_-]{12,48}. Use exactly {"scope":"scope from directory","to":"full member name",'
     '"task":"necessary task, scope and deliverables"}. Never include credentials.',
 )
-HELP_REPLY = (
+HELP_REQUEST = (
+    "用工作区编辑工具一次性新建 .banzi-help/ask-<id>.json。每个新请求用唯一编号 [A-Za-z0-9_-]{12,48}。"
+    '填写 {"scope":"目录中的scope","to":"成员全名","task":"必要的任务、范围及交付要求"}。'
+    "本轮班子提示提供 returnTo 时，独立请求须附加同名字段并原样填写该值。否则省略，不猜测或借用其他任务的值。不传凭据。",
+    "Use the workspace editor to create .banzi-help/ask-<id>.json once with a fresh unique ID "
+    'matching [A-Za-z0-9_-]{12,48}. Use {"scope":"scope from directory","to":"full member name",'
+    '"task":"necessary task, scope and deliverables"}. For independent requests, copy returnTo exactly '
+    "when supplied by Banzi for this turn. Otherwise omit it. Never guess or reuse another task's value. "
+    "Never include credentials.",
+)
+LEGACY_HELP_REPLY = (
     "等候并读取 .banzi-help/reply-<id>.json。无回执或 status 为 queued、running、uncertain 时继续等，"
     "failed 时看 reason。仅 status=done 且取得 answer 才算完成。不得修改名册或回执，不重复派单。"
     "接单成员负责核实并在原会话回复，协助者不另行外发。",
@@ -300,6 +319,18 @@ HELP_REPLY = (
     "Never edit the directory or receipts or dispatch twice. The original member verifies the result "
     "and replies in the original chat. Helpers must not send separate messages.",
 )
+HELP_REPLY = (
+    "派单登记成功后立即结束本轮，释放自己的对话，转派时也一样。班子会在对方结束后自动将结果回传原对话。"
+    "只核对一次 .banzi-help/reply-<id>.json，不轮询、不挂起等待。无回执或 status 为 uncertain 时说明待核实，"
+    "queued、running 仅表示已受理，failed 时说明 reason。不得修改名册或回执，不重复派单。"
+    "回传后由发起成员核实，仅 status=done 且取得 answer 才算完成。按原要求在原会话回复，协助者不另行外发。",
+    "End this turn and release your chat as soon as the request is registered, including when delegating "
+    "another member's request. Banzi automatically returns the result to the original chat when the helper finishes. "
+    "Check .banzi-help/reply-<id>.json once. Do not poll or wait. Report a missing receipt or uncertain status "
+    "as unconfirmed, queued or running as accepted, and failed with the reason. Never edit the directory or "
+    "receipts or dispatch twice. On return, the requester verifies status=done and the answer before reporting "
+    "completion in the original chat. Helpers must not send separate messages.",
+)
 HELP_PARALLEL = (
     "每张独立协作单会自动新开对话，可以同时派给同一成员。写清必要背景、输入和交付要求，"
     "不要假定对方能看到主对话。补充、纠正或暂停一张已有的单时，沿用该单编号。",
@@ -307,12 +338,22 @@ HELP_PARALLEL = (
     "Give the necessary context, inputs and deliverables. Use the original request ID "
     "for corrections, updates or pauses.",
 )
-HELP_FOLLOW_UP = (
+LEGACY_HELP_FOLLOW_UP = (
     "以上三字段用于独立任务。同一发起人向同一成员补充、更正、暂停或缩小原任务时，立即在同目录新建 ask-<新编号>.json，"
     '填写 {"scope":"原scope","to":"原成员全名","task":"仅本次变更","followUpTo":"最初的请求编号"}。'
     "原单尚未结束时禁止另发普通单。涉及多个原单时逐单补充，分别填写对应的原单编号。",
     "Use the three fields above for independent tasks. To update, correct, pause or narrow the same request "
     "from the same requester to the same agent, immediately create ask-<new-id>.json in the same folder "
+    'with {"scope":"original scope","to":"original full name","task":"change only","followUpTo":"first request ID"}. '
+    "Never send a change as a separate task while the original is open. For multiple requests, "
+    "send one update per request with its own original ID.",
+)
+HELP_FOLLOW_UP = (
+    "同一发起人向同一成员补充、更正、暂停或缩小原任务时，立即在同目录新建 ask-<新编号>.json，"
+    '填写 {"scope":"原scope","to":"原成员全名","task":"仅本次变更","followUpTo":"最初的请求编号"}。'
+    "原单尚未结束时禁止另发普通单。涉及多个原单时逐单补充，分别填写对应的原单编号。",
+    "To update, correct, pause or narrow the same request from the same requester to the same agent, "
+    "immediately create ask-<new-id>.json in the same folder "
     'with {"scope":"original scope","to":"original full name","task":"change only","followUpTo":"first request ID"}. '
     "Never send a change as a separate task while the original is open. For multiple requests, "
     "send one update per request with its own original ID.",
@@ -602,7 +643,7 @@ def load(p):
     return json.loads(p.read_text("utf8"))
 
 
-def sender_context(store, t, c):
+def sender_context(store, t, c, *, delegated=False):
     # Only the receiver can store this evidence. Callers cannot supply a
     # sender, chat ID or message ID.
     mid = c["member"]
@@ -613,7 +654,8 @@ def sender_context(store, t, c):
         job = store.get(rid) if rid else None
         ensure(job and job.get("via") == "飞书" and job.get("id") == rid
                and job.get("cid") == c["cid"] and job.get("thread") == c["thread"]
-               and job.get("status") in ("提交中", "已提交", "插话", "核实中")
+               and (job.get("status") in ("提交中", "已提交", "插话", "核实中")
+                    or (delegated and job.get("status") == "等待协作"))
                and c["cid"] not in t["revoked"] and t["chats"].get(c["cid"]) == c
                and group_origin(t, c, job.get("origin")))
         return group_fields(job["origin"])
@@ -693,11 +735,11 @@ def request_slot(c):
 def parent_context(store, t, src, parent):
     ensure(parent and store.get(request_slot(src)) == parent)
     if src.get("group"):
-        return sender_context(store, t, src)
+        return sender_context(store, t, src, delegated=True)
     job = store.get(parent) or {}
     o = job.get("origin") or {}
     ensure(src["uid"] != "owner" and job.get("via") == "飞书" and job.get("cid") == src["cid"]
-           and job.get("status") in ("提交中", "已提交", "插话", "核实中")
+           and job.get("status") in ("提交中", "已提交", "插话", "核实中", "等待协作")
            and job.get("baseThread") == src["thread"] and "group" not in o and "groupProof" not in o
            and o.get("version") == t["apps"][src["member"]]["version"]
            and o.get("person") == src["uid"] and o.get("from") == recipient_id(t, src)
@@ -2212,6 +2254,12 @@ class Team:
                 anchor = GUEST_SCOPE[lang]
             if anchor in lines:
                 # Only replace complete generated lines in a recognized guide.
+                changes = {
+                    LEGACY_HELP_REQUEST[lang]: HELP_REQUEST[lang],
+                    LEGACY_HELP_REPLY[lang]: HELP_REPLY[lang],
+                    LEGACY_HELP_FOLLOW_UP[lang]: HELP_FOLLOW_UP[lang],
+                }
+                lines = [changes.get(line, line) for line in lines]
                 # Older guides can lack the attachment warning in the footer.
                 for old in (LEGACY_SKILL_HELP[lang], RETIRED_SKILL_HELP[lang]):
                     if old in lines:

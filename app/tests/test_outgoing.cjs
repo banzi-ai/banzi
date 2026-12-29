@@ -69,7 +69,7 @@ test('owner plans refuse mismatches, extra fields, reply targets and attachments
   {planOwner:{clientId:'cli_test',principal:'on_test',extra:true}},
   {chat:'oc_dm'}, {message:'om_source'}, {file:f.write('plan.md','test')},
   {referralAvatar:'01'}, {hasMedia:true}, {readRevision:true}, {toOverride:'ou_guest'},
-  {text:'收到'}, {text:'Received'}, {text:''}, {text:[]}, {token:''}
+  {text:'已读'}, {text:'Read'}, {text:''}, {text:[]}, {token:''}
  ])assert.equal((await f.plan(change)).state,'已停止');
  assert.equal(f.uploads.length,0);assert.equal(f.sent.length,0);
 });
@@ -113,7 +113,7 @@ test('teammate plans do not accept alternate destinations, reply or upload param
   ...[{clientId:'cli_other'},{principal:'on_other'},{chat:'wrong'},{message:'wrong'},{at:'1200'},
       {at:0},{readRevision:true},{at:undefined}].map(part=>({planGuest:{...proof,...part}})),
   {chat:'oc_dm'},{message:'om_reply'},{file:'example.txt'},{hasMedia:true},{referralAvatar:'01'},
-  {toOverride:'ou_other'},{text:'收到'},{text:''},{token:''}
+  {toOverride:'ou_other'},{text:'已读'},{text:''},{token:''}
  ])assert.equal((await f.guest(change)).state,'已停止');
  assert.equal(f.uploads.length,0);
  assert.equal(f.sent.length,0);

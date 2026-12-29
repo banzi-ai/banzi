@@ -163,7 +163,7 @@ class DeputyTest(unittest.TestCase):
     def test_feishu_owner_ack_then_verified_hires(self):
         sent = self.feishu()(EXAMPLE)
         self.assertEqual(len(sent), 2)
-        self.assertEqual(sent[0], "收到")
+        self.assertEqual(sent[0], "已读")
         self.assertIn("运营牛", sent[-1])
         self.assertNotIn(deputy.OPEN, sent[-1])
         self.assertEqual(len(self.team.get()["members"]), 4)

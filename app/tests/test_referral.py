@@ -689,7 +689,7 @@ class Referrals(unittest.TestCase):
             self.assertEqual(delivery["message"], "om_7")
             for part in sent:
                 self.assertEqual((part["to"], part["chat"]), ("ou_owner", "oc_owner"))
-                if part.get("text") == "收到" or "file" in part:
+                if part.get("text") == "已读" or "file" in part:
                     self.assertNotIn("referralAvatar", part)
 
     def test_existing_export_preview_can_be_edited_after_upgrade(self):
@@ -751,7 +751,7 @@ class Referrals(unittest.TestCase):
     def test_feishu_ack_alone_is_not_proof_of_preview_delivery(self):
         send, sent = self.feishu_export(accept_preview=False)
         send(1, "内推Delta")
-        self.assertTrue(any(p.get("text") == "收到" for p in sent))
+        self.assertTrue(any(p.get("text") == "已读" for p in sent))
         self.assertTrue(any(p.get("referralAvatar") == "02" for p in sent))
         send(2, "确认导出")
         self.assertFalse(any("file" in part for part in sent))

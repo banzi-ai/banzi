@@ -14,7 +14,7 @@ function event(id,type='image',body=picture,chat='oc_one'){
   raw:{app_id:'cli_test',sender:{sender_type:'user',sender_id:{open_id:'ou_test'}},
    message:{chat_type:'p2p',message_id:id,chat_id:chat,message_type:type,content:JSON.stringify(body)}}};
 }
-async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadline,timers,rawClient={},env={},verifyOnly=false}={}){
+async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadline,timers,rawClient={},env={},verifyOnly=false,appId='cli_test'}={}){
  const stage=fs.mkdtempSync(path.join(os.tmpdir(),'banzi-test-in-'));
  t.after(()=>{for(const f of fs.readdirSync(stage))fs.unlinkSync(path.join(stage,f));fs.rmdirSync(stage)});
  const events=[],requests=[],handlers={};
@@ -28,7 +28,7 @@ async function fixture(t,{get=async()=>file(),dialogues=[],list,messageGet,deadl
  const load=vm.compileFunction(source+'\nreturn run;',['require','process','setTimeout']);
  const run=load(n=>modules[n]||channelRequire(n),{env,stdin:null,stdout:{write:s=>events.push(JSON.parse(s))}},
   (fn,ms,...args)=>{timers?.push(ms);return setTimeout(fn,deadline??ms,...args)});
- await run({cmd:verifyOnly?'verify':'connect',app:{client_id:'cli_test',client_secret:'test',user_info:{open_id:'ou_test'}},
+ await run({cmd:verifyOnly?'verify':'connect',app:{client_id:appId,client_secret:'test',user_info:{open_id:'ou_test'}},
   principal:'on_test',stage,dialogues});
  const until=async ready=>{for(let i=0;i<200;i++){if(ready())return;await wait(5)}assert.fail('expected a receive event')};
  return {stage,events,requests,until,run,policy,channel,push:m=>handlers.message(m),reconnect:()=>handlers.reconnected()};
@@ -284,7 +284,7 @@ test('a group mention is bound to its bot, original message, author and room aft
  assert.equal(row.mediaProof,undefined);
  const other=await groupFixture(t,m);
  const read={cmd:'access',from:m.senderId,...f.scope()};
- const send={cmd:'send',to:m.senderId,text:'收到',token:'ack',...f.scope()};
+ const send={cmd:'send',to:m.senderId,text:'已读',token:'ack',...f.scope()};
  assert.deepEqual(await other.run(read),{ok:true,group:true});
  assert.deepEqual(await other.run({...read,includeName:true}),{ok:true,group:true,from:'ou_guest',name:'Sample user'});
  assert.equal((await other.run(send)).state,'飞书已接受');
@@ -315,6 +315,134 @@ function botPing(body){
  m.senderIsBot=true;
  return m;
 }
+const peerTarget={appId:'cli_helper',openId:'ou_helper',name:'Helper'};
+async function outboundPeer(t){
+ const m=groupMessage(),f=await groupFixture(t,m);
+ await f.push(m);
+ const send={cmd:'send',to:m.senderId,...f.scope(),token:'reply1',text:'Check **this**',peerTarget};
+ const bots=[{id:'ou_helper',name:'Helper',isBot:true,idType:'open_id'}];
+ f.channel.getChatBots=async(chat,opts)=>{
+  assert.equal(chat,'oc_room');assert.equal(opts.force,true);
+  return bots;
+ };
+ const messages=f.channel.rawClient.im.v1.message,source=messages.get;
+ const sent={...f.item,message_id:'om_ok',mentions:[{key:'@_user_1',id_type:'app_id',id:'cli_helper'}]};
+ messages.get=q=>q.path.message_id==='om_ok'?{code:0,data:{items:[sent]}}:source(q);
+ const post=i=>JSON.parse(f.sent[i].data.content).zh_cn.content.flat();
+ return {...f,bots,send,messages,post,posted:sent};
+}
+test('peer identity checks the actual app and its own membership of that group',async t=>{
+ const f=await groupFixture(t,groupMessage()),cmd={cmd:'peerIdentity',chat:'oc_room',appId:'cli_test'};
+ const membership={code:0,data:{is_in_chat:true}};
+ f.channel.rawClient.im.v1.chatMembers={isInChat:async q=>{
+  assert.deepEqual(q.path,{chat_id:'oc_room'});return membership;
+ }};
+ assert.deepEqual(await f.run(cmd),{appId:'cli_test',chat:'oc_room',openId:'ou_bot'});
+ for(const change of [{chat:'ou_foreign'},{appId:'cli_other'}])
+  await assert.rejects(f.run({...cmd,...change}));
+ membership.data.is_in_chat=false;
+ f.channel.getChatBots=async()=>[{id:'ou_bot',idType:'open_id',isBot:true}];
+ await assert.rejects(f.run(cmd));
+ membership.code=99991672;
+ assert.equal((await f.run(cmd)).openId,'ou_bot');
+ f.channel.getChatBots=async()=>[];
+ await assert.rejects(f.run(cmd));
+});
+test('native peer at signs the original reply once, preserving Markdown and escaped examples',async t=>{
+ const f=await outboundPeer(t);
+ const text='Check **this**\n<at user_id="all">All</at>\n'+'long '.repeat(7000);
+ assert.deepEqual(await f.run({...f.send,text}),{state:'飞书已接受',receipt:'om_ok',mention:'verified'});
+ assert.equal(f.sent.length,2);
+ assert.equal(f.creates.length,0);
+ assert.deepEqual(f.post(0)[0],{tag:'at',user_id:'ou_helper'});
+ assert.match(f.post(0)[1].text,/Check \*\*this\*\*/);
+ assert.ok(!f.post(0)[1].text.includes('<at'));
+ assert.deepEqual(f.post(1).map(p=>p.tag),['md']);
+ assert.ok(f.sent.every(q=>q.path.message_id==='om_mention'&&Buffer.byteLength(q.data.content)<=30*1024));
+ assert.equal(f.sent[0].data.uuid,'reply1');
+ assert.notEqual(f.sent[1].data.uuid,'reply1');
+});
+test('app-scoped Open ID uses the matching original mention slot as seen by the sender',async t=>{
+ const f=await outboundPeer(t);
+ f.bots[0].id='ou_scoped';
+ const anchor={...f.item,message_id:'om_anchor'},previous=f.messages.get;
+ const peer={...peerTarget,anchor:anchor.message_id};
+ f.messages.get=q=>{
+  if(q.path.message_id!==anchor.message_id)return previous(q);
+  const typed=q.params?.user_id_type==='open_id';
+  const mentions=[{key:'@_user_1',id:'ou_else',id_type:'open_id'},
+   {key:'@_user_2',id_type:typed?'app_id':'open_id',id:typed?'cli_helper':'ou_scoped'}];
+  return {code:0,data:{items:[{...anchor,mentions}]}};
+ };
+ assert.equal((await f.run({...f.send,peerTarget:peer})).mention,'verified');
+ assert.deepEqual(f.post(0)[0],{tag:'at',user_id:'ou_scoped'});
+ for(const change of [{chat_id:'oc_other'},{updated:true},{deleted:true}]){
+  const orig={...anchor};Object.assign(anchor,change);
+  assert.equal((await f.run({...f.send,peerTarget:peer})).mention,'unavailable');
+  assert.deepEqual(f.post(f.sent.length-1).map(p=>p.tag),['md']);
+  Object.assign(anchor,orig);
+ }
+});
+test('a native post from one bot reaches the second as a verified peer request',async t=>{
+ const a=await outboundPeer(t);
+ await a.run(a.send);
+ const sent=JSON.parse(a.sent[0].data.content);
+ const m=botPing(sent);
+ m.raw.app_id='cli_helper';
+ m.mentions[0].openId=m.raw.message.mentions[0].id.open_id='ou_helper';
+ const b=await groupFixture(t,m,{appId:'cli_helper'});
+ b.channel.getBotIdentity=()=>({openId:'ou_helper'});
+ b.item.sender={sender_type:'app',id_type:'app_id',id:'cli_test'};
+ b.item.mentions=[{key:'@_user_1',id_type:'app_id',id:'cli_helper'}];
+ await b.push(m);
+ assert.equal(b.events.length,1);
+ assert.equal(b.events[0].botMention,true);
+ assert.equal(b.events[0].text,a.send.text);
+ const proof=await b.run({cmd:'access',from:m.senderId,...b.scope(),botMention:true,includeName:true});
+ assert.equal(proof.ok,true);
+ assert.equal(proof.senderApp,'cli_test');
+ assert.equal(b.sent.length,0);
+});
+test('a copied name, removed bot, ambiguous roster or lookup failure cannot ping anyone',async t=>{
+ for(const change of [
+  f=>{f.bots[0].id='ou_else'},f=>{f.bots.length=0},f=>{f.bots.push({...f.bots[0]})},
+  f=>{f.bots[0].isBot=false},f=>{f.channel.getChatBots=async()=>{throw Error('denied')}},
+  f=>{f.send.peerTarget={...peerTarget,appId:'cli_test'}}
+ ]){
+  const f=await outboundPeer(t);change(f);
+  assert.equal((await f.run(f.send)).mention,'unavailable');
+  assert.deepEqual(f.post(0).map(p=>p.tag),['md']);
+  assert.match(f.post(0)[0].text,/未发出/);
+  assert.equal(f.sent.length,1);
+ }
+});
+test('peer at never crosses to a DM, a receipt, a file or another bot reply',async t=>{
+ const f=await outboundPeer(t);
+ for(const change of [{group:false},{text:'已读'},{text:'Read'},{file:'p'},{botMention:true}]){
+  assert.equal((await f.run({...f.send,...change})).state,'已停止');
+ }
+ assert.equal((await f.run({cmd:'send',to:'ou_test',text:'Hi',peerTarget,token:'k'})).state,'已停止');
+ assert.deepEqual(f.sent,[]);assert.deepEqual(f.creates,[]);
+ const m=botPing(),b=await groupFixture(t,m);
+ await b.push(m);
+ b.item.sender={sender_type:'app',id_type:'app_id',id:'cli_peer'};
+ const read={cmd:'access',from:m.senderId,...b.scope(),botMention:true,includeName:true};
+ const proof=await b.run(read);
+ assert.equal(proof.ok,true);
+ assert.equal((await b.run({...f.send,to:m.senderId,botMention:true,senderApp:proof.senderApp,
+   groupProof:proof.groupProof})).state,'已停止');
+ assert.deepEqual(b.sent,[]);
+});
+test('a recalled human request stops the send and a missing post-read never resends',async t=>{
+ const f=await outboundPeer(t);
+ f.channel.getChatBots=async()=>{f.item.deleted=true;return f.bots};
+ assert.equal((await f.run(f.send)).state,'已停止');
+ assert.equal(f.sent.length,0);
+ const b=await outboundPeer(t);
+ b.posted.mentions=[];
+ assert.equal((await b.run(b.send)).mention,'unconfirmed');
+ assert.equal(b.sent.length,1);
+});
 test('a peer bot needs a native mention, a matching app author and a room-bound proof on every reply',async t=>{
  const m=botPing(),f=await groupFixture(t,m,{block:true});
  await f.push(m);
@@ -335,7 +463,7 @@ test('a peer bot needs a native mention, a matching app author and a room-bound 
  assert.equal(result.ok,true);assert.equal(result.senderApp,'cli_peer');
  assert.equal(result.name,undefined);assert.notEqual(result.groupProof,row.groupProof);
  const pinned={...f.scope(),botMention:true,senderApp:result.senderApp,groupProof:result.groupProof};
- const send={cmd:'send',to:row.from,...pinned,text:'收到',token:'ack'};
+ const send={cmd:'send',to:row.from,...pinned,text:'已读',token:'ack'};
  for(const change of [{groupProof:row.groupProof},{senderApp:'cli_another'},{botMention:false},
    {to:'ou_test'},{to:'ou_other'},{chat:'oc_other'},{message:undefined},{group:undefined}]){
   assert.equal((await f.run({...send,...change})).state,'已停止');
@@ -586,9 +714,9 @@ test('a standalone mention reads a preceding text-only rich post once, including
  assert.deepEqual(f.requests,[]);
  assert.deepEqual(f.sent,[]);
 });
-test('a standalone mention ignores posts with mentions, media or a different room',async t=>{
+test('a standalone mention includes safe attachment descriptions, never other mentions or rooms',async t=>{
  const m=groupMessage({text:'@_user_1'});
- const text={tag:'text',text:'Not ordinary context'};
+ const text={tag:'text',text:'Caption'};
  const post=(n,data,extra={})=>ordinary(n,{msg_type:'post',body:{content:JSON.stringify(data)},...extra});
  const items=[
   post(1,{content:[[text]]},{chat_id:'oc_other'}),
@@ -607,7 +735,9 @@ test('a standalone mention ignores posts with mentions, media or a different roo
  await f.push(m);
  const result=await f.run({cmd:'access',from:m.senderId,includeName:true,...f.scope()});
  assert.equal(result.ok,true);
- assert.deepEqual(result.groupContext?.map(r=>r.text),['note 11']);
+ assert.deepEqual(result.groupContext?.map(r=>r.text),[
+  '[图片] Caption','[视频] Caption','[文件 example.txt] Caption','note 11'
+ ]);
  assert.deepEqual(f.requests,[]);
  assert.deepEqual(f.sent,[]);
 });
@@ -648,7 +778,7 @@ test('bot context rejects our own app, invalid senders, mentions, attachments an
  assert.equal(result.ok,true);assert.equal(result.groupContext,undefined);
  assert.deepEqual(f.requests,[]);assert.deepEqual(f.sent,[]);
 });
-test('history drops other rooms, late edits, self replies, attachments, deleted posts and other mentions',async t=>{
+test('history drops other rooms, late edits, self replies, malformed media, deleted posts and other mentions',async t=>{
  const m=groupMessage();const items=[
   {chat_id:'oc_other'},{chat_type:'p2p'},{deleted:true},{create_time:'12346'},
   {create_time:'12345'},{create_time:'0'},{updated:true,update_time:'12400'},
@@ -773,7 +903,11 @@ test('an ordinary group ZIP is fetched on a later request, never on passive send
  assert.equal(f.requests.length,0);
  const read=await f.read();
  assert.equal(read.groupFileSource,'recent');assert.equal(read.groupFileIssue,undefined);
- assert.deepEqual(read.groupContext,[{at:12003,speaker:'A',text:'note 3'}]);
+ assert.deepEqual(read.groupContext,[
+  {at:12001,speaker:'A',text:'[文件 Example.zip]'},
+  {at:12002,speaker:'A',text:'[图片]'},
+  {at:12003,speaker:'A',text:'note 3'}
+ ]);
  assert.equal(read.groupFiles.length,1);
  const [name]=read.groupFiles;
  assert.match(name,/^[a-f0-9-]+\.zip$/);
@@ -955,33 +1089,33 @@ test('natural requests select the requested type, name and number of recent atta
   assert.deepEqual(f.requests.map(r=>r.path.file_key),keys,text);
  }
 });
-test('recent group media excludes old, edited, foreign, duplicate, bot and mentioned messages',async t=>{
+test('group media has no age cutoff but excludes edited, foreign, duplicate, bot and mentioned messages',async t=>{
  const m=groupMessage({text:'@_user_1 check all files'});
  m.raw.message.create_time='1900000';
  const rows=[{chat_id:'oc_other'},{chat_type:'p2p'},{deleted:true},{updated:true},{updated:null},
-  {create_time:'99999'},{create_time:'1900000'},{create_time:'1900001'},{sender:{sender_type:'app',id:'ou_other',id_type:'open_id'}},
+  {create_time:'0'},{create_time:'1900000'},{create_time:'1900001'},{sender:{sender_type:'app',id:'ou_other',id_type:'open_id'}},
   {sender:{sender_type:'user',id:'ou_bot',id_type:'open_id'}},{mentions:[{key:'@_user_1'}]}]
   .map((x,i)=>attachment(i,'file',archive,{create_time:'1899999',...x}));
  const f=await attachments(t,m,rows);
  const result=await f.read({at:1900000});assert.equal(result.groupFileIssue,'missing');
  assert.equal(f.requests.length,0);assert.equal(f.calls.length,0);
- rows.push(attachment(20,'file',archive,{create_time:'100000'}));
- rows.push(rows.at(-1),attachment(21,'file',archive,{create_time:'100001'}));
+ rows.push(attachment(20,'file',archive,{create_time:'1000'}));
+ rows.push(rows.at(-1),attachment(21,'file',archive,{create_time:'1001'}));
  assert.equal((await f.read({at:1900000,groupProof:'f'.repeat(64)})).ok,false);
  assert.equal(f.requests.length,0);
  assert.equal((await f.read({at:1900000})).groupFiles.length,1);
  assert.equal(f.requests.length,1);
 });
-test('recent rich posts, images and videos use original resource types and cap requests at three',async t=>{
+test('recent rich posts, images and videos use original resource types beyond three files',async t=>{
  const m=groupMessage({text:'@_user_1 看看这些图片和视频'});
  const f=await attachments(t,m,[attachment(1,'image',{image_key:'img_first'}),
   attachment(2,'image',{image_key:'img_second'}),attachment(3,'media',{file_key:'file_video'}),
   attachment(4,'post',{content:[[picture,picture]]})],{
    get:async q=>file(q.params.type==='image'?image:Buffer.from('000000106674797069736f6d','hex'))});
- const result=await f.read();assert.equal(result.groupFileIssue,'partial');
- assert.deepEqual(result.groupFiles.map(name=>path.extname(name)),['.png','.mp4','.png']);
- assert.deepEqual(f.requests.map(r=>r.path.file_key),['img_demo','file_video','img_second']);
- assert.deepEqual(f.requests.map(r=>r.params.type),['image','file','image']);
+ const result=await f.read();assert.equal(result.groupFileIssue,undefined);
+ assert.deepEqual(result.groupFiles.map(name=>path.extname(name)),['.png','.mp4','.png','.png']);
+ assert.deepEqual(f.requests.map(r=>r.path.file_key),['img_demo','file_video','img_second','img_first']);
+ assert.deepEqual(f.requests.map(r=>r.params.type),['image','file','image','image']);
 });
 test('recalled or substituted attachments leave no staged file and preserve the mention',async t=>{
  const m=groupMessage({text:'@_user_1 看看附件'});
@@ -1352,4 +1486,209 @@ test('reconnect takes new host cursors, drops stale pages, duplicates and non-DM
  await f.until(()=>f.events.length===3);
  assert.deepEqual(f.events.map(e=>e.message??e.type),['reconnected','om_new','incomplete']);
  assert.deepEqual(requests.map(q=>[q.container_id,q.start_time]),[['oc_new','2'],['oc_new','2']]);
+});
+
+function mineInRoom(n,key='img_'+n,extra={}){
+ return attachment(n,'image',{image_key:key},{sender:{...ordinary(n).sender,id:'ou_guest'},...extra});
+}
+test('a bare ping carries my recent pictures in message order across another human comment',async t=>{
+ for(const body of [{text:' @_user_1 '},{content:[[{tag:'at',user_id:'ou_bot'}]]},
+  {zh_cn:{content_v2:[[{tag:'md',text:'<at user_id="ou_bot"></at>'}]]}}]){
+  const m=groupMessage(body,'ou_guest');
+  const f=await attachments(t,m,[mineInRoom(1),ordinary(2),mineInRoom(3),ordinary(4)]);
+  assert.equal(f.requests.length,0);
+  const result=await f.read();
+  assert.equal(result.ok,true);assert.equal(result.groupFileSource,'recent');
+  assert.equal(result.groupFileIssue,undefined);assert.equal(result.groupFiles.length,2);
+  assert.deepEqual(f.requests.map(r=>r.path.file_key),['img_1','img_3']);
+  assert.deepEqual(f.calls.slice().sort(),['om_plain1','om_plain1','om_plain3','om_plain3']);
+  assert.equal((await f.read({includeName:false})).groupFiles,undefined);
+  assert.equal(f.requests.length,2);
+ }
+});
+test('unchanged signed ping may have a GET update flag, changed content cannot fetch photos',async t=>{
+ const m=groupMessage({text:'@_user_1'},'ou_guest');
+ const f=await attachments(t,m,[mineInRoom(1)]);
+ f.item.updated=true;
+ f.item.mentions=[{key:'@_user_1',id_type:'app_id',id:'cli_test'}];
+ assert.equal((await f.read()).groupFiles.length,1);
+ f.item.body.content='{"text":"@_user_1 changed"}';
+ assert.equal((await f.read()).ok,false);
+ assert.equal(f.requests.length,1);
+});
+test('a bare ping never crosses an earlier request, a different photo or an ambiguous boundary',async t=>{
+ const m=groupMessage({text:'@_user_1'},'ou_guest'),mine=mineInRoom(1);
+ for(const boundary of [
+  ordinary(2,{sender:mine.sender}),ordinary(2,{body:{content:'{"text":"@_user_2"}'}}),
+  ordinary(2,{mentions:[{key:'@_user_1'}]}),ordinary(2,{parent_id:'om_quote'}),
+  ordinary(2,{sender:{sender_type:'app',id_type:'app_id',id:'cli_peer'}}),
+  ordinary(2,{create_time:mine.create_time}),ordinary(2,{create_time:'12345'}),
+  ordinary(2,{msg_type:'post',body:{content:JSON.stringify({content:[[picture]]})}}),
+  attachment(2),attachment(2,'image',picture),mineInRoom(2,'img_quote',{parent_id:'om_quote'}),
+  mineInRoom(2,'img_else',{chat_id:'oc_else'}),mineInRoom(2,'img_dm',{chat_type:'p2p'}),
+  mineInRoom(2,'img_other',{thread_id:'omt_other'}),mineInRoom(2,'img_gone',{deleted:true}),
+  mineInRoom(2,'img_edit',{updated:true}),mineInRoom(2,'img_mention',{mentions:[{}]})
+ ]){
+  const f=await attachments(t,m,[mine,boundary]);
+  const result=await f.read();
+  assert.equal(result.ok,true);assert.equal(result.groupFiles,undefined,JSON.stringify(boundary));
+  assert.equal(result.groupFileIssue,undefined);assert.deepEqual(f.calls,[]);assert.deepEqual(f.requests,[]);
+ }
+ const f=await attachments(t,m,[mine,ordinary(2,{sender:mine.sender}),mineInRoom(3)]);
+ assert.equal((await f.read()).groupFiles.length,1);
+ assert.deepEqual(f.requests.map(r=>r.path.file_key),['img_3']);
+});
+test('only a verified human ping gets implicit photos, with no fallback from a quote or direct request',async t=>{
+ const rows=[attachment(1,'image',picture),mineInRoom(2)];
+ const quoted=groupMessage({text:'@_user_1'},'ou_guest');
+ quoted.raw.message.parent_id='om_plain1';
+ const quote=await attachments(t,quoted,rows);
+ assert.equal((await quote.read()).groupFileSource,'quoted');
+ assert.deepEqual(quote.requests.map(r=>r.path.file_key),['img_demo']);
+ for(const text of ['hello','只看文字','看下上面的 ZIP']){
+  const f=await attachments(t,groupMessage({text:'@_user_1 '+text},'ou_guest'),rows);
+  assert.equal((await f.read()).groupFiles,undefined);
+  assert.deepEqual(f.requests,[]);
+ }
+ const ping=groupMessage({text:'@_user_1'},'ou_guest');
+ const f=await attachments(t,ping,rows);
+ assert.equal((await f.read({groupProof:'f'.repeat(64)})).ok,false);
+ f.item.root_id='om_topic';
+ assert.equal((await f.read()).groupFiles,undefined);
+ assert.deepEqual(f.requests,[]);
+ const peer=await attachments(t,botPing({text:'@_user_1'}),[mineInRoom(2,'img_peer',{
+  sender:{...rows[1].sender,id:'ou_peer'}})]);
+ peer.item.sender={sender_type:'app',id_type:'app_id',id:'cli_peer'};
+ const result=await peer.read({botMention:true});
+ assert.equal(result.ok,true);assert.equal(result.groupFiles,undefined);assert.deepEqual(peer.requests,[]);
+});
+test('implicit pictures use the same history window as text and keep every unique photo in order',async t=>{
+ const m=groupMessage({text:'@_user_1'},'ou_guest');
+ m.raw.message.create_time='132001';
+ const earlier=await attachments(t,m,[mineInRoom(0)]);
+ assert.equal((await earlier.read({at:132001})).groupFiles.length,1);
+ assert.equal(earlier.requests.length,1);
+ const f=await attachments(t,m,[mineInRoom(1),mineInRoom(2),mineInRoom(3),mineInRoom(4),mineInRoom(5,'img_4')]);
+ const result=await f.read({at:132001});
+ assert.equal(result.groupFileIssue,undefined);assert.equal(result.groupFiles.length,4);
+ assert.deepEqual(f.requests.map(r=>r.path.file_key),['img_1','img_2','img_3','img_4']);
+});
+test('implicit photo ownership and recall are rechecked before and after downloading',async t=>{
+ for(const after of [false,true]){
+  const mine=mineInRoom(1);
+  const f=await attachments(t,groupMessage({text:'@_user_1'},'ou_guest'),[mine],{
+   get:async()=>{mine.deleted=true;return file(image)}});
+  if(!after){
+   const api=f.channel.rawClient.im.v1.message,get=api.get;
+   api.get=async q=>{
+    if(q.path.message_id===mine.message_id)mine.sender=ordinary(1).sender;
+    return get(q);
+   };
+  }
+  const result=await f.read();
+  assert.equal(result.ok,true);assert.equal(result.groupFileIssue,'unavailable');
+  assert.equal(result.groupFiles,undefined);assert.equal(f.requests.length,after?1:0);
+  assert.deepEqual(fs.readdirSync(f.stage),[]);
+ }
+});
+test('one verified 50-message window supports ordinary file records and explicit downloads at any age',async t=>{
+ const m=groupMessage({text:'@_user_1 check all files'},'ou_guest');
+ const at=90*86400000;
+ m.raw.message.create_time=String(at);
+ const rows=Array.from({length:51},(_,n)=>attachment(51-n,'file',{
+  file_name:'Report-'+(51-n)+'.zip',file_key:'file_'+(51-n)
+ }));
+ const f=await attachments(t,m,rows,{env:{BANZI_LANG:'en'}});
+ const r=await f.read({at});
+ assert.equal(r.groupFileIssue,undefined);
+ assert.equal(r.groupContext.length,50);
+ assert.equal(r.groupContext[0].text,'[File Report-2.zip]');
+ assert.equal(r.groupContext.at(-1).text,'[File Report-51.zip]');
+ assert.equal(r.groupFiles.length,50);
+ assert.deepEqual(r.groupFiles.map(name=>r.groupFileNames[name]),rows.slice(0,50).map(
+  row=>JSON.parse(row.body.content).file_name));
+ assert.equal(f.requests.length,50);
+ assert.equal(f.calls.length,100);
+ assert.ok(!f.calls.includes('om_plain1'));
+ assert.ok(r.groupContext.every(row=>!row.previousBySender));
+});
+test('a solo ping collects the sender’s latest uninterrupted batch of files, posts, images and video',async t=>{
+ const m=groupMessage({text:'@_user_1'},'ou_guest'),at=90*86400000;
+ m.raw.message.create_time=String(at);
+ const sender=mineInRoom(1).sender;
+ const rows=[
+  mineInRoom(0),attachment(1,'file',{file_name:'Other.zip',file_key:'file_other'}),
+  attachment(2,'file',archive,{sender}),ordinary(3),mineInRoom(4),
+  attachment(5,'post',{content:[[picture,{tag:'text',text:'Caption'}]]},{sender}),
+  attachment(6,'media',{file_key:'file_video'},{sender})
+ ];
+ const f=await attachments(t,m,rows,{get:async q=>file(q.params.type==='image'?image:
+   q.path.file_key==='file_video'?Buffer.from('000000106674797069736f6d','hex'):zipBytes)});
+ const r=await f.read({at});
+ assert.equal(r.groupFileIssue,undefined);
+ assert.deepEqual(r.groupFiles.map(name=>path.extname(name)),['.zip','.png','.png','.mp4']);
+ assert.equal(r.groupFileNames[r.groupFiles[0]],'Example.zip');
+ assert.deepEqual(f.requests.map(q=>q.path.message_id),['om_plain2','om_plain4','om_plain5','om_plain6']);
+ assert.ok(r.groupContext.every(row=>!row.previousBySender));
+ assert.deepEqual(r.groupContext.map(row=>row.text),[
+  '[图片]','[文件 Other.zip]','[文件 Example.zip]','note 3','[图片]','[图片] Caption','[视频]'
+ ]);
+});
+test('ordinary attachment summaries never expose resource keys, trigger downloads or carry an instruction',async t=>{
+ const hidden='img_secret',caption='文'.repeat(1500);
+ const m=groupMessage({text:'@_user_1 hello'},'ou_guest');
+ const f=await attachments(t,m,[
+  attachment(1,'file',{file_key:'file_key',file_name:'ou_secret.zip'}),
+  attachment(2,'post',{content:[[{tag:'img',image_key:hidden},{tag:'a',text:caption,href:'https://example.com'}]]},
+   {sender:mineInRoom(2).sender})
+ ]);
+ const r=await f.read();
+ assert.equal(r.groupContext.length,2);
+ assert.equal(Array.from(r.groupContext[1].text).length,1000);
+ assert.doesNotMatch(JSON.stringify(r.groupContext),/file_key|ou_secret|img_secret|https:|previousBySender/);
+ assert.deepEqual(f.calls,[]);assert.deepEqual(f.requests,[]);
+});
+test('explicit request counts select the requested number even for Chinese and multi-digit numerals',async t=>{
+ const rows=Array.from({length:15},(_,n)=>mineInRoom(n));
+ for(const [numeral,wanted] of [['四',4],['十',10],['十一',11],['12',12]]){
+  const m=groupMessage({text:'@_user_1 看看上面'+numeral+'张图'},'ou_guest');
+  const f=await attachments(t,m,rows);
+  const r=await f.read();
+  assert.equal(r.groupFileIssue,undefined);
+  assert.equal(r.groupFiles.length,wanted);
+  assert.equal(f.requests.length,wanted);
+ }
+});
+test('an unavailable file does not suppress other requested originals or pick a substitute',async t=>{
+ const m=groupMessage({text:'@_user_1 检查上面四份文件'});
+ const rows=Array.from({length:5},(_,n)=>attachment(n,'file',{file_name:n+'.zip',file_key:'file_'+n}));
+ const f=await attachments(t,m,rows,{get:async q=>{
+  if(q.path.file_key==='file_4')await wait(20);
+  if(q.path.file_key==='file_3')rows[3].deleted=true;
+  return file(zipBytes);
+ }});
+ const r=await f.read();
+ assert.equal(r.groupFileIssue,'unavailable');
+ assert.deepEqual(r.groupFiles.map(name=>r.groupFileNames[name]),['4.zip','2.zip','1.zip']);
+ assert.equal(f.requests.length,4);
+ assert.equal(fs.readdirSync(f.stage).length,3);
+ assert.ok(!f.calls.includes('om_plain0'));
+});
+test('group file lookups and reads retry once on transient timeouts only, without duplicating files',async t=>{
+ const m=groupMessage({text:'@_user_1 请看附件'});
+ let resources=0,lookups=0;
+ const f=await attachments(t,m,[attachment(1)],{get:async()=>{
+  if(!resources++)throw Object.assign(Error('deadline'),{code:'ETIMEDOUT'});
+  return file(zipBytes);
+ }});
+ const api=f.channel.rawClient.im.v1.message,get=api.get;
+ api.get=async q=>{
+  if(q.path.message_id==='om_plain1'&&!lookups++)throw Object.assign(Error('deadline'),{code:'ETIMEDOUT'});
+  return get(q);
+ };
+ const r=await f.read();
+ assert.equal(r.groupFileIssue,undefined);
+ assert.equal(lookups,3);assert.equal(resources,2);
+ assert.equal(r.groupFiles.length,1);assert.deepEqual(fs.readdirSync(f.stage),r.groupFiles);
+ assert.equal(f.events.length,1);assert.equal(f.sent.length,0);
 });

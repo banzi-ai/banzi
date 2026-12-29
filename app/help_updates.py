@@ -110,7 +110,7 @@ class FollowUps:
             previous = self.s.get(index)
             if previous is None:
                 ensure(not any(x["tag"].lower() == tag.lower() for x in rows))
-                if b["status"] not in self.help.d.IN_FLIGHT:
+                if b["status"] not in self.help.d.IN_FLIGHT | {self.help.WAIT}:
                     self.s.put("help-failed:" + rid, True)
                     return b, self.missed()
                 row = dict(tag=tag, task=req["task"], state="waiting")
@@ -170,7 +170,7 @@ class FollowUps:
                     "Unable to deliver the update. Check the original request.",
                 ),
             )
-        if b["status"] not in self.help.d.IN_FLIGHT:
+        if b["status"] not in self.help.d.IN_FLIGHT | {self.help.WAIT}:
             return self.missed()
         return dict(status="queued" if b["status"] == "排队" else "pending")
 
@@ -352,7 +352,7 @@ class FollowUps:
     def valid_inputs(self, b, turn, inputs, *, final=True):
         # Only the exact, ordered, service-authored additions are part of
         # this request. Unrelated steering must never reach the requester.
-        expected = [r for r in self.rows(b) if r.get("client")]
+        expected = [r for r in self.rows(b) if r.get("client") and r["tag"] not in b.get("pastUpdates", ())]
         if not inputs or len(inputs) - 1 > len(expected):
             return False
         if any(

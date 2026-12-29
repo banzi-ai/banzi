@@ -27,7 +27,8 @@ async function register(appPreset, emit, { registerApp, render }) {
         scopes: { tenant: ['im:message:send_as_bot', 'im:message.p2p_msg:readonly', 'application:application:self_manage', 'im:resource', 'im:message:readonly',
           'contact:contact.base:readonly', 'contact:user.base:readonly',
           // Keep the history grant. Bot-inclusive events do not replace it.
-          'im:message.group_at_msg:readonly', 'im:chat:read', 'im:message.group_msg',
+          // chatMembers.isInChat verifies the addressed bot is still in this room.
+          'im:message.group_at_msg:readonly', 'im:chat:read', 'im:chat.members:read', 'im:message.group_msg',
           'im:message.group_at_msg.include_bot:readonly', 'im:message.group_msg.include_bot:read'] },
         events: { items: { tenant: ['im.message.receive_v1'] } },
       },

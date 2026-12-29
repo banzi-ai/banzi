@@ -202,7 +202,7 @@ class DispatcherTest(TestCase):
         self.finish(target)
         self.receive(2, "next step")
         self.pump(c, 3)
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "step one complete", "收到", "Done"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "step one complete", "已读", "Done"])
         self.assertEqual(len(self.team.mockapi.threads[c["thread"]]["turns"]), 2)
         fresh.assert_called_once()
 
@@ -290,7 +290,7 @@ class DispatcherTest(TestCase):
             self.fail_turn(c)
             turn["error"]["willRetry"] = True
             self.pump(c, 2)
-            self.assertEqual(self.sent()[-1]["text"], "收到")
+            self.assertEqual(self.sent()[-1]["text"], "已读")
             self.fail_turn(c, info)
             self.pump(c, 2)
             self.assertIn("本次执行失败", self.sent()[-1]["text"])
@@ -327,7 +327,7 @@ class DispatcherTest(TestCase):
         fresh.assert_called_once()
         self.assertEqual(dialogs.execution(self.team,c), c)
         self.assertEqual(self.d.batch()[0]["status"], "已停止")
-        self.assertEqual([r["text"] for r in self.sent()], ["收到"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读"])
 
     def test_size_recovery_edited_dm_and_busy_new_writer_never_steer(self):
         fresh = self.fresh_api()
@@ -366,7 +366,7 @@ class DispatcherTest(TestCase):
         self.finish(dialogs.execution(self.team,c))
         fresh.assert_called_once()
         self.send_fresh.assert_called_once()
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Done"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "Done"])
 
     def test_size_recovery_rejection_during_access_outage_only_retries_notice(self):
         fresh = self.fresh_api()
@@ -410,7 +410,7 @@ class DispatcherTest(TestCase):
         self.assertNotIn("cli_peer", prompt)
         self.assertFalse(self.b.dialogues("deputy", self.binding))
         self.finish(room)
-        self.assertEqual([r["text"] for r in self.sent()], ["收到","Done"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读","Done"])
         for r in self.sent():
             self.assertTrue(r["group"] and r["botMention"])
             self.assertEqual(r["senderApp"], "cli_peer")
@@ -428,6 +428,175 @@ class DispatcherTest(TestCase):
                 ok=True, group=True, senderApp=sender, groupProof="a"*64, name="Helper")
             self.assertIsNone(self.group_message(3, who="peer", botMention=True))
         self.assertFalse(self.sent())
+
+    def bind_peer(self, mid="helper", name="Helper", app_id="cli_peer"):
+        t = self.team.get()
+        t["members"][mid] = dict(t["members"]["deputy"], id=mid, name=name)
+        t["apps"][mid] = dict(version="binding-" + mid, app=dict(
+            client_id=app_id, user_info=dict(open_id="ou_scanner")))
+        self.team.save(t)
+        lookup = Mock(return_value=dict(appId=app_id, openId="ou_" + mid, chat="oc_room"))
+        self.b.pipes[mid] = SimpleNamespace(call=lookup)
+        return lookup
+
+    def test_outbound_peer_human_reply_targets_only_the_original_group_and_message(self):
+        lookup = self.bind_peer()
+        room = self.group_message(4, text="请让 Helper 核对样例")
+        self.pump(room)
+        prompt = self.current(room)["items"][0]["content"][0]["text"]
+        self.assertIn("【群内点名】", prompt)
+        lookup.assert_not_called()
+        self.finish(room, "【群内点名】Helper\n请核对样例。")
+        ack, reply = self.sent()
+        self.assertNotIn("peerTarget", ack)
+        lookup.assert_called_once()
+        self.assertEqual(lookup.call_args.args, ("peerIdentity",))
+        params = lookup.call_args.kwargs
+        self.assertEqual((params["chat"], params["appId"]), ("oc_room", "cli_peer"))
+        self.assertGreater(params["timeout"], 0)
+        self.assertEqual(reply["text"], "请核对样例。")
+        self.assertTrue(reply["group"])
+        self.assertEqual((reply["chat"], reply["message"], reply["to"], reply["groupProof"]),
+                         ("oc_room", "om_group4", "ou_A", f"{4:064x}"))
+        target = reply["peerTarget"]
+        self.assertEqual((target["appId"], target["openId"], target["name"]),
+                         ("cli_peer", "ou_helper", "Helper"))
+
+    def test_outbound_peer_uses_only_the_verified_original_room_anchor(self):
+        from team import group_uid, key, request_slot
+        self.bind_peer()
+        t = self.team.get()
+        uid = group_uid("helper", "binding-helper", "oc_room")
+        t["people"][uid] = dict(group=True, room="oc_room", binding="binding-helper", member="helper")
+        chat = dict(group=True, member="helper", uid=uid, cid=uid + ":helper")
+        t["chats"][chat["cid"]] = chat
+        self.team.save(t)
+        rid = "msg:" + key(chat["cid"], "飞书", "om_anchor")
+        origin = dict(group=True, version="binding-helper", person=uid, chat="oc_room", message="om_anchor",
+                      groupProof="b"*64, at=3000, **{"from": "ou_someone"})
+        job = dict(id=rid, via="飞书", cid=chat["cid"], origin=origin)
+        self.team.s.put(request_slot(chat), rid)
+        self.team.s.put(rid, job)
+        self.assertEqual(self.b._peer_binding("deputy", "oc_room", "Helper")[-1], "om_anchor")
+        self.assertIsNone(self.b._peer_binding("deputy", "oc_other", "Helper")[-1])
+        origin["chat"] = "oc_other"
+        self.team.s.put(rid, job)
+        self.assertIsNone(self.b._peer_binding("deputy", "oc_room", "Helper")[-1])
+
+    def test_outbound_peer_never_chains_a_bot_mention(self):
+        lookup = self.bind_peer()
+        other = self.bind_peer("other", "Other", "cli_other")
+
+        def access(op, **params):
+            if op == "access" and params.get("includeName"):
+                return dict(ok=True, group=True, senderApp="cli_peer", groupProof="c"*64)
+            return self.pipe(op, **params)
+
+        self.b.pipes["deputy"].call = access
+        room = self.group_message(3, who="peer", botMention=True)
+        self.pump(room)
+        self.assertNotIn("【群内点名】", self.current(room)["items"][0]["content"][0]["text"])
+        self.finish(room, "【群内点名】Other\n请继续处理。")
+        ack, reply = self.sent()
+        self.assertTrue(reply["botMention"])
+        self.assertEqual(reply["senderApp"], "cli_peer")
+        self.assertTrue(all("peerTarget" not in p for p in (ack, reply)))
+        lookup.assert_not_called()
+        other.assert_not_called()
+
+    def test_outbound_peer_ignores_private_chats_plain_mentions_quotes_and_code(self):
+        lookup = self.bind_peer()
+        marker = "【群内点名】Helper\n请核对。"
+        dm = self.receive()
+        self.pump(dm)
+        self.finish(dm, marker)
+        self.assertFalse(self.sent()[-1].get("group"))
+        answers = ("@Helper 请核对。", "示例\n" + marker, "> " + marker,
+                   "```text\n" + marker + "\n```", "`【群内点名】Helper`\n请核对。")
+        for n, text in enumerate(answers, 1):
+            with self.subTest(answer=text):
+                room = self.group_message(n)
+                self.pump(room)
+                self.finish(room, text)
+                reply = self.sent()[-1]
+                self.assertEqual((reply["message"], reply["text"]), ("om_group" + str(n), text))
+        self.assertTrue(all("peerTarget" not in p for p in self.sent()))
+        lookup.assert_not_called()
+
+    def assert_peer_unavailable(self, n, name="Helper"):
+        room = self.group_message(n)
+        self.pump(room)
+        self.finish(room, f"【群内点名】{name}\n请核对。")
+        reply = self.sent()[-1]
+        self.assertTrue(reply["group"])
+        self.assertEqual((reply["chat"], reply["message"]), ("oc_room", "om_group" + str(n)))
+        self.assertNotIn("peerTarget", reply)
+        self.assertNotIn("【群内点名】", reply["text"])
+        self.assertNotIn("cli_", reply["text"])
+        self.assertNotIn("ou_", reply["text"])
+        self.assertIn("请核对。", reply["text"])
+        self.assertRegex(reply["text"], r"(未|无法|不能|失败).*(点名|@|通知)")
+
+    def test_outbound_peer_rejects_missing_self_unbound_and_ambiguous_names(self):
+        self.assert_peer_unavailable(1, "Missing")
+        self.assert_peer_unavailable(2, self.team.get()["members"]["deputy"]["name"])
+        lookup = self.bind_peer()
+        other = self.bind_peer("other", "Helper", "cli_other")
+        self.assert_peer_unavailable(3)
+        t = self.team.get()
+        t["members"]["other"]["name"] = "Other"
+        del t["apps"]["helper"]
+        self.team.save(t)
+        self.assert_peer_unavailable(4)
+        lookup.assert_not_called()
+        other.assert_not_called()
+
+    def test_outbound_peer_rejects_inactive_disconnected_and_revoked_targets(self):
+        from team import group_uid
+
+        lookup = self.bind_peer()
+        for n, state in enumerate((dict(ready=False), dict(ready=True, retired=True)), 1):
+            t = self.team.get()
+            t["members"]["helper"].update(state)
+            self.team.save(t)
+            self.assert_peer_unavailable(n)
+        t = self.team.get()
+        t["members"]["helper"].pop("retired")
+        self.team.save(t)
+        pipe = self.b.pipes.pop("helper")
+        self.assert_peer_unavailable(3)
+        self.b.pipes["helper"] = pipe
+        t = self.team.get()
+        uid = group_uid("helper", t["apps"]["helper"]["version"], "oc_room")
+        t["revoked"].append(uid + ":helper")
+        self.team.save(t)
+        self.assert_peer_unavailable(4)
+        lookup.assert_not_called()
+
+    def test_outbound_peer_requires_valid_identity_for_this_app_and_room(self):
+        lookup = self.bind_peer()
+        identity = lookup.return_value
+        for n, changed in enumerate((dict(appId="cli_else"), dict(chat="oc_else"),
+                                     dict(openId="invalid"), dict(openId=None)), 1):
+            with self.subTest(changed=changed):
+                lookup.return_value = {**identity, **changed}
+                self.assert_peer_unavailable(n)
+        lookup.side_effect = Unknown()
+        self.assert_peer_unavailable(5)
+        self.assertEqual(lookup.call_count, 5)
+
+    def test_outbound_peer_rechecks_binding_after_identity_lookup(self):
+        lookup = self.bind_peer()
+
+        def unbind(*args, **kwargs):
+            t = self.team.get()
+            del t["apps"]["helper"]
+            self.team.save(t)
+            return lookup.return_value
+
+        lookup.side_effect = unbind
+        self.assert_peer_unavailable(1)
+        lookup.assert_called_once()
 
     def test_room_isolation_owner_mentions_never_authorize_management(self):
         from team import teammate_name
@@ -451,7 +620,7 @@ class DispatcherTest(TestCase):
         self.assertNotIn("Private note", note)
         self.assertNotIn("ou_owner", note)
         self.finish(room)
-        self.assertEqual([p["text"] for p in self.sent()], ["收到", "Done"])
+        self.assertEqual([p["text"] for p in self.sent()], ["已读", "Done"])
         for p in self.sent():
             self.assertEqual((p["chat"], p["message"], p["to"]), ("oc_room", "om_group1", "ou_owner"))
             self.assertTrue(p["group"])
@@ -476,7 +645,7 @@ class DispatcherTest(TestCase):
         with self.assertRaises(Rejected):
             sender_context(self.team.s, self.team.get(), c)
         self.assertEqual([(p["to"], p["message"], p["text"]) for p in self.sent()], [
-            ("ou_A", "om_group1", "收到"), ("ou_B", "om_group2", "收到"),
+            ("ou_A", "om_group1", "已读"), ("ou_B", "om_group2", "已读"),
             ("ou_A", "om_group1", "One"), ("ou_B", "om_group2", "Two")])
 
     def with_background(self, rows):
@@ -508,7 +677,7 @@ class DispatcherTest(TestCase):
             self.assertNotIn("Earlier discussion", str(self.d.batch(c["cid"])))
             self.finish(c, "Hello")
             self.assertEqual([(p["message"], p["text"]) for p in self.sent()],
-                             [("om_group1", "收到"), ("om_group1", "Hello")])
+                             [("om_group1", "已读"), ("om_group1", "Hello")])
             self.group_message(2, text="Summarize")
             self.pump(c)
             self.assertIn("Earlier discussion", self.current(c)["items"][0]["content"][0]["text"])
@@ -546,7 +715,7 @@ class DispatcherTest(TestCase):
             self.assertEqual([op for op, _ in self.log if op.startswith("turn/")], ["turn/start", "turn/steer"])
             self.finish(c, "green")
         self.assertEqual([(p["message"], p["text"]) for p in self.sent()],
-                         [("om_group1", "收到"), ("om_group2", "收到"), ("om_group2", "green")])
+                         [("om_group1", "已读"), ("om_group2", "已读"), ("om_group2", "green")])
 
     def test_revoked_group_at_ack_is_not_submitted(self):
         c = self.group_message(1)
@@ -605,7 +774,7 @@ class DispatcherTest(TestCase):
         self.assertEqual(job["text"], "Summarize")
         self.assertNotIn("Discuss orange", str(job))
         self.finish(c, "Answered")
-        self.assertEqual([p["text"] for p in self.sent()], ["收到", "Answered"])
+        self.assertEqual([p["text"] for p in self.sent()], ["已读", "Answered"])
         self.assertNotIn("Discuss orange", str(self.sent()))
         self.assertNotIn("Discuss orange", str(self.d.history(c, owner_view=True)))
         self.assertNotIn("Discuss orange", str(self.d.history_page(c, owner_view=True)))
@@ -785,7 +954,7 @@ class DispatcherTest(TestCase):
         t["apps"]["deputy"]["version"] = "replaced"
         self.team.save(t)
         self.finish(c, "Never sent")
-        self.assertEqual([p["text"] for p in self.sent()], ["收到"])
+        self.assertEqual([p["text"] for p in self.sent()], ["已读"])
         self.binding = t["apps"]["deputy"]
         self.assertNotEqual(self.group_message(2)["thread"], c["thread"])
 
@@ -1256,8 +1425,247 @@ class DispatcherTest(TestCase):
             self.assertEqual(len(self.sent()), before)
             if channel != "desktop":
                 self.finish(owner, "Reviewed")
-        self.assertEqual([i["text"] for i in self.sent()], ["收到", "Reviewed"])
+        self.assertEqual([i["text"] for i in self.sent()], ["已读", "Reviewed"])
         self.assertEqual(len(self.d.batch(target["cid"])), 3)
+
+    def test_async_help_desktop_idle_queue_waits_for_the_exact_receipt(self):
+        src, dst = self.app.owner("deputy"), self.app.owner(self.helper())
+        with patch("messages.settings.desktop", return_value=True):
+            self.request_help(src)
+            self.pump(dst)
+            self.finish(self.help_chat(dst), "Result for desktop")
+            self.d.help.scan()
+            send = self.team.mockapi.send_collaboration = Mock(side_effect=Busy())
+            self.pump(src)
+            [b] = self.d.batch(src["cid"])
+            self.assertEqual(b["status"], "排队")
+            self.assertFalse(self.team.mockapi.read(src)["turns"])
+            self.d.change(b, "排队", helpRetryAt=0)
+            send.side_effect = None
+            send.return_value = ("queue-unique", "已入原队列")
+            self.pump(src)
+            [b] = self.d.batch(src["cid"])
+            self.assertEqual((b["status"], b["queue_id"]), ("核实中", "queue-unique"))
+            self.assertTrue(b["submittedText"].startswith("【协作】"))
+            self.start_dispatcher()
+            self.d.help.scan()
+            self.pump(src, 2)
+            self.assertEqual(send.call_count, 2)
+            self.team.mockapi.threads[src["thread"]]["turns"].append(dict(
+                id="desktop-return", status="inProgress", startedAt=time.time(),
+                items=[dict(type="userMessage", clientId=b["client"],
+                            content=[dict(type="text", text=b["submittedText"])])]))
+            self.finish(src)
+            self.assertEqual(self.team.s.get(b["id"])["status"], "完成")
+            self.assertEqual(send.call_count, 2)
+            self.assertEqual(self.sent(), [])
+
+    def test_async_help_immediate_dispatch_and_final_before_next_scan(self):
+        src, dst = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.d.help.scan()
+        self.d.accept(src, "fast", "Request")
+        self.pump(src)
+        [b] = self.d.batch(src["cid"])
+        self.assertIn("returnTo=" + b["returnTo"], str(self.current(src)["items"]))
+        folder = Path(src["cwd"]) / ".banzi-help"
+        ask = dict(scope=self.d.help.scope(src), task="Review", to="Finch", returnTo=b["returnTo"])
+        (folder / "ask-test_request_01.json").write_text(json.dumps(ask), encoding="utf8")
+        self.finish(src)
+        self.assertEqual(self.team.s.get(b["id"])["status"], "等待协作")
+        self.d.help.scan()
+        self.assertEqual(len(self.d.batch(dst["cid"])), 1)
+        self.pump(dst)
+        self.finish(self.help_chat(dst), "Correct answer")
+        (folder / "reply-test_request_01.json").write_text('{"status":"done","answer":"forged"}', encoding="utf8")
+        self.d.help.scan()
+        self.pump(src)
+        self.assertIn("Correct answer", str(self.current(src)["items"]))
+        self.assertNotIn("forged", str(self.current(src)["items"]))
+
+    def test_async_help_fast_result_and_private_steering_never_mix(self):
+        dst = self.app.owner(self.helper())
+        src = self.receive(88, "Review", who="owner")
+        self.pump(src)
+        [parent] = self.d.batch(src["cid"])
+        self.request_help(src, returnTo=parent["returnTo"])
+        self.pump(dst)
+        self.finish(self.help_chat(dst), "Result")
+        self.finish(src, "Dispatched")
+        self.d.help.scan()
+        self.pump(src)
+        self.assertIn("协作回传", str(self.current(src)["items"]))
+        self.current(src)["items"].append(dict(type="userMessage", clientId="other", content=[]))
+        self.finish(src, "Unrelated private result")
+        self.assertEqual([x["text"] for x in self.sent()], ["已读"])
+        self.assertEqual(self.team.s.get(parent["id"])["status"], "明确失败")
+
+    def test_async_help_releases_sender_and_returns_to_original_dm_once(self):
+        self.team.mockapi.send_collaboration = self.writer.send
+        src = self.receive(31, "Delegate the sample", who="owner")
+        dst = self.app.owner(self.helper())
+        self.pump(src)
+        [parent] = self.d.batch(src["cid"])
+        self.request_help(src, returnTo=self.d.help.return_token(parent))
+        self.pump(dst)
+        self.finish(src, "Handed off")
+        self.assertEqual(self.team.s.get(parent["id"])["status"], "等待协作")
+        self.assertEqual(self.d.batch(src["cid"], states=self.d.IN_FLIGHT), [])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读"])
+
+        self.start_dispatcher()
+        self.d.accept(src, "independent", "New local task")
+        self.pump(src)
+        own = self.current(src)
+        self.assertIn("New local task", str(own["items"]))
+        self.finish(self.help_chat(dst), "Verified sample")
+        self.d.help.scan()
+        self.pump(src, 2)
+        self.assertIs(self.current(src), own)
+        self.assertEqual(len(own["items"]), 1)
+        self.finish(src, "Local task complete")
+        self.d.help.scan()
+        self.assertEqual(self.team.s.get(parent["id"])["status"], "排队")
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.pump(src, 2)
+        note = self.current(src)["items"][0]["content"][0]["text"]
+        self.assertIn("协作回传", note)
+        self.assertIn("Verified sample", note)
+        self.assertNotIn("New local task", note)
+        self.finish(src, "Checked result")
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.pump(src, 2)
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "Checked result"])
+        final = self.sent()[-1]
+        self.assertEqual((final["chat"], final["message"]), ("oc_owner", "om_31"))
+        self.assertEqual(self.team.s.get(parent["id"])["status"], "飞书已接受")
+        self.assertEqual(len(self.team.mockapi.read(src)["turns"]), 3)
+        self.assertNotIn("turn/steer", [op for op, _ in self.log])
+
+    def test_async_help_nested_handoff_waits_for_review_on_each_original_thread(self):
+        self.team.mockapi.send_collaboration = self.writer.send
+        src = self.app.owner("deputy")
+        middle, last = self.app.owner(self.helper()), self.app.owner(self.helper("Wren"))
+        self.d.accept(src, "nested", "Review the sample")
+        self.pump(src)
+        outer = self.request_help(src)
+        self.finish(src, "Delegated to Finch")
+        self.pump(middle)
+        child = self.help_chat(middle)
+        [job] = self.d.batch(middle["cid"])
+        inner = self.request_help(child, name="Wren", tag="nested_request_02",
+                                  returnTo=self.d.help.return_token(job))
+        self.finish(child, "Delegated to Wren")
+        self.d.help.scan()
+        self.assertEqual(outer()["status"], "running")
+        self.assertEqual(self.d.batch(middle["cid"], states=self.d.IN_FLIGHT), [])
+        self.pump(last)
+        self.finish(self.help_chat(last, "nested_request_02"), "Raw result")
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.assertEqual(inner().get("answer"), "Raw result")
+        self.assertEqual(outer()["status"], "running")
+        self.pump(middle)
+        self.assertIn("Raw result", str(self.current(child)["items"]))
+        self.assertEqual(self.team.mockapi.read(middle)["turns"], [])
+        self.finish(child, "Reviewed result")
+        self.d.help.scan()
+        self.assertEqual(outer().get("answer"), "Reviewed result")
+        self.pump(src)
+        self.assertIn("Reviewed result", str(self.current(src)["items"]))
+        self.assertNotIn("Raw result", str(self.current(src)["items"]))
+        self.finish(src, "Complete")
+        self.assertEqual(self.sent(), [])
+        self.assertEqual(len(self.team.mockapi.read(child)["turns"]), 2)
+
+    def test_async_help_rejects_return_token_borrowed_from_another_sender(self):
+        src, other = self.app.owner("deputy"), self.app.owner(self.helper("Wren"))
+        dst = self.app.owner(self.helper())
+        for c in (src, other):
+            self.d.accept(c, "isolated", "Review the sample")
+            self.pump(c)
+        [foreign] = self.d.batch(other["cid"])
+        failed = self.request_help(src, returnTo=self.d.help.return_token(foreign))
+        self.assertEqual(failed()["status"], "failed")
+        self.finish(src)
+        self.finish(other)
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.assertEqual(self.d.batch(dst["cid"]), [])
+        self.assertEqual(self.d.batch(states=self.d.IN_FLIGHT), [])
+
+    def test_async_help_failed_mixed_turn_returns_no_unverified_text(self):
+        self.team.mockapi.send_collaboration = self.writer.send
+        src, dst = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.d.accept(src, "isolation", "Review a sample")
+        self.pump(src)
+        reply = self.request_help(src)
+        self.finish(src, "Delegated")
+        self.pump(dst)
+        child = self.help_chat(dst)
+        self.current(child)["items"].append(dict(type="userMessage", content=[], clientId="foreign"))
+        self.finish(child, "Private mixed answer")
+        self.d.help.scan()
+        self.assertEqual(reply()["status"], "failed")
+        self.pump(src)
+        note = str(self.current(src)["items"])
+        self.assertIn("协作回传", note)
+        self.assertNotIn("Private mixed answer", note)
+        self.finish(src, "Cannot verify the response")
+        self.assertEqual(len(self.d.batch(dst["cid"])), 1)
+
+    def test_async_help_parallel_children_return_together_without_replay(self):
+        self.team.mockapi.send_collaboration = self.writer.send
+        src, dst = self.app.owner("deputy"), self.app.owner(self.helper())
+        self.d.accept(src, "parallel", "Review both samples")
+        self.pump(src)
+        self.request_help(src, task="First sample")
+        self.request_help(src, tag="test_request_02", task="Second sample")
+        self.finish(src, "Both delegated")
+        self.pump(dst, 2)
+        self.finish(self.help_chat(dst, "test_request_02"), "Second answer")
+        self.d.help.scan()
+        self.pump(src)
+        self.assertEqual(len(self.team.mockapi.read(src)["turns"]), 1)
+        self.finish(self.help_chat(dst), "First answer")
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.d.help.scan()
+        self.pump(src, 2)
+        note = str(self.current(src)["items"])
+        self.assertIn("First answer", note)
+        self.assertIn("Second answer", note)
+        self.finish(src)
+        self.d.help.scan()
+        self.pump(src)
+        self.assertEqual(len(self.team.mockapi.read(src)["turns"]), 2)
+        self.assertEqual(len(self.d.batch(dst["cid"])), 2)
+
+    def test_async_help_other_room_speaker_cannot_receive_original_reply(self):
+        self.team.mockapi.send_collaboration = self.writer.send
+        mid = self.helper()
+        room = self.group_message(41, who="A", text="Please delegate")
+        self.pump(room)
+        [parent] = self.d.batch(room["cid"])
+        self.request_help(room, returnTo=self.d.help.return_token(parent))
+        dst = self.team.get()["chats"][room["uid"] + ":" + mid]
+        self.pump(dst)
+        self.finish(room, "Delegated")
+        self.group_message(42, who="B", text="Separate question")
+        self.pump(room)
+        self.finish(room, "Separate answer")
+        self.finish(self.help_chat(dst), "Original sample")
+        self.start_dispatcher()
+        self.d.help.scan()
+        self.pump(room)
+        self.assertIn("Original sample", str(self.current(room)["items"]))
+        self.finish(room, "Original answer")
+        self.assertEqual([(r["to"], r["message"], r["text"]) for r in self.sent()], [
+            ("ou_A", "om_group41", "已读"), ("ou_B", "om_group42", "已读"),
+            ("ou_B", "om_group42", "Separate answer"), ("ou_A", "om_group41", "Original answer")])
+        self.assertTrue(all(r.get("group") and r["chat"] == "oc_room" for r in self.sent()))
+        self.assertEqual(self.sent()[-1]["groupProof"], f"{41:064x}")
 
     def test_guest_collaboration_uses_same_person_even_without_a_target_app(self):
         mid = self.helper()
@@ -1276,9 +1684,9 @@ class DispatcherTest(TestCase):
         self.d.help.scan()
         self.assertEqual(poll(), dict(status="done", answer="Guest result"))
         self.assertEqual(self.team.mockapi.read(self.app.owner(mid))["turns"], [])
-        self.assertEqual([v["text"] for v in self.sent()], ["收到"])
+        self.assertEqual([v["text"] for v in self.sent()], ["已读"])
         self.finish(source, "Verified result")
-        self.assertEqual([v["text"] for v in self.sent()], ["收到", "Verified result"])
+        self.assertEqual([v["text"] for v in self.sent()], ["已读", "Verified result"])
 
     def test_two_helpers_run_while_primary_is_busy_and_only_the_original_gets_corrections(self):
         src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
@@ -1295,6 +1703,11 @@ class DispatcherTest(TestCase):
         two = self.help_chat(dest, "test_request_02")
         self.assertEqual(len({c["thread"] for c in (dest, one, two)}), 3)
         self.assertEqual([self.current(c)["status"] for c in (dest, one, two)], ["inProgress"] * 3)
+        notes = [self.current(c)["items"][0]["content"][0]["text"] for c in (dest, one, two)]
+        self.assertNotIn("scope=help:", notes[0])
+        for note in notes[1:]:
+            self.assertRegex(note, r"scope=help:[a-f0-9]{64}:[a-f0-9]{64}")
+        self.assertNotEqual(notes[1].split("scope=help:")[1][:129], notes[2].split("scope=help:")[1][:129])
         self.start_dispatcher()
         update = self.update_help(src, task="Pause first task.")
         self.pump(dest, 2)
@@ -1331,9 +1744,9 @@ class DispatcherTest(TestCase):
         self.assertEqual(poll(), dict(status="done", answer="For the requesting member"))
         self.assertEqual(self.team.mockapi.read(dest)["turns"], [])
         self.assertEqual(self.team.mockapi.read(self.app.owner(mid))["turns"], [])
-        self.assertEqual([v["text"] for v in self.sent()], ["收到"])
+        self.assertEqual([v["text"] for v in self.sent()], ["已读"])
         self.finish(room, "Approved room response")
-        self.assertEqual([v["text"] for v in self.sent()], ["收到", "Approved room response"])
+        self.assertEqual([v["text"] for v in self.sent()], ["已读", "Approved room response"])
 
     def test_failed_help_creation_never_falls_back_to_primary_or_replays_after_restart(self):
         src, dest = self.app.owner("deputy"), self.app.owner(self.helper())
@@ -1795,7 +2208,7 @@ class DispatcherTest(TestCase):
             resume.assert_called_once()
             self.assertEqual(resume.call_args.args[1:], (c, "recovered", job["client"], original))
             sent.assert_called_once()
-            self.assertEqual([p["text"] for p in self.sent()], ["收到"])
+            self.assertEqual([p["text"] for p in self.sent()], ["已读"])
 
     def test_room_supplements_steer_as_a_batch_but_never_merge_speakers(self):
         c = self.group_message()
@@ -1810,7 +2223,7 @@ class DispatcherTest(TestCase):
                          ["【飞书】second", "【飞书】third"])
         self.finish(c, "reply A")
         self.finish(c, "reply B")
-        self.assertEqual([(r["message"], r["text"]) for r in self.sent() if r["text"] != "收到"],
+        self.assertEqual([(r["message"], r["text"]) for r in self.sent() if r["text"] != "已读"],
                          [("om_group3", "reply A"), ("om_group4", "reply B")])
 
     def test_busy_turn_steers_supplements_in_order_with_one_final_reply(self):
@@ -1836,7 +2249,7 @@ class DispatcherTest(TestCase):
         self.finish(c, "**Latest**")
         rows = self.sent()
         self.assertEqual(
-            [r["text"] for r in rows], ["收到", "收到", "收到", "**Latest**"]
+            [r["text"] for r in rows], ["已读", "已读", "已读", "**Latest**"]
         )
         self.assertEqual([r["message"] for r in rows], ["om_1", "om_2", "om_3", "om_3"])
         self.assertEqual(len(set(r["token"] for r in rows)), 4)
@@ -1857,7 +2270,7 @@ class DispatcherTest(TestCase):
         turn.update(status="completed", completedAt=time.time())
         self.start_dispatcher()
         self.pump(c, 2)
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "收到"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "已读"])
         job = next(j for j in self.d.batch() if j["request"] == "om_2")
         self.assertEqual(job["status"], "明确失败")
 
@@ -1874,7 +2287,7 @@ class DispatcherTest(TestCase):
             self.pump(c)
             relay.assert_not_called()
         self.finish(c, "Current")
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Current"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "Current"])
 
     def test_short_reply_without_phase_or_user_echo_still_delivers(self):
         c = self.receive()
@@ -1883,10 +2296,10 @@ class DispatcherTest(TestCase):
         turn.update(status="completed", completedAt=time.time(),
                     items=[dict(type="agentMessage", text="Short reply")])
         self.pump(c, 2)
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Short reply"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "Short reply"])
 
     def test_lost_ack_and_busy_writer_do_not_duplicate_receipts(self):
-        self.loss = "收到"
+        self.loss = "已读"
         self.writer.error = "busy"
         c = self.receive()
         self.pump(c)
@@ -1895,7 +2308,7 @@ class DispatcherTest(TestCase):
         self.start_dispatcher()
         self.pump(c)
         self.finish(c)
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Done"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "Done"])
 
     def test_lost_start_receipt_reconciles_by_client_even_after_restart(self):
         self.writer.error = "committed"
@@ -1914,7 +2327,7 @@ class DispatcherTest(TestCase):
         self.receive(2, "Follow up")
         self.pump(c, 3)
         self.assertEqual([op for op, _ in self.log], ["send", "turn/start", "send"])
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "收到"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "已读"])
         self.assertEqual([r["message"] for r in self.sent()], ["om_1", "om_2"])
 
     def test_interruption_without_completion_is_pending_then_stops(self):
@@ -1944,7 +2357,7 @@ class DispatcherTest(TestCase):
         self.start_dispatcher()
         self.pump(c)
         self.assertEqual(self.d.s.get(job["id"])["status"], "回执不明")
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Done", "收到"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "Done", "已读"])
 
     def interactive(self, c, method, **fields):
         from native import _TurnFeedback
@@ -2153,7 +2566,7 @@ class DispatcherTest(TestCase):
         self.finish(c, "Juice")
         self.assertEqual(
             [r["text"] for r in self.sent()],
-            ["收到", question["text"], "收到", "Juice"],
+            ["已读", question["text"], "已读", "Juice"],
         )
         history = self.d.history(c, owner_view=True)
         self.assertEqual(
@@ -2208,7 +2621,7 @@ class DispatcherTest(TestCase):
         )
         sent = self.sent()
         self.assertEqual(
-            [row.get("text") for row in sent], ["收到", report, None, None, None]
+            [row.get("text") for row in sent], ["已读", report, None, None, None]
         )
         self.assertEqual(
             [Path(row["file"]) for row in sent[2:]], [output / name for name in names]

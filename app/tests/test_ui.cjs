@@ -42,11 +42,11 @@ const catalog=Array.from({length:64},(_,i)=>{
   const no=String(i+1).padStart(2,'0');
   return {no,kind:i%2?'马':'牛',name:'头像'+no,nameEn:'Portrait '+no,file:'avatars/'+no+'.png'}
 });
-async function fixture({demo=false,bound=true,guests=false,links={},language='zh',history,historyPage,conversations,summary,qr,skills={},skillHints={},avatars=defaultAvatars,models={local:['medium']},memory=new Map(),version,members,autoUpdate}={}) {
+async function fixture({demo=false,bound=true,guests=false,links={},language='zh',history,historyPage,conversations,summary,activity,qr,skills={},skillHints={},avatars=defaultAvatars,models={local:['medium']},memory=new Map(),version,members,autoUpdate}={}) {
   const markup=source('index.html');
   const nodes={'nav':new Node('nav'),'output':new Node('output'),'.verify h2':new Node('h2'),'.verify p':new Node('p')};
   for(const [,id] of markup.matchAll(/\bid="([^"]+)"/g))nodes['#'+id]=new Node('div');
-  for(const key of ['牛马会话','我的牛马','工作摘要']){
+  for(const [,key] of markup.match(/<nav[^>]*>([\s\S]*?)<\/nav>/)[1].matchAll(/data-key>([^<]+)<\/button>/g)){
     const button=new Node('button');button.textContent=key;button.setAttribute('data-key','');nodes.nav.append(button)
   }
   const calls=[],events={},timers=new Map();
@@ -79,6 +79,7 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
         case '/api/view-name':conversations.find(x=>x.key===args.conversation).alias=args.name;return {};
         case '/api/history':return historyPage?historyPage(args,signal):{items:history?history(args):[{mine:true,text:'保存',state:'排队',files:[]}]};
         case '/api/auto-update':return autoUpdate(args);
+        case '/api/activity':return activity(args,signal);
         case '/api/summary':return summary?summary(args):{users:[{name:'班长',key:'owner'}],items:[{date:'2026-01-01',kind:'任务',member:'deputy',text:'保存'}]};
         case '/api/bind':first.feishu=qr;return {};
         case '/api/disconnect':first.feishu={state:'未绑定',bound:false};return {};
@@ -103,7 +104,7 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
     assert.ok(matching.length,'No timer for '+delay);
     for(const [fn] of matching){timers.delete(fn);await fn();await flush()}
   };
-  return {nodes,calls,memory,c,events,rows,tick};
+  return {nodes,calls,memory,c,events,rows,tick,timers};
 }
 
 test('static headings have translations and template data remains literal',async()=>{
@@ -1865,6 +1866,112 @@ test('teammate labels switch language without translating real names or aliases'
   assert.equal(label('班长'),'Owner');
   assert.equal(vm.runInContext("msg('所有人')()",c),'Everyone');
   assert.equal(vm.runInContext("msg('委托人')()",c),'Requested by');
+});
+
+test('activity prioritizes work, links each task to its own thread and localizes elapsed time without reloading',async()=>{
+  const thread=crypto.randomUUID(),next=crypto.randomUUID();
+  const member=(name,...items)=>({id:name,name,role:'Editor',avatar:'07',items});
+  const snapshot={now:5000,rows:[
+    member('Idle'),
+    member('Done',{state:'done',source:'web',thread:'javascript:alert(1)',at:60}),
+    member('Working',{state:'queued',source:'codex',thread:next,at:0},{state:'running',source:'help',thread,at:3930}),
+    member('Check',{state:'checking',source:'other',thread:thread+'?query'}),
+    member('Deliver',{state:'delivering',source:'feishu',thread:''}),
+    member('Failed',{state:'failed',source:'web'}),
+    member('Stopped',{state:'stopped',source:'web'})
+  ]};
+  const {nodes:n,calls,tick}=await fixture({activity:()=>snapshot});
+  const requests=()=>calls.filter(([url])=>url==='/api/activity');
+  await n['#sign'].click();
+  assert.equal(requests().length,0);
+  await n.nav.children[3].click();
+  assert.equal(n['#people'].hidden,true);
+  const work=n['#work'],rows=work.querySelector('.activity-list').children;
+  assert.deepEqual(requests(),[['/api/activity',{}]]);
+  assert.deepEqual(rows.map(x=>x.querySelector('.activity-state').textContent),['工作中','交付中','核实中','排队','未完成','已停止','空闲','空闲']);
+  assert.deepEqual(rows.map(x=>x.querySelector('.activity-member').children[1].textContent),['Working','Deliver','Check','Working','Failed','Stopped','Done','Idle']);
+  assert.equal(rows[0].querySelector('.activity-member').children[0].src,'/avatars/07.png');
+  assert.deepEqual(rows.filter(x=>x.tag==='a').map(x=>x.href),['codex://threads/'+thread,'codex://threads/'+next]);
+  assert.ok(rows.filter(x=>x.tag!=='a').every(x=>x.getAttribute('aria-disabled')==='true'&&!x.href));
+  assert.equal(rows[0].querySelector('.activity-clock').textContent,'已过 17 分钟');
+  assert.equal(rows[6].querySelector('.activity-progress').children.at(-1).textContent,'网页任务已完成');
+  assert.equal(rows[7].querySelector('.activity-progress').children[0].textContent,'暂无任务记录');
+  await n['#language'].click();
+  assert.equal(n.nav.children[3].textContent,'Activity');
+  assert.equal(rows[0].querySelector('.activity-state').textContent,'Working');
+  assert.equal(rows[0].querySelector('.activity-clock').textContent,'17 min elapsed');
+  assert.equal(rows[3].querySelector('.activity-progress').children[0].textContent,'Codex task');
+  snapshot.now+=10;await tick(10000);
+  assert.equal(requests().length,2);
+  assert.equal(work.querySelector('.activity-list').children[0],rows[0]);
+  assert.equal(rows[0].querySelector('.activity-clock').textContent,'18 min elapsed');
+  snapshot.rows=[];await tick(10000);
+  assert.equal(work.querySelector('.empty').textContent,'No agents yet');
+});
+
+test('activity only polls in the foreground, drops stale responses and never overlaps requests',async()=>{
+  const pending=[];
+  const {nodes:n,calls,events,c,timers,tick}=await fixture({
+    activity:(_,signal)=>new Promise((resolve,reject)=>pending.push({resolve,reject,signal}))
+  });
+  await n['#sign'].click();
+  const rosters=()=>calls.filter(([url])=>url==='/api/members').length;
+  const initialRosters=rosters();
+  c.document.hidden=true;
+  await n.nav.children[3].click();
+  assert.equal(pending.length,0);
+  c.document.hidden=false;events.visibilitychange();events.visibilitychange();
+  await n.nav.children[3].click();
+  assert.equal(pending.length,1);
+  c.document.hidden=true;events.visibilitychange();
+  assert.equal(pending[0].signal.aborted,true);
+  c.document.hidden=false;events.visibilitychange();
+  assert.equal(pending.length,2);
+  pending[1].resolve({now:123,rows:[]});await flush();
+  pending[0].reject(Error('old response'));await flush();
+  assert.equal(n['#work'].querySelector('.empty').textContent,'暂无成员');
+  assert.match(n['#work'].querySelector('.activity-note').textContent,/仅显示班子/);
+  events.visibilitychange();await tick(10000);
+  assert.equal(pending.length,3);
+  pending[2].reject(Error('offline'));await flush();
+  assert.match(n['#work'].querySelector('.activity-note').textContent,/重试/);
+  await tick(10000);assert.equal(pending.length,4);
+  await n.nav.children[2].click();
+  assert.equal(pending[3].signal.aborted,true);
+  pending[3].reject(Error('left page'));await flush();
+  assert.ok(![...timers.values()].includes(10000));
+  assert.ok(n['#work'].querySelector('.summary-panel'));
+  assert.equal(n.output.textContent,'');
+  assert.equal(rosters(),initialRosters);
+});
+
+test('a hung activity request times out, and losing access removes previous rows and stops polling',async()=>{
+  let count=0;
+  const {nodes:n,tick,timers}=await fixture({activity:(_,signal)=>{
+    if(++count===1)return new Promise((_,reject)=>signal.addEventListener('abort',()=>reject(Error('timeout'))));
+    if(count===2)return {now:10000,rows:[{name:'A',avatar:'01',role:'Editor',items:[{state:'running',at:6400,source:'web'}]}]};
+    throw Object.assign(Error('Access denied'),{status:403});
+  }});
+  await n['#sign'].click();await n.nav.children[3].click();
+  await tick(15000);
+  assert.match(n['#work'].querySelector('.activity-note').textContent,/重试/);
+  await tick(10000);
+  assert.equal(n['#work'].querySelector('.activity-clock').textContent,'已过 1 小时 0 分钟');
+  await tick(10000);
+  assert.equal(n['#work'].querySelector('.activity-list').children.length,0);
+  assert.equal(n['#work'].querySelector('.activity-note').textContent,'Access denied');
+  assert.ok(![...timers.values()].includes(10000));
+});
+
+test('demo and management have no activity entry or activity requests',async()=>{
+  for(const options of [{demo:true},{members:()=>({role:'management'})}]){
+    const {nodes:n,calls}=await fixture(options);
+    await n['#sign'].click();
+    assert.equal(n.nav.children[3].hidden,true);
+    await n.nav.children[3].click();
+    assert.ok(!n['#work'].querySelector('.activity-panel'));
+    assert.ok(!calls.some(([url])=>url==='/api/activity'));
+  }
 });
 
 const logRows=count=>Array.from({length:count},(_,i)=>({

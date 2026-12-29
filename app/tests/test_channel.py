@@ -285,7 +285,7 @@ class ChannelTest(TestCase):
             if call.args == ("send",)
         ]
         self.assertEqual(len(sent), 2)
-        self.assertEqual(sent[0]["text"], "收到")
+        self.assertEqual(sent[0]["text"], "已读")
         self.assertNotEqual(sent[0]["token"], sent[1]["token"])
         for msg in sent:
             self.assertEqual(

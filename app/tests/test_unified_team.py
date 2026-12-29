@@ -758,6 +758,12 @@ class Upgrade(TestCase):
         self.assertEqual(set(update), {"scope", "to", "task", "followUpTo"})
         self.assertEqual(guide.count('"followUpTo"'), 1)
         locale = 0 if lang == "zh" else 1
+        self.assertIn("returnTo", team.HELP_REQUEST[locale])
+        self.assertEqual(guide.count(team.HELP_REPLY[locale]), 1)
+        self.assertIn("不轮询" if lang == "zh" else "Do not poll", team.HELP_REPLY[locale])
+        self.assertIn("回传原对话" if lang == "zh" else "returns the result to the original chat",
+                      team.HELP_REPLY[locale])
+        self.assertNotIn(team.LEGACY_HELP_REPLY[locale], guide.splitlines())
         self.assertEqual(guide.count(team.HELP_PARALLEL[locale]), 1)
         self.assertIn("逐单补充" if lang == "zh" else "one update per request", guide)
         self.assertIn("禁止另发普通单" if lang == "zh" else "Never send a change as a separate task", guide)
@@ -1341,7 +1347,8 @@ class Upgrade(TestCase):
                 suffix = ([team.LEGACY_OWNER_STEER[i], team.LEGACY_OWNER_FALLBACK[i], contact] if owner_chat else []) + [
                     "My footer", f"> {team.HELP_DIRECTORY[i]}", "",
                 ]
-                path.write_bytes("\r\n".join([*prefix, *suffix]).encode())
+                old = [*prefix[:-3], team.LEGACY_HELP_REQUEST[i], prefix[-2], team.LEGACY_HELP_REPLY[i]]
+                path.write_bytes("\r\n".join([*old, *suffix]).encode())
                 if not owner_chat:
                     prefix[1:3] = [*team._ego_lines(t["members"][mid], chat["uid"], i),
                                    team.GUEST_SCOPE[i], team.OWNER_POLICY[i]]
@@ -1360,6 +1367,21 @@ class Upgrade(TestCase):
             for path, contents in expected.items():
                 self.assertEqual(path.read_bytes(), contents)
         self.assertEqual(self.t.get(), t)
+
+    def test_async_help_upgrade_replaces_only_managed_lines_once(self):
+        _, owner = self.existing()
+        path = Path(owner["cwd"]) / "AGENTS.md"
+        for i in (0, 1):
+            current = team.TEAM_HELP[i]
+            old = current.replace(team.HELP_REQUEST[i], team.LEGACY_HELP_REQUEST[i])
+            old = old.replace(team.HELP_REPLY[i], team.LEGACY_HELP_REPLY[i])
+            old = old.replace(team.HELP_FOLLOW_UP[i], team.LEGACY_HELP_FOLLOW_UP[i])
+            note = "\n> " + team.LEGACY_HELP_REPLY[i] + "\n"
+            path.write_text(old + note, "utf8")
+            self.t.refresh_collaboration()
+            self.assertEqual(path.read_text("utf8"), current + note)
+            with patch.object(team._ProfileFiles, "replace", side_effect=AssertionError("rewritten")):
+                self.t.refresh_collaboration()
 
     def test_management_uses_current_space_including_zero_without_changing_saved_grants(self):
         before, _ = self.existing()

@@ -188,7 +188,7 @@ class Dialogs(TestCase):
         (child,) = self.children(c)
         self.assertNotEqual(child["thread"], c["thread"])
         self.assertEqual(child["cwd"], c["cwd"])
-        self.assertEqual([s["text"] for s in self.sent()], ["收到", "收到"])
+        self.assertEqual([s["text"] for s in self.sent()], ["已读", "已读"])
         self.finish(child, "订阅已核对")
         self.assertEqual(self.current(c)["status"], "inProgress")
         self.assertEqual(self.sent()[-1]["message"], "om_2")
@@ -244,7 +244,7 @@ class Dialogs(TestCase):
         self.assertFalse(self.children(c))
         self.assertEqual(self.log[-1][0], "turn/steer")
         self.finish(c, "表格")
-        self.assertEqual([r["text"] for r in self.sent()], ["收到", "收到", "表格"])
+        self.assertEqual([r["text"] for r in self.sent()], ["已读", "已读", "表格"])
 
     def assert_keeps_thread(self, c, request, who="A"):
         with patch("banzi_inference.infer", side_effect=AssertionError):
@@ -252,7 +252,7 @@ class Dialogs(TestCase):
         self.assertFalse(self.children(c))
         self.assertIn(request, self.current(c)["items"][-1]["content"][-1]["text"])
         self.assertEqual(self.log[-1][1]["threadId"], c["thread"])
-        self.assertEqual(self.sent()[-1]["text"], "收到")
+        self.assertEqual(self.sent()[-1]["text"], "已读")
         self.assertNotIn("recent", dialogs._data(self.team, c)[""])
         self.assertNotIn("documents", dialogs._data(self.team, c)[""])
 
@@ -391,7 +391,7 @@ class Dialogs(TestCase):
         self.assertIn(
             "按地区拆开", self.current(child)["items"][-1]["content"][0]["text"]
         )
-        self.assertEqual([r["text"] for r in self.sent()], ["收到"] * 3)
+        self.assertEqual([r["text"] for r in self.sent()], ["已读"] * 3)
         self.assertEqual(self.log[-1][0], "turn/steer")
 
     def test_old_clarification_cannot_replay_or_redirect_numeric_reply(self):
@@ -551,7 +551,7 @@ class Dialogs(TestCase):
         t["revoked"].append(c["cid"])
         self.team.save(t)
         self.finish(child, "不要投递")
-        self.assertTrue(all(s["text"] == "收到" for s in self.sent()))
+        self.assertTrue(all(s["text"] == "已读" for s in self.sent()))
         self.assertEqual({j["status"] for j in self.d.batch(c["cid"])}, {"已停止"})
 
     def test_stale_parent_cannot_adopt_old_thread(self):
@@ -585,7 +585,7 @@ class Dialogs(TestCase):
         before = len(self.log)
         self.send(3, "发布第二份草稿")
         self.assertEqual(len(self.log), before)
-        self.assertEqual(self.sent()[-1]["text"], "收到")
+        self.assertEqual(self.sent()[-1]["text"], "已读")
         self.assertEqual(len(self.current(c)["items"]), 1)
         self.assertEqual(len(self.current(child)["items"]), 2)
         self.finish(child, "处理完成")

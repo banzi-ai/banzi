@@ -114,7 +114,7 @@ class CommunicationUpdate(TestCase):
         self.assertEqual(
             [op for op, _ in self.case.log], ["send", "turn/start", "send"]
         )
-        self.assertEqual([p["text"] for p in self.case.sent()], ["收到", "Done"])
+        self.assertEqual([p["text"] for p in self.case.sent()], ["已读", "Done"])
         self.assertIn(("old", "ack", "om_group1"), self.history)
         self.assertIn(("new", "send", "om_group1"), self.history)
         self.assertEqual(len(self.case.d.batch()), 1)
@@ -187,7 +187,7 @@ class CommunicationUpdate(TestCase):
         self.case.pump(c)
         (row,) = self.case.d.batch()
         self.assertEqual(row["status"], "回执不明")
-        self.assertEqual([p["text"] for p in self.case.sent()], ["收到", "Done"])
+        self.assertEqual([p["text"] for p in self.case.sent()], ["已读", "Done"])
 
     def test_protocol_mismatch_or_foreign_transport_fails_closed(self):
         with self.assertRaises(ValueError):

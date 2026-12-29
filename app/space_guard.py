@@ -1,4 +1,4 @@
-"""One-shot checks for existing Ego bindings. No browser launch, claim or navigation."""
+"""Verify fixed Ego bindings and manage dedicated, service-created help spaces."""
 
 from contextlib import contextmanager
 from hashlib import sha256
@@ -19,6 +19,7 @@ import settings  # noqa: E402 - isolated CLI needs the installed directory first
 
 HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HEX = re.compile("[0-9a-f]{64}")
+HELP_ACTIVE = "ego:temporary:v1"
 PERSONAL = re.compile(r"[^\x00-\x1f\x7f]{1,50} · [0-9a-f]{6}")
 COMMUNITY = re.compile(r"Banzi · [^\x00-\x1f\x7f]{1,50} · [0-9a-f]{12}")
 
@@ -230,14 +231,11 @@ def instance(store):
     return key, digest([key, pid, started]), exe, started
 
 
-def probe(cli, name, expected=None):
-    request = dict(name=name)
-    if expected is not None:
-        require(HEX.fullmatch(expected))
-        request["expected"] = expected
+def _invoke(cli, request, *, closing=False):
+    prefix = b"BANZI_HELP_CLOSE=" if closing else b"BANZI_CHECK="
     script = file_ok(BASE / "space_guard.mjs")
     source = (
-        "globalThis.banziSpaceCheck="
+        ("globalThis.banziHelpClose=" if closing else "globalThis.banziSpaceCheck=")
         + json.dumps(request, ensure_ascii=True)
         + ";await import("
         + json.dumps(script.as_uri())
@@ -251,12 +249,20 @@ def probe(cli, name, expected=None):
         creationflags=HIDDEN,
     )
     lines = [
-        line.removeprefix(b"BANZI_CHECK=")
+        line.removeprefix(prefix)
         for line in (proc.stdout + b"\n" + proc.stderr).splitlines()
-        if line.startswith(b"BANZI_CHECK=")
+        if line.startswith(prefix)
     ]
     require(proc.returncode == 0 and len(lines) == 1 and len(lines[0]) <= 256)
-    row = json.loads(lines[0])
+    return json.loads(lines[0])
+
+
+def probe(cli, name, expected=None):
+    request = dict(name=name)
+    if expected is not None:
+        require(HEX.fullmatch(expected))
+        request["expected"] = expected
+    row = _invoke(cli, request)
     if expected is not None and row == {"error": "not_started"}:
         raise NoCreation()
     require(
@@ -347,9 +353,38 @@ def chat_slot(mid, uid):
     return "ego:chat:v1:" + digest([mid, uid])
 
 
+def help_name(token):
+    require(HEX.fullmatch(token))
+    return f"Banzi · Help-{token[:16]} · {token[16:28]}"
+
+
+def _unregistered(store, name):
+    suffix = name.rsplit(" · ", 1)[1]
+    for member in store.get("team")["members"].values():
+        require(not str(member.get("spaceName", "")).casefold().endswith(" · " + suffix))
+
+
+def close_help(store, token, receipt, authorize, stop):
+    """Consume one creation receipt before calling Ego. Never replay a lost finish."""
+    require(not os.environ.get("BANZI_TEST_CODEX_OFFLINE"))
+    name = help_name(token)
+    with exclusive(root() / ".private"):
+        active = store.get(HELP_ACTIVE) or {}
+        require(active.get(token) == receipt and type(receipt["id"]) is int)
+        require(not stop.is_set() and authorize())
+        live = instance(store)
+        require(receipt["instance"] == digest(live[:2]))
+        _unregistered(store, name)
+        require(not stop.is_set() and authorize())
+        store.put(HELP_ACTIVE, {k: v for k, v in active.items() if k != token})
+        result = _invoke(live[2], dict(name=name, id=receipt["id"]), closing=True)
+        require(result["state"] in ("closed", "absent", "busy", "retained", "unverified"))
+        return result["state"]
+
+
 def ensure_space(
     store, mid, *, authorize, expected_name=None, stop=None, enroll_only=False, uid="owner",
-    chat_binding=None, expected_live=None,
+    chat_binding=None, expected_live=None, temporary=None,
 ):
     """Accept identity from the current roster, never a caller-supplied name or ID."""
     require(not os.environ.get("BANZI_TEST_CODEX_OFFLINE"))
@@ -359,14 +394,23 @@ def ensure_space(
         def check():
             require(stop is None or not stop.is_set())
             require(callable(authorize) and authorize() is not False)
+            if temporary:
+                _unregistered(store, help_name(temporary[1]))
             return _target(store, mid, uid)
 
         initial = check()
         name, (registered, _), _thread = initial
+        if temporary:
+            rid, token = temporary
+            require(re.fullmatch(r"msg:[a-f0-9]{64}", rid) and not chat_binding and not enroll_only)
+            name = help_name(token)
         require(expected_name is None or name == expected_name)
         live = instance(store)
         require(expected_live is None or live == expected_live)
         key, _, cli, started = live
+        if temporary:
+            active = store.get(HELP_ACTIVE) or {}
+            receipt = dict(job=rid, instance=digest(live[:2]))
         pin = private / "ego-instance.v1"
         pending = private / ("ego-pending-" + digest([mid, name]))
 
@@ -389,7 +433,7 @@ def ensure_space(
                 require(file_ok(pin).read_text("ascii") == key)
 
         if not settings.desktop():
-            if not pin.exists() and uid != "owner":
+            if not pin.exists() and (uid != "owner" or temporary):
                 # Only a live, registered member binding can enroll a legacy
                 # installation. A derived name cannot vouch for the instance.
                 require(probe(cli, registered)["state"] == "present")
@@ -399,6 +443,8 @@ def ensure_space(
                 pinned()
         first = probe(cli, name)
         if first["state"] == "present":
+            if temporary:
+                require(active.get(token) == dict(receipt, id=first["id"]))
             verify()
             if not settings.desktop() and not pin.exists():
                 # An upgrade may learn its original installation only from a
@@ -410,6 +456,8 @@ def ensure_space(
                 file_ok(pending).unlink()
             return confirmed(first)
         require(not enroll_only and first["state"] == "missing")
+        if temporary:
+            require(token not in active)
         pinned()
         # The restart worker and on-demand callers share one lock. Never
         # repeat a creation whose reply was lost in the other entry point.
@@ -435,6 +483,11 @@ def ensure_space(
             after["state"] == "present" and after["fingerprint"] != first["fingerprint"]
         )
         require(probe(cli, name) == after)
+        if temporary:
+            # Persist proof before the last job check. The request may finish
+            # during creation, in which case only its cleanup remains eligible.
+            require(instance(store) == live)
+            store.put(HELP_ACTIVE, {**active, token: dict(receipt, id=after["id"])})
         verify()
         file_ok(pending).unlink()
         return confirmed(after)

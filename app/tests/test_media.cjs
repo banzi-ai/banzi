@@ -303,7 +303,7 @@ test('external DM allows the matching reply, never a blind send or a different D
  const record={message_id:'om_source',chat_id:'oc_one',sender:{sender_type:'user',id_type:'open_id',id:'ou_guest'},
   create_time:'321',deleted:false,updated:false};
  const f=await setup(t,{visible:()=>false,black:false,detail:async()=>({code:0,data:{items:[record]}})});
- const reply={at:321,to:'ou_guest',text:'收到'};
+ const reply={at:321,to:'ou_guest',text:'已读'};
  for(const changed of [{message:null},{to:'ou_other'},{chat:'oc_other'},{at:320}]){
   await assert.rejects(f.send(null,{...reply,...changed}));
  }
@@ -341,7 +341,7 @@ test('a verified image survives a metadata-only update at intake, dispatch, ACK 
    assert.equal(access.ok,true);
    assert.equal(!!access.direct,who==='ou_guest');
   }
-  for(const text of ['收到','done']){
+  for(const text of ['已读','done']){
    const ack=await f.send(null,{...row,cmd:'send',to:who,text});
    assert.equal(ack.state,'飞书已接受');
   }
@@ -372,7 +372,7 @@ test('updated original files, videos and rich posts bind every resource, name an
   for(const replacement of changes){
    row.body.content=JSON.stringify(replacement);
    assert.deepEqual(await f.run({...dm}),{ok:null,mediaIssue:'changed'});
-   assert.deepEqual(await f.send(null,{...dm,cmd:'send',to:dm.from,text:'收到'}),{state:'已停止',mediaIssue:'changed'});
+   assert.deepEqual(await f.send(null,{...dm,cmd:'send',to:dm.from,text:'已读'}),{state:'已停止',mediaIssue:'changed'});
   }
   assert.equal(f.sent.length,0);
  }

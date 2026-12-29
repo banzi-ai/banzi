@@ -5,6 +5,7 @@ name or URL in a request. The same binding guard serves startup and guests.
 """
 
 import json
+import logging
 import os
 import re
 import time
@@ -15,6 +16,7 @@ from space_guard import require
 from team import connector_context, connector_member, group_origin, key, recipient_id, request_slot
 
 REQUEST = re.compile(r"space-request-([A-Za-z0-9_-]{12,48})\.json")
+TEMPORARY = re.compile(r"help:([0-9a-f]{64}):([0-9a-f]{64})")
 MAX_AGE = 120
 MAX_IO_ATTEMPTS = 4
 
@@ -86,6 +88,7 @@ class Inbox:
         self.gate = gate
         self.seen = {}
         self.folders = {}
+        self.cleanup_deferred = {}
         self.refresh_at = 0
 
     def _folder(self, chat):
@@ -98,7 +101,17 @@ class Inbox:
         roster = self.team.s.get("team")
         chat = roster["chats"][cid]
         require(Collaboration.enabled(roster, chat) and chat["cid"] == cid)
-        require(self._folder(chat) == path.parent and Collaboration.scope(chat) == scope)
+        require(self._folder(chat) == path.parent)
+        temporary = TEMPORARY.fullmatch(scope)
+        if temporary:
+            help_id = "msg:" + temporary[1]
+            child = self.team.s.get(help_id)
+            require(child and child.get("id") == help_id and child.get("cid") == cid
+                    and child.get("status") in Collaboration.ACTIVE and child.get("client")
+                    and Collaboration.space_scope(child) == scope
+                    and Collaboration.valid_request(self.team, roster, child))
+        else:
+            require(Collaboration.scope(chat) == scope)
         require(_stamp(guard.file_ok(path)) == stamp)
         uid, mid = chat["uid"], chat["member"]
         if uid == "owner":
@@ -113,6 +126,11 @@ class Inbox:
             # Validate the running mention (or its verified collaboration).
             # Old mail may not attach itself to a later speaker's request.
             rid = store.get(request_slot(source))
+            if temporary and source != chat:
+                ref = child["help"]
+                require(rid and ref.get("sourceTurn") == rid and ref["source"] == source["cid"]
+                        and ref.get("targetVersion") == roster["apps"][mid]["version"]
+                        and (store.get("group-assist:" + cid) or {}).get(help_id) == rid)
             # A direct Codex turn in this room has no running Feishu sender.
             # It can recover only the room itself, never a helper's space.
             if source == chat and rid is None:
@@ -141,6 +159,8 @@ class Inbox:
         require(request["id"] == tag)
         identity = self._verify(cid, path, stamp, scope)
         mid, uid, binding, _ = identity
+        match = TEMPORARY.fullmatch(scope)
+        temporary = ("msg:" + match[1], match[2]) if match else None
 
         def authorize():
             require(self._verify(cid, path, stamp, scope) == identity)
@@ -148,7 +168,10 @@ class Inbox:
 
         def reply(status):
             authorize()
-            Collaboration.publish(folder, result.name, dict(id=tag, status=status))
+            data = dict(id=tag, status=status)
+            if temporary and status == "ready":
+                data["name"] = guard.help_name(temporary[1])
+            Collaboration.publish(folder, result.name, data)
 
         # Retain an opaque admission marker across restarts. An interrupted
         # request must not be run again, even if its visible receipt is lost.
@@ -173,7 +196,8 @@ class Inbox:
         authorize()
         guard.record(marker, "1")
         try:
-            name = guard.conversation_space(self.team.s.get("team")["members"][mid], uid)
+            name = (guard.help_name(temporary[1]) if temporary else
+                    guard.conversation_space(self.team.s.get("team")["members"][mid], uid))
         except Exception:
             reply("failed")
             return
@@ -181,7 +205,7 @@ class Inbox:
         try:
             guard.ensure_space(
                 self.team.s, mid, uid=uid, authorize=authorize, expected_name=name, stop=self.stop,
-                chat_binding=binding,
+                **(dict(temporary=temporary) if temporary else dict(chat_binding=binding)),
             )
         except Exception:
             pending = private / ("ego-pending-" + guard.digest([mid, name]))
@@ -213,6 +237,40 @@ class Inbox:
             if self.gate is not None:
                 self.gate.leave()
 
+    def _finished(self, token, receipt):
+        rid = receipt["job"]
+        job = self.team.s.get(rid)
+        return bool(job and job.get("status") in ("完成", "明确失败")
+                    and job.get("id") == rid and rid.startswith("msg:")
+                    and Collaboration.space_scope(job) == "help:" + rid[4:] + ":" + token
+                    and Collaboration.valid_request(self.team, self.team.s.get("team"), job))
+
+    def _cleanup(self):
+        # Only this service's creation receipts can trigger a close. A helper
+        # waiting on nested work or a follow-up still owns its original space.
+        for token, receipt in (self.team.s.get(guard.HELP_ACTIVE) or {}).items():
+            if self.stop.is_set():
+                return
+            if self.cleanup_deferred.get(token, 0) > time.monotonic():
+                continue
+            try:
+                if not self._finished(token, receipt):
+                    continue
+                if self.gate is not None and not self.gate.enter():
+                    return
+                try:
+                    state = guard.close_help(self.team.s, token, receipt,
+                                             lambda: self._finished(token, receipt), self.stop)
+                    self.cleanup_deferred.pop(token, None)
+                    if state not in ("closed", "absent"):
+                        logging.warning("Ego help space retained (%s)", state)
+                finally:
+                    if self.gate is not None:
+                        self.gate.leave()
+            except Exception:
+                self.cleanup_deferred[token] = time.monotonic() + 300
+                logging.warning("Ego help space cleanup unverified")
+
     def scan(self):
         # Cache only where to look for mail. Read identity and permissions
         # afresh at admission, before creation and before returning a receipt.
@@ -240,6 +298,7 @@ class Inbox:
                         continue
             except (OSError, RuntimeError):
                 continue
+        self._cleanup()
 
 
 def serve(team, stop, gate=None):

@@ -80,7 +80,7 @@ class TaskHandoff(TestCase):
         self.finish(b, "New answer")
         self.pump(a)
         self.assertEqual([p["text"] for p in self.sent()],
-                         ["收到", "收到", "Old answer", "New answer"])
+                         ["已读", "已读", "Old answer", "New answer"])
         self.assertEqual(self.d._task_units, {})
         self.assertIsNone(native._task_connection.get())
         self.receive(3)
@@ -97,7 +97,7 @@ class TaskHandoff(TestCase):
         self.assertIs(self.d._task_units[self.job(c)], new)
         self.finish(c, "Second")
         self.assertEqual([(p["to"], p["text"]) for p in self.sent()], [
-            ("ou_A", "收到"), ("ou_B", "收到"), ("ou_A", "First"), ("ou_B", "Second"),
+            ("ou_A", "已读"), ("ou_B", "已读"), ("ou_A", "First"), ("ou_B", "Second"),
         ])
 
     def test_lost_start_receipt_survives_an_update_without_resubmission(self):
@@ -111,7 +111,7 @@ class TaskHandoff(TestCase):
         self.assertIs(self.d._task_units[self.job(c)], self.old)
         self.finish(c)
         self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
-        self.assertEqual([p["text"] for p in self.sent()], ["收到", "Done"])
+        self.assertEqual([p["text"] for p in self.sent()], ["已读", "Done"])
 
     def test_busy_does_not_pin_an_unsubmitted_job(self):
         c = self.receive(1)
@@ -122,7 +122,7 @@ class TaskHandoff(TestCase):
         self.pump(c)
         self.assertIs(self.d._task_units[self.job(c)], new)
         self.finish(c)
-        self.assertEqual([p["text"] for p in self.sent()], ["收到", "Done"])
+        self.assertEqual([p["text"] for p in self.sent()], ["已读", "Done"])
 
     def test_update_during_payload_preparation_leaves_new_work_queued(self):
         c = self.receive(1)
@@ -140,7 +140,7 @@ class TaskHandoff(TestCase):
         self.pump(c)
         self.assertIs(self.d._task_units[self.job(c)], self.units.current.tasks)
         self.finish(c)
-        self.assertEqual([p["text"] for p in self.sent()], ["收到", "Done"])
+        self.assertEqual([p["text"] for p in self.sent()], ["已读", "Done"])
 
     def test_update_during_a_delivery_cannot_create_a_second_writer(self):
         c = self.receive(1)
@@ -170,7 +170,7 @@ class TaskHandoff(TestCase):
                 thread.join(10)
             self.assertFalse(thread.is_alive())
         self.pump(c)
-        self.assertEqual([p["text"] for p in self.sent()], ["收到", "Done"])
+        self.assertEqual([p["text"] for p in self.sent()], ["已读", "Done"])
         self.assertEqual(self.d.batch(c["cid"])[0]["status"], "飞书已接受")
 
     def test_correction_goes_to_old_collaboration_then_new_request_switches(self):
@@ -234,7 +234,7 @@ class TaskHandoff(TestCase):
         self.assertEqual(self.d._task_units, {})
         self.units.current = SimpleNamespace(tasks=self.old)
         self.finish(c, "Must not be delivered")
-        self.assertEqual([p["text"] for p in self.sent()], ["收到"])
+        self.assertEqual([p["text"] for p in self.sent()], ["已读"])
         self.assertEqual(self.d.batch(c["cid"])[0]["status"], "已停止")
 
     def test_wrong_queue_is_not_a_valid_candidate(self):

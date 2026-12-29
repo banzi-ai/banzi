@@ -117,7 +117,65 @@ export async function probe(req, api) {
   return {fingerprint,...rows[0]};
 }
 
-if (Object.hasOwn(globalThis,'banziSpaceCheck')) {
+// The service passes only a completed request's verified creation receipt
+// on the same browser instance. Never discover candidates by listing a prefix.
+export async function closeHelpSpace(req, api) {
+  try {
+    check(req && Object.keys(req).length === 2 && Object.hasOwn(req,'name') && Object.hasOwn(req,'id'));
+    const {name,id} = req;
+    check(typeof name === 'string' && /^Banzi · Help-[0-9a-f]{16} · [0-9a-f]{12}$/u.test(name));
+    check(Number.isSafeInteger(id) && id >= 0);
+    const target = binding(name);
+    const lookup = async () => {
+      const all = await api.listTaskSpaces();
+      const {byId,rows:[match]} = inspect(all,[target]);
+      if (match.state === 'missing' && !byId.has(id)) return null;
+      check(match.state === 'present' && match.id === id &&
+        !all.some(row => row.id !== id && canonical(row.name) === canonical(name)));
+      return all.find(row => row.id === id);
+    };
+    const before = await lookup();
+    if (!before) return {state:'absent'};
+    if (before.ownership !== 'user') return {state:'busy'};
+    const task = await api.claimTaskSpace(id);
+    let keep = 'all', handedOff = false;
+    try {
+      check(task.name === name && task.spaceId === id);
+      if (task.ownership !== 'agent') return {state:'busy'};
+      const tabs = await task.tabs();
+      // Ego marks user pages as "unknown". Keep the entire space if even
+      // one tab has uncertain provenance, including a user-added page.
+      if (!Array.isArray(tabs) || !tabs.length || tabs.some(tab =>
+          typeof tab?.openedBy !== 'string' || !tab.openedBy.trim() ||
+          tab.openedBy === 'unknown' || tab.openedBy === 'user' ||
+          tab.page?.openedBy === 'unknown')) return {state:'retained'};
+      const current = await lookup();
+      if (current?.ownership !== 'agent' || task.ownership !== 'agent') {
+        handedOff = true;
+        return {state:'busy'};
+      }
+      check(task.name === name && task.spaceId === id);
+      keep = [];
+    } finally {
+      // A handoff is not ours to finish. Never take over, force-close a
+      // page or retry a finish whose outcome is unknown.
+      if (!handedOff && task.ownership === 'agent') await task.finish({keep});
+    }
+    return {state:(await lookup()) ? 'retained' : 'closed'};
+  } catch {
+    return {state:'unverified'};
+  }
+}
+
+if (Object.hasOwn(globalThis,'banziHelpClose')) {
+  const result = Object.hasOwn(globalThis,'banziSpaceCheck') || Object.hasOwn(globalThis,'banziRecovery')
+    ? {state:'unverified'}
+    : await closeHelpSpace(globalThis.banziHelpClose, {
+        listTaskSpaces: () => listTaskSpaces(),
+        claimTaskSpace: id => claimTaskSpace(id)
+      });
+  console.log('BANZI_HELP_CLOSE='+JSON.stringify(result));
+} else if (Object.hasOwn(globalThis,'banziSpaceCheck')) {
   let result, attempted=false;
   try {
     result = await probe(globalThis.banziSpaceCheck, {

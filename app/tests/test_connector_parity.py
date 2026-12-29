@@ -17,6 +17,7 @@ import messages
 import native
 import settings
 import space_guard
+import space_service
 import team
 import update_source
 
@@ -441,6 +442,27 @@ class ConnectorParity(unittest.TestCase):
         self.assertIsNone(t.s.get("readgrant:" + profile))
         self.assertNotIn("mcp_servers", t.client(dest)._connect().config(member, dest)["config"])
 
+    def test_group_help_space_requires_exact_child_and_live_parent(self):
+        t, _ = self._clean_install()
+        source, dest, parent, job, *_ = self._prepare_group_help(t)
+        scope = messages.Collaboration.space_scope(job)
+        self.assertIn(scope, job["submittedText"])
+        folder = Path(dest["cwd"]) / ".banzi-help"
+        folder.mkdir(exist_ok=True)
+        path = folder / "space-request-sample_012345.json"
+        path.write_text(json.dumps(dict(scope=scope, id="sample_012345")), encoding="utf8")
+        inbox = space_service.Inbox(t, SimpleNamespace(is_set=lambda: False))
+        stamp = space_service._stamp(path)
+        args = (dest["cid"], path, stamp, scope)
+        self.assertEqual(inbox._verify(*args)[:2], (dest["member"], dest["uid"]))
+        t.s.put("group-assist:" + dest["cid"], {job["id"]: "wrong"})
+        with self.assertRaises(RuntimeError):
+            inbox._verify(*args)
+        t.s.put("group-assist:" + dest["cid"], {job["id"]: parent["id"]})
+        t.s.put(team.request_slot(source), "another")
+        with self.assertRaises(RuntimeError):
+            inbox._verify(*args)
+
     def _idle_reader(self, api, c):
         replies = {
             "thread/read": dict(thread=dict(id=c["thread"], cwd=c["cwd"], updatedAt=10,
@@ -697,8 +719,8 @@ class ConnectorParity(unittest.TestCase):
                     self.assertEqual({j["status"] for j in d.batch(cid)}, {"完成", "飞书已接受"})
 
         self.assertEqual(sent, [
-            ("oc_direct", "om_post1", "收到"), ("oc_direct", "om_post3", "收到"),
+            ("oc_direct", "om_post1", "已读"), ("oc_direct", "om_post3", "已读"),
             ("oc_direct", "om_post3", "Answer direct"),
-            ("oc_room", "om_post2", "收到"), ("oc_room", "om_post4", "收到"),
+            ("oc_room", "om_post2", "已读"), ("oc_room", "om_post4", "已读"),
             ("oc_room", "om_post4", "Answer room"),
         ])

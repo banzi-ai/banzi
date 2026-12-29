@@ -19,7 +19,7 @@ from messages import preview_avatar, ticket
 from native import Rejected, Unknown, key
 from settings import is_guest_enabled, language, tr
 from team import (BASE, allowed, ensure, group_fields, group_origin,
-                  group_peer, group_record, group_uid, sender_name)
+                  group_peer, group_record, group_uid, request_slot, sender_name)
 
 
 def permitted_sender(binding, sender):
@@ -1148,7 +1148,7 @@ class Bridge:
         # Only trust the receiving transport's response to this exact mention.
         # Do not persist supplemental staging paths in the replayable event.
         extras = result.get("groupFiles") or []
-        ensure(isinstance(extras, list) and len(extras) <= 3 and all(
+        ensure(isinstance(extras, list) and len(set(extras)) == len(extras) and all(
             isinstance(f, str) and re.fullmatch(
                 r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.[a-z0-9]{1,12}", f
             ) and f not in x["files"] for f in extras))
@@ -1217,9 +1217,13 @@ class Bridge:
                 paths = receive_files(c, stage, x["files"], x.get("fileNames"))
             # Only the reply from this verified pipe can supply background.
             # Do not take it from the event, a direct chat or a later send.
-            if x.get("mentionOnly") is True and not x.get("parent_id") and not paths:
-                origin["mentionOnly"] = True
-            self.d.accept(c, x["message"], x["text"], paths, "飞书", origin,
+            text = x["text"]
+            if x.get("mentionOnly") is True and not x.get("parent_id"):
+                if not paths:
+                    origin["mentionOnly"] = True
+                elif extras and source == "recent" and not peer:
+                    text = tr("[单独 @，附本人发送的附件]", "[Mention with the sender's attachments]")
+            self.d.accept(c, x["message"], text, paths, "飞书", origin,
                           group_context=result.get("groupContext"),
                           group_quote=result.get("groupQuoteIssue") or result.get("groupQuoteText"),
                           group_source=source if extras else None,
@@ -1498,7 +1502,7 @@ class Bridge:
             return dict(state="已停止")
         o = b["origin"]
         _, p = target
-        receipt = tr("收到", "Received")
+        receipt = tr("已读", "Read")
         return p.call(
             "send",
             timeout=10,
@@ -1511,6 +1515,76 @@ class Bridge:
             **({"confirmedRevision": b["text"], "boundDirect": self.bound_dm(b)} if b.get("editedDM") else {}),
             **({"at": o["at"]} if "at" in o else {}),
         )
+
+    def _peer_binding(self, mid, room, name):
+        t = self.team.get()
+        matches = [(k, m) for k, m in t["members"].items()
+                   if m.get("name") == name and not m.get("retired")]
+        if len(matches) != 1:
+            return
+        peer, member = matches[0]
+        binding = t["apps"].get(peer) or {}
+        app_id = binding.get("app", {}).get("client_id")
+        version = binding.get("version")
+        pipe = self.pipes.get(peer)
+        if (not member.get("ready") or not version or not pipe
+                or group_peer(t, mid, app_id) != member):
+            return
+        uid = group_uid(peer, version, room)
+        cid = uid + ":" + peer
+        if cid in t["revoked"]:
+            return
+        # Reuse the existing room pointer across upgrades. Only pass the
+        # message ID, never the target's conversation, credentials or text.
+        anchor = None
+        chat = t["chats"].get(cid)
+        if chat and chat.get("group") and chat["uid"] == uid and chat["member"] == peer:
+            rid = self.s.get(request_slot(chat))
+            job = self.s.get(rid) if rid else None
+            if (job and job.get("cid") == cid and job.get("via") == "飞书"
+                    and group_origin(t, chat, job.get("origin"))
+                    and rid == job.get("id") == "msg:" + key(cid, "飞书", job["origin"]["message"])):
+                anchor = job["origin"]["message"]
+        return peer, version, app_id, pipe, anchor
+
+    def _mention(self, b, mid, part):
+        # This protocol belongs only to a final reply to a human mention.
+        # Neither literal @names, raw IDs, nor strings embedded in a quote
+        # can select another room, a direct recipient or a second send.
+        origin = b["origin"]
+        if not origin.get("group"):
+            return part
+        header, newline, body = part["text"].partition("\n")
+        match = re.fullmatch(r"(?:【群内点名】|\[Mention teammate\])[ \t]*([^\r\n]{1,128})\r?", header)
+        if not match or not newline or not body.strip():
+            return part
+        name = match[1].strip()
+        if (origin.get("botMention") or b.get("returnBatch") or b.get("privacyNotice")
+                or b.get("control") or b.get("via") != "飞书" or not b.get("turn")):
+            return dict(text=body)
+        fallback = dict(text=tr("未能核实同群牛马，未发出 @ 通知。", "Could not verify the teammate in this group. No mention sent.")
+                        + "\n\n" + body)
+        with self.s.lock:
+            binding = self._peer_binding(mid, origin["chat"], name)
+        if not binding:
+            return fallback
+        peer, version, app_id, other, anchor = binding
+        try:
+            info = other.call("peerIdentity", timeout=10, chat=origin["chat"], appId=app_id)
+        except (Unknown, Rejected, OSError):
+            return fallback
+        if (not isinstance(info, dict) or info.get("appId") != app_id or info.get("chat") != origin["chat"]
+                or not isinstance(info.get("openId"), str)
+                or not re.fullmatch(r"ou_[\w-]{1,128}", info["openId"])):
+            return fallback
+        with self.s.lock:
+            live = self._peer_binding(mid, origin["chat"], name)
+            if not live or live[:3] != (peer, version, app_id) or live[3] is not other:
+                return fallback
+        target = dict(name=name, appId=app_id, openId=info["openId"])
+        if anchor:
+            target["anchor"] = anchor
+        return dict(text=body, peerTarget=target)
 
     @_comm_entry
     def send(self, b, text, paths):
@@ -1535,6 +1609,10 @@ class Bridge:
             if not target:
                 return "已停止", results
             mid, p = target
+            if "text" in part and origin.get("group"):
+                part = self._mention(b, mid, part)
+                if self.destination(b) != (mid, p):
+                    return "已停止", results
             try:
                 r = p.call(
                     "send",

@@ -4,6 +4,7 @@ import re
 import secrets
 import shutil
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import ThreadingMixIn
@@ -124,6 +125,61 @@ def owner_chat_key(mid, chat):
     if not chat.get("thread") or not chat.get("cid"):
         return ""
     return key("owner-history", mid, chat["cid"], chat["thread"])
+
+
+_ACTIVITY_STATES = {
+    "已提交": "running", "插话": "running", "排队": "queued", "提交中": "queued",
+    "核实中": "checking", "交付中": "delivering", "完成": "done", "飞书已接受": "done",
+    "明确失败": "failed", "附件无法访问": "failed", "回执不明": "checking", "已停止": "stopped",
+}
+_THREAD_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def activity(team, dispatcher, t):
+    """Read the existing routing index. Never resume a writer or load a transcript."""
+    rows = {mid: dict(id=mid, name=m["name"], role=m["role"], avatar=m["avatar"], items=[])
+            for mid, m in t["members"].items()
+            if isinstance(m, dict) and m.get("id") == mid and m.get("ready") and not m.get("retired")
+            and all(field in m for field in ("name", "role", "avatar"))}
+    active, last = {}, {}
+    with team.s.lock:
+        # Replacements move to the end of this ordered index. Read just the
+        # outstanding jobs and the last terminal record per current member.
+        for k, route in reversed(dispatcher._index_jobs().items()):
+            cid, tid, _, _, status, _ = route
+            chat = t["chats"].get(cid)
+            if not chat or cid in t["revoked"] or status not in _ACTIVITY_STATES:
+                continue
+            mid = chat["member"]
+            live = status in dispatcher.IN_FLIGHT
+            if mid not in rows or (not live and (mid in last or mid in active)):
+                continue
+            job = team.s.get(k)
+            if (not job or not chat.get("thread")
+                    or job.get("baseThread", tid) != chat["thread"]):
+                continue
+            writer = job.get("executionThread") or tid
+            at = job.get("created")
+            item = dict(state=_ACTIVITY_STATES[status],
+                        source={"飞书": "feishu", "web": "web", "协作": "help"}.get(job.get("via"), "other"),
+                        at=int(at) if isinstance(at, (int, float)) and 0 < at < 1e11 else 0,
+                        thread=writer if isinstance(writer, str) and _THREAD_ID.fullmatch(writer) else "")
+            if not live:
+                last[mid] = item
+                continue
+            # Steering a working thread is not a second running conversation.
+            # Unassigned collaborations have no thread yet and remain distinct.
+            running = active.setdefault(mid, {})
+            old = running.setdefault(item["thread"] or k, item)
+            old["at"] = min(old["at"], item["at"])
+            if item["state"] == "running" or old["state"] == "queued":
+                old.update(state=item["state"], source=item["source"])
+    for mid, row in rows.items():
+        if mid in active:
+            row["items"] = sorted(active[mid].values(), key=lambda i: i["at"])
+        elif mid in last:
+            row["items"] = [last[mid]]
+    return dict(now=int(time.time()), rows=list(rows.values()))
 
 
 class App:
@@ -324,6 +380,9 @@ class App:
         team = self.t
         t = team.get()
         mid = x.get("mid", "")
+        if act == "activity":
+            ensure(role == "owner" and not self.demo and not x)
+            return activity(team, self.d, t)
         if act == "autonomy":
             ensure(role == "owner" and not self.demo and set(x) == {"enabled","mid","ownerChatKey"})
             with team.lock:

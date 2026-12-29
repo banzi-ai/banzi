@@ -4,10 +4,12 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import RLock
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+import dialogs
 import ego_recovery as restart
 import space_guard as guard
 import space_service as service
@@ -71,6 +73,101 @@ class SpaceServiceTests(TestCase):
 
     def status(self, status):
         self.assertEqual(json.loads(self.reply.read_bytes()), dict(id=self.request["id"], status=status))
+
+    def helper(self, n):
+        self.team.lock = RLock()
+        self.team.get = lambda: self.roster
+        src = dict(uid=self.chat["uid"], member="other", thread="src",
+                   cid=self.chat["uid"] + ":other")
+        self.roster["chats"][src["cid"]] = src
+        self.roster["members"]["other"] = dict(id="other", ready=True)
+        ref = dict(scope=Collaboration.scope(src), source=src["cid"], name="Other",
+                   destination=Collaboration.scope(self.chat), tag=f"help_request_{n}",
+                   separate=True, temporarySpace=True)
+        rid = "msg:" + key("协作", ref["scope"], ref["tag"])
+        job = dict(id=rid, via="协作", help=ref, thread=f"thread-{n}", baseThread=self.chat["thread"],
+                   cid=self.chat["cid"], status="已提交", client="client", text="work", dialog=f"{n:032x}")
+        self.team.s[rid] = job
+        self.team.s[dialogs._reservation(rid)] = dict(dialog=job["dialog"], thread=job["thread"])
+        self.team.s.setdefault(dialogs._help_slot(self.chat), {})[job["dialog"]] = dict(
+            binding=dialogs._binding(self.chat), request=rid, thread=job["thread"])
+        scope = Collaboration.space_scope(job)
+        self.request.update(scope=scope, id=f"request_help_{n}")
+        self.assertIn(scope, Collaboration.note(job))
+        return job, scope.split(":")[-1]
+
+    def provision(self, n):
+        job, token = self.helper(n)
+        row = dict(self.present, id=n)
+        self.probe.side_effect = [self.missing] * 3 + [row] * 2
+        self.send()
+        name = guard.help_name(token)
+        self.assertEqual(json.loads(self.reply.read_bytes()), dict(id=self.request["id"], status="ready", name=name))
+        self.assertEqual(self.probe.call_args.args[1], name)
+        self.assertEqual(self.team.s[guard.HELP_ACTIVE][token]["id"], n)
+        return job, token
+
+    def test_two_help_spaces_only_close_completed_original(self):
+        first, token = self.provision(1)
+        second, other = self.provision(2)
+        self.assertNotEqual(token, other)
+        self.assertNotIn(guard.chat_slot(self.mid, "owner"), self.team.s)
+        with patch.object(guard, "_invoke", return_value=dict(state="closed")) as close:
+            first["status"] = Collaboration.WAIT
+            self.inbox.scan()
+            close.assert_not_called()
+            first["status"] = "完成"
+            self.inbox.scan()
+            self.inbox.scan()
+            close.assert_called_once_with("fake", dict(name=guard.help_name(token), id=1), closing=True)
+            self.assertEqual(list(self.team.s[guard.HELP_ACTIVE]), [other])
+            second["status"] = "明确失败"
+            service.Inbox(self.team, self.stop, self.gate).scan()
+            self.assertEqual(close.call_count, 2)
+        self.assertFalse(self.team.s[guard.HELP_ACTIVE])
+        self.assertEqual(self.member["spaceName"], self.name)
+        self.assertEqual(self.gate.active, 0)
+
+    def test_help_reconnect_only_matches_service_creation(self):
+        job, token = self.provision(3)
+        self.probe.side_effect = [dict(self.present, id=3), dict(self.present, id=4), self.missing]
+        for i, expected in enumerate(("ready", "failed", "failed")):
+            self.request.update(id=f"help_reuse_00{i}")
+            self.send()
+            self.assertEqual(json.loads(self.reply.read_bytes())["status"], expected)
+        self.assertEqual(self.team.s[guard.HELP_ACTIVE][token]["job"], job["id"])
+        self.assertEqual(self.probe.call_count, 8)
+
+    def test_help_no_adoption_and_stale_scope(self):
+        job, token = self.helper(4)
+        self.send()
+        self.status("failed")
+        self.assertNotIn(guard.HELP_ACTIVE, self.team.s)
+        self.probe.reset_mock()
+        for i, change in enumerate((dict(status="完成"), dict(status="已提交", cid="owner:other"),
+                                    dict(cid=self.chat["cid"], thread="wrong"))):
+            job.update(change)
+            self.request.update(id=f"help_wrong_0{i}")
+            self.send()
+            self.assertFalse(self.reply.exists())
+        job["help"].pop("temporarySpace")
+        self.assertEqual(Collaboration.space_scope(job), "")
+        self.assertNotIn(token, Collaboration.note(job))
+        self.probe.assert_not_called()
+
+    def test_help_close_verifies_generation_and_never_replays_a_lost_reply(self):
+        job, token = self.provision(5)
+        job["status"] = "完成"
+        with patch.object(guard, "_invoke", side_effect=TimeoutError()) as close:
+            with patch.object(guard, "instance", return_value=("a"*64, "c"*64, "fake", 101)):
+                with self.assertLogs(level="WARNING"):
+                    self.inbox.scan()
+                close.assert_not_called()
+            with self.assertLogs(level="WARNING"):
+                service.Inbox(self.team, self.stop).scan()
+            service.Inbox(self.team, self.stop).scan()
+            close.assert_called_once()
+            self.assertNotIn(token, self.team.s[guard.HELP_ACTIVE])
 
     def guest(self, room=None):
         self.enterContext(patch("settings.is_guest_enabled", return_value=True))

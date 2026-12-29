@@ -126,11 +126,11 @@ test('a change of owner during avatar upload stops the post',async()=>{
 
 test('English mode uses a plain acknowledgement and the English post locale',async()=>{
  const f=await fixture(undefined,{BANZI_LANG:'en'});
- await f.send('Received');
+ await f.send('Read');
  await f.send('**Hello**');
  const [ack,reply]=f.calls;
  assert.equal(ack.data.msg_type,'text');
- assert.deepEqual(JSON.parse(ack.data.content),{text:'Received'});
+ assert.deepEqual(JSON.parse(ack.data.content),{text:'Read'});
  assert.deepEqual(JSON.parse(reply.data.content),{en_us:{content:[[{tag:'md',text:'**Hello**'}]]}});
 });
 test('Markdown reply keeps the original text, source message and idempotency key',async()=>{
@@ -142,10 +142,10 @@ test('Markdown reply keeps the original text, source message and idempotency key
 });
 test('ack stays plain and a direct post is addressed only to the verified user',async()=>{
  const f=await fixture();
- await f.send('收到',{token:'ack'});
+ await f.send('已读',{token:'ack'});
  await f.send('**答复**',{message:null});
  const [ack,dm]=f.calls;
- assert.deepEqual(ack.data,{msg_type:'text',content:'{"text":"收到"}',uuid:'ack'});
+ assert.deepEqual(ack.data,{msg_type:'text',content:'{"text":"已读"}',uuid:'ack'});
  assert.equal(dm.method,'create');
  assert.deepEqual(dm.params,{receive_id_type:'open_id'});
  assert.equal(dm.data.receive_id,'ou_self');

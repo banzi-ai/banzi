@@ -441,6 +441,6 @@ class CommunityTest(TestCase):
             b.receive("deputy", binding, event)
         for _ in range(3):
             dispatcher.pump(self.chat["cid"])
-        self.assertEqual(log[0], "收到")
+        self.assertEqual(log[0], "已读")
         self.assertEqual(len(log), 2)
         self.assertEqual(dispatcher.batch()[0]["status"], "飞书已接受")

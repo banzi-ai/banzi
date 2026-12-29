@@ -392,6 +392,72 @@ class SummaryPages(TestCase):
     def query(self, role="owner", **params):
         return self.app.handle(role, "summary", params)
 
+    def test_activity_is_owner_only_and_links_the_real_writer(self):
+        from uuid import uuid4
+
+        self.app.demo = False
+        t = self.team.get()
+        for c in t["chats"].values():
+            c["thread"] = str(uuid4())
+        self.team.save(t)
+        c = t["chats"]["owner:deputy"]
+        other = t["chats"][self.a + ":deputy"]
+        writer, helper = str(uuid4()), str(uuid4())
+        def put(n, status, chat=c, **options):
+            job = dict(cid=chat["cid"], thread=chat["thread"], baseThread=chat["thread"],
+                       created=1000 + n, via="飞书", status=status, text="private",
+                       origin={"chat": "private"}, files=["private.png"])
+            self.team.s.put("msg:" + str(n), {**job, **options})
+
+        def items():
+            body = self.app.handle("owner", "activity", {})
+            self.assertNotIn("private", json.dumps(body))
+            return next(r["items"] for r in body["rows"] if r["id"] == "deputy")
+
+        self.assertFalse(items())
+        for role, body in (("management", {}), (None, {}), ("owner", {"mid": "other"})):
+            with self.assertRaises(Rejected):
+                self.app.handle(role, "activity", body)
+        put(1, "已提交", executionThread=writer)
+        put(2, "插话", executionThread=writer)
+        put(3, "已提交", other, via="协作", thread=helper)
+        put(4, "排队", other, via="协作", thread=None)
+        put(5, "已提交", baseThread="old")
+        put(6, "完成")
+        self.assertEqual(items(), [
+            dict(state="running", source="feishu", at=1001, thread=writer),
+            dict(state="running", source="help", at=1003, thread=helper),
+            dict(state="queued", source="help", at=1004, thread=""),
+        ])
+        t["revoked"] = [other["cid"]]
+        self.team.save(t)
+        self.assertEqual(len(items()), 1)
+        put(1, "飞书已接受", executionThread=writer)
+        put(2, "回执不明", executionThread="codex://unsafe")
+        self.assertEqual(items(), [dict(state="checking", source="feishu", at=1002, thread="")])
+        put(2, "飞书已接受", executionThread=writer)
+        self.assertEqual(items(), [dict(state="done", source="feishu", at=1002, thread=writer)])
+        self.app.demo = True
+        with self.assertRaises(Rejected):
+            self.app.handle("owner", "activity", {})
+
+    def test_activity_does_not_reread_completed_history(self):
+        from uuid import uuid4
+        self.app.demo = False
+        t = self.team.get()
+        c = t["chats"]["owner:deputy"]
+        c["thread"] = str(uuid4())
+        self.team.save(t)
+        self.team.s.put_many({"msg:" + str(n): dict(cid=c["cid"], thread=c["thread"],
+                              via="web", status="完成", created=n) for n in range(1000)})
+        self.app.d._index_jobs()
+        with patch.object(self.team.s, "get", wraps=self.team.s.get) as get:
+            body = self.app.handle("owner", "activity", {})
+            self.assertEqual([a.args[0] for a in get.call_args_list if a.args[0].startswith("msg:")],
+                             ["msg:999"])
+        self.assertIn(dict(state="done", source="web", at=999, thread=c["thread"]),
+                      [item for row in body["rows"] for item in row["items"]])
+
     def test_owner_can_read_ordinary_task_details_with_original_times(self):
         from datetime import datetime
         from team import record_times

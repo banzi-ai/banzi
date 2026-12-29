@@ -269,8 +269,8 @@ class InFlightHandoff(unittest.TestCase):
         self.assertEqual([op for op, _ in c.log if op.startswith("turn/")],
                          ["turn/start", "turn/steer", "turn/start"])
         self.assertEqual([(r["message"], r["text"]) for r in c.sent()], [
-            ("om_1", "收到"), ("om_2", "收到"), ("om_2", "First answer"),
-            ("om_3", "收到"), ("om_3", "new Second answer"),
+            ("om_1", "已读"), ("om_2", "已读"), ("om_2", "First answer"),
+            ("om_3", "已读"), ("om_3", "new Second answer"),
         ])
         self.assertFalse(c.d._task_units)
 
@@ -285,7 +285,7 @@ class InFlightHandoff(unittest.TestCase):
         c.finish(room, "First")
         c.finish(room, "Second")
         self.assertEqual([(r["to"], r["text"]) for r in c.sent()], [
-            ("ou_A", "收到"), ("ou_B", "收到"), ("ou_A", "First"), ("ou_B", "new Second"),
+            ("ou_A", "已读"), ("ou_B", "已读"), ("ou_A", "First"), ("ou_B", "new Second"),
         ])
         self.assertEqual(sum(op == "turn/start" for op, _ in c.log), 2)
         self.assertFalse(c.d._task_units)

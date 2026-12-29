@@ -68,6 +68,38 @@ aside{width:246px;background:#fafbf9;overflow:auto;border-right:1px solid var(--
  .conversation-picker{max-width:59%}
  .conversation-picker select{font-size:13px;padding:7px 4px}
 }
+.activity-panel{padding-top:0}
+.activity-note{padding:18px 12px 4px}
+.activity-head,.activity-row{display:grid;grid-template-columns:minmax(140px,1fr) minmax(98px,.6fr) minmax(0,2fr) 100px;gap:16px;align-items:center;padding:13px 12px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.activity-head{position:sticky;top:0;background:#fff;color:var(--mute);font-size:13px;z-index:1}
+.activity-row{color:inherit;text-decoration:none}
+a.activity-row:hover,a.activity-row:focus-visible{background:#f3f8f4}
+a.activity-row:focus-visible{outline:2px solid #4b9985;outline-offset:-2px}
+.activity-member,.activity-state,.activity-progress{display:flex;align-items:center;gap:10px}
+.activity-member img{flex:none;width:40px;height:40px}
+.activity-state{gap:8px;color:var(--mute);font-size:14px}
+.activity-state:before{content:"";flex:none;width:8px;height:8px;border-radius:50%;background:#b3c2ba}
+.activity-state:is(.running,.delivering){color:var(--sea)}
+.activity-state:is(.running,.delivering):before{background:#229663}
+.activity-state:is(.checking,.queued):before{background:#d99015}
+.activity-state.failed{color:#a33523}
+.activity-state.failed:before{background:#ba4534}
+.activity-progress{flex-wrap:wrap;gap:2px 14px;font-variant-numeric:tabular-nums;font-size:14px}
+.activity-progress time,.activity-clock{color:var(--mute)}
+.activity-open{justify-self:end;color:var(--sea);font-size:13px}
+.activity-open:after{content:" ↗"}
+@media(max-width:800px){
+ .activity-head{display:none}
+ .activity-note{padding:12px 0;border-bottom:1px solid var(--line)}
+ .activity-row{grid-template-columns:minmax(0,1fr) auto;padding:14px 0;gap:8px}
+ .activity-state,.activity-open{justify-self:end}
+ .activity-progress{gap:0 8px}
+ .activity-member img{width:34px;height:34px}
+}
+@media(max-width:480px){
+ nav:has(button:nth-child(4):not([hidden])){gap:0;justify-content:space-between}
+ nav:has(button:nth-child(4):not([hidden])) button{font-size:clamp(12px,3.6vw,14px);padding:9px 4px}
+}
 .summary-panel{display:flex;flex-direction:column;overflow:hidden;padding-bottom:0}
 .summary-panel .filter{flex:none;margin:0;padding:22px 0;border-bottom:1px solid var(--line)}
 .summary-panel .entries{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding-bottom:24px}

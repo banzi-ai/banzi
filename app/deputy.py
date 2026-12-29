@@ -513,7 +513,7 @@ def guidance(team, t, *, live=False, cached_models=False):
 
 def request_note(team, request):
     if request.get("referral"):
-        return tr("班子将在本机核对内推或技能资料并返回结果。只回复收到，不打开附件、不执行操作、不生成管理计划。",
+        return tr("班子将在本机核对内推或技能资料并返回结果。只回复已读，不打开附件、不执行操作、不生成管理计划。",
                   "Banzi will check the referral or skill locally. Only acknowledge. Do not open files, take actions or generate a plan.")
     # Include the current roster on each management request. Running turns may
     # retain an older copy of AGENTS.md after a concurrent web edit.

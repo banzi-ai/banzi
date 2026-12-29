@@ -235,3 +235,128 @@ test('guard CLI emits one redacted receipt through a synthetic browser', ()=>{
     else assert.equal(receipt.state,'missing');
   }
 });
+
+const closeHelp = async (...args) => (await import('../space_guard.mjs')).closeHelpSpace(...args);
+const helpName = 'Banzi · Help-0123456789abcdef · 001122334455';
+const helpRequest = {name:helpName,id:9};
+function cleanupFixture(opts={}) {
+  const target = {name:helpName,id:opts.id ?? 9,ownership:'user'};
+  const spaces = [{...entry},target], claims = [], finished = [];
+  const task = {
+    name:target.name,spaceId:target.id,ownership:'agent',
+    async tabs(){
+      opts.change?.(spaces,target,task);
+      return opts.tabs ?? [{openedBy:'agent'},{openedBy:'agent'}];
+    },
+    async finish(options){
+      finished.push(options);
+      if(opts.lost) throw Error('secret URL');
+      if(Array.isArray(options.keep) && !opts.stays) spaces.splice(spaces.indexOf(target),1);
+      else target.ownership='user';
+    }
+  };
+  const api = {
+    listTaskSpaces:async()=>structuredClone(spaces),
+    async claimTaskSpace(value){
+      claims.push(value);
+      target.ownership='agent';
+      return task;
+    }
+  };
+  return {target,spaces,claims,finished,task,api};
+}
+
+test('help cleanup closes only one temporary space and rechecks disappearance, including ID zero', async()=>{
+  for(const id of [0,9]){
+    const {spaces,api,claims,finished}=cleanupFixture({id});
+    const other = {...helpRequest,id:12,name:helpName.replace('abcdef','abcdee').replace('55','56')};
+    spaces.push(other);
+    assert.deepEqual(await closeHelp({name:helpName,id},api),{state:'closed'});
+    assert.deepEqual(await closeHelp({name:helpName,id},api),{state:'absent'});
+    assert.deepEqual(spaces,[entry,other]);
+    assert.deepEqual(claims,[id]);
+    assert.deepEqual(finished,[{keep:[]}]);
+  }
+});
+
+test('help cleanup refuses fixed spaces, conflicting names, malformed inventories and changed IDs',async()=>{
+  for(const request of [null,{name,id},{name:desktopName,id}, {...helpRequest,force:true},
+    {...helpRequest,name:helpName.toLowerCase()}, {...helpRequest,name:helpName+' '},
+    ...['9',-1,0.5,null,2**53].map(id=>({name:helpName,id}))]){
+    const {api,claims} = cleanupFixture();
+    assert.deepEqual(await closeHelp(request,api),{state:'unverified'});
+    assert.deepEqual(claims,[]);
+  }
+  for(const change of [
+    (rows,t)=>rows.push({...t,id:12}),(rows,t)=>rows.push({...t,name:'Other'}),
+    (rows,t)=>rows.push({...t,id:12,name:helpName.toLowerCase()}),
+    (rows,t)=>{t.id=12},(rows,t)=>{t.name='Fixed'},
+    (rows,t)=>{t.id=12;rows.push({...helpRequest,name:'Fixed'})},rows=>rows.splice(0)
+  ]){
+    const {spaces,target,api,claims}=cleanupFixture();
+    change(spaces,target);
+    assert.deepEqual(await closeHelp(helpRequest,api),{state:'unverified'});
+    assert.deepEqual(claims,[]);
+  }
+});
+
+test('help cleanup stops on an existing owner, a handoff or identity drift during a claim',async()=>{
+  for(const ownership of ['agent','agentDelegatedToUser','user_control',undefined]){
+    const f=cleanupFixture();
+    f.target.ownership=ownership;
+    assert.deepEqual(await closeHelp(helpRequest,f.api),{state:'busy'});
+    assert.deepEqual(f.claims,[]);
+  }
+  for(const change of [
+    (_,t)=>{t.ownership='agentDelegatedToUser'},(_,t,task)=>{task.ownership='user'}
+  ]){
+    const f=cleanupFixture({change});
+    assert.deepEqual(await closeHelp(helpRequest,f.api),{state:'busy'});
+    assert.deepEqual(f.finished,[]);
+  }
+  for(const change of [
+    (_,t)=>{t.name='Moved'}, (_,t)=>{t.id=99}, (_,t,task)=>{task.spaceId=99}
+  ]){
+    const f=cleanupFixture({change});
+    assert.deepEqual(await closeHelp(helpRequest,f.api),{state:'unverified'});
+    assert.deepEqual(f.finished,[{keep:'all'}]);
+  }
+  const wrong=cleanupFixture();
+  wrong.task.name='Different';
+  wrong.task.tabs=()=>assert.fail('wrong page');
+  assert.deepEqual(await closeHelp(helpRequest,wrong.api),{state:'unverified'});
+  assert.deepEqual(wrong.finished,[{keep:'all'}]);
+});
+
+test('user or uncertain tabs remain intact, and a missing finish receipt never triggers a retry',async()=>{
+  for(const tabs of [[],[{}],[{openedBy:'agent'},{openedBy:'unknown'}],[{openedBy:'user'}],
+    [{openedBy:'agent',page:{openedBy:'unknown'}}]]){
+    const f=cleanupFixture({tabs});
+    assert.deepEqual(await closeHelp(helpRequest,f.api),{state:'retained'});
+    assert.deepEqual(f.finished,[{keep:'all'}]);
+    assert.equal(f.spaces.length,2);
+  }
+  for(const opts of [{lost:true},{stays:true}]){
+    const f=cleanupFixture(opts);
+    assert.deepEqual(await closeHelp(helpRequest,f.api),{state:opts.lost?'unverified':'retained'});
+    assert.deepEqual(f.finished,[{keep:[]}]);
+    assert.deepEqual(f.claims,[9]);
+  }
+});
+
+test('help cleanup emits a single redacted CLI marker, with no operation on mixed requests',()=>{
+  const {spawnSync}=require('node:child_process');
+  const uri=require('node:url').pathToFileURL(require.resolve('../space_guard.mjs')).href;
+  for(const mixed of [false,true]){
+    const input=[
+      'globalThis.banziHelpClose='+JSON.stringify(helpRequest)+';',
+      mixed?'globalThis.banziSpaceCheck={};':'',
+      'globalThis.listTaskSpaces=async()=>[{id:0,name:""}];',
+      'await import('+JSON.stringify(uri)+');'
+    ].join('\n');
+    const p=spawnSync(process.execPath,['--input-type=module'],{input,encoding:'utf8'});
+    assert.equal(p.status,0);
+    assert.equal(p.stderr,'');
+    assert.equal(p.stdout.trim(),'BANZI_HELP_CLOSE='+JSON.stringify({state:mixed?'unverified':'absent'}));
+  }
+});

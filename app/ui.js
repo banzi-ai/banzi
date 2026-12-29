@@ -2,8 +2,9 @@
 const $=s=>document.querySelector(s),nav=$('nav'),work=$('#work'),people=$('#people'),dialog=$('#dialog');
 let tokenKey,token='',data,tab=0,mid,version=0,toastTimer;
 let pasteToChat=null,applyRoster=null,rosterRequest=null,disposeView=null;
-let resumeChat=null,autonomyRevision=0;
+let resumeChat=null,activityVisibility=null,autonomyRevision=0;
 function resumeView(){
+ if(activityVisibility)return activityVisibility();
  if(document.hidden||!data||data.role!=='owner')return;
  syncMembers();
  resumeChat?.()
@@ -258,7 +259,8 @@ async function syncMembers(){
  finally{if(rosterRequest===v)rosterRequest=null}
 }
 function drawMembers(){
- people.hidden=tab===2;people.replaceChildren();
+ people.hidden=tab>=2;people.replaceChildren();
+ if(tab===3)return;
  for(let m of data.rows){
   const b=button('',()=>{mid=m.id;render()},'who'+(mid===m.id?' on':''));
   b.append(avatar(m.avatar),who(m));
@@ -269,10 +271,17 @@ function drawMembers(){
 function render(){
  const v=++version;
  disposeView?.();
- pasteToChat=applyRoster=disposeView=resumeChat=null;
- [...nav.children].forEach((b,i)=>{b.className=i===tab?'on':'';b.onclick=()=>{tab=i;render()}});
+ pasteToChat=applyRoster=disposeView=resumeChat=activityVisibility=null;
+ const canViewActivity=data.role==='owner'&&!data.demo;
+ if(tab===3&&!canViewActivity)tab=2;
+ [...nav.children].forEach((b,i)=>{
+  if(i===3)b.hidden=!canViewActivity;
+  b.className=i===tab?'on':'';
+  b.onclick=()=>{if(!b.hidden&&!(tab===3&&i===3)){tab=i;render()}}
+ });
  drawMembers();
  work.replaceChildren();
+ if(tab===3)return activity(v);
  if(tab===0)chat(current(),v);else if(tab===1)card(current(),v);else summary(v);
  function scheduleRoster(){
   if(v!==version)return;
@@ -1301,6 +1310,95 @@ function card(m,v){
   if(x.waiting||x.pending||(x.bound&&x.state==='连接中'))schedule(step,waiting&&!x.qr?650:2200)
  }
  show(m.feishu)
+}
+function activity(v){
+ const states={
+  running:msg('工作中'),delivering:msg('交付中'),checking:msg('核实中'),queued:msg('排队'),
+  failed:msg('未完成'),stopped:msg('已停止'),done:msg('空闲'),idle:msg('空闲')
+ };
+ const sources={feishu:msg('飞书任务'),web:msg('网页任务'),help:msg('协作任务'),codex:msg('Codex 任务'),other:msg('任务')};
+ const order=Object.keys(states);
+ const rank=x=>order.indexOf(x.state);
+ const hint=msg('仅显示班子收到的任务，时间从收到消息算起。每 10 秒刷新一次。');
+ const note=el('small',msg('正在加载…'),'activity-note'),list=box('activity-list');
+ note.setAttribute('role','status');
+ const head=box('activity-head',...['成员','当前状态','最近进度'].map(k=>el('span',msg(k))));
+ work.append(box('panel activity-panel',note,head,list));
+ let request,timer,deadline,signature,now;
+ const clocks=[];
+ function elapsed(at){
+  const minutes=Math.max(0,Math.floor((now-at)/60));
+  if(!minutes)return msg('不足 1 分钟')();
+  return minutes<60?msg('已过 {0} 分钟',minutes)():msg('已过 {0} 小时 {1} 分钟',Math.floor(minutes/60),minutes%60)()
+ }
+ function row(m,{state,source,at,thread}){
+  const linked=typeof thread==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(thread);
+  const line=el(linked?'a':'div',null,'activity-row');
+  const name=el('b',m.name);
+  name.append(el('small',m.role));
+  const progress=box('activity-progress');
+  const dated=Number.isFinite(at)&&at>0;
+  if(dated){
+   const date=new Date(at*1000);
+   const time=el('time',()=>date.toLocaleString(language==='en'?'en-US':'zh-CN',{
+    month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'
+   }));
+   time.dateTime=date.toISOString();progress.append(time)
+  }
+  const label=Object.hasOwn(sources,source)?sources[source]:sources.other;
+  progress.append(el('span',state==='idle'?msg('暂无任务记录'):state==='done'?msg('{0}已完成',label):label));
+  if(dated&&state==='running'){
+   const clock=el('span',()=>elapsed(at),'activity-clock');
+   progress.append(clock);clocks.push(clock)
+  }
+  line.append(box('activity-member',avatar(m.avatar),name),el('span',states[state],'activity-state '+state),progress);
+  if(linked){
+   line.href='codex://threads/'+thread;
+   line.append(el('span',msg('打开 Codex'),'activity-open'))
+  }else line.setAttribute('aria-disabled','true');
+  return line
+ }
+ function show(snapshot){
+  now=snapshot.now;
+  const key=JSON.stringify(snapshot.rows);
+  if(key===signature){clocks.forEach(refreshLabels);return}
+  clocks.length=0;
+  const tasks=snapshot.rows.flatMap(m=>(m.items.length?m.items:[{state:'idle'}]).map(item=>({m,item})));
+  const rows=tasks.sort((a,b)=>rank(a.item)-rank(b.item)).map(({m,item})=>row(m,item));
+  if(!rows.length)rows.push(el('p',msg('暂无成员'),'empty'));
+  list.replaceChildren(...rows);
+  signature=key
+ }
+ function stop(){
+  clearTimeout(timer);clearTimeout(deadline);
+  request?.abort();request=timer=null
+ }
+ async function poll(){
+  if(v!==version||document.hidden||request)return;
+  const controller=request=new AbortController();
+  const live=()=>v===version&&controller===request&&!document.hidden;
+  deadline=setTimeout(()=>controller.abort(),15000);
+  try{
+   const snapshot=await api('activity',{},controller.signal);
+   if(!live())return;
+   show(snapshot);
+   if(note.textContent!==hint())display(note,hint)
+  }catch(e){
+   if(!live())return;
+   if(e.status===401||e.status===403){
+    list.replaceChildren();signature=undefined;clocks.length=0;display(note,errorLabel(e));stop();return
+   }
+   display(note,msg('动态更新失败，10 秒后重试。'))
+  }finally{
+   if(controller===request){
+    clearTimeout(deadline);request=null;
+    if(v===version&&!document.hidden)timer=setTimeout(()=>{timer=null;poll()},10000)
+   }
+  }
+ }
+ disposeView=stop;
+ activityVisibility=()=>{if(document.hidden)stop();else if(!timer)poll()};
+ poll()
 }
 function summary(v){
  let day=el('input');day.type='date';display(day,msg('日期'),'aria-label');
