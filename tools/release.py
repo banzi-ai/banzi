@@ -47,6 +47,7 @@ test_approval_dm.py test_approval_inbound.py test_approval_native.py
 __init__.py test_dialogs.py test_banzi_inference.py test_referral.py test_local_sidebar.py test_horse_plans.py test_plan_reports.py test_forecast.py
 test_comm_unit.py test_web_unit.py test_task_unit.py test_live_units.py test_local_units.py test_hot_execution.py test_live_supervisor.py
 test_recovery_parity.py test_installed_skills.py test_connector_parity.py
+test_continuation_audit.py test_archive_duplicate.py test_idle_delivery.py
 test_referral_install.py test_portable.py
 test_space_guard.py test_space_service.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs

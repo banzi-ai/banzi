@@ -12,6 +12,7 @@ import uuid
 from collections import Counter
 
 import banzi_inference
+import settings
 from native import Busy, key, Rejected, Unknown
 from settings import tr
 from team import ensure
@@ -55,6 +56,72 @@ def _continuations(team, chat):
     return slot, chain
 
 
+# Only facts verified at the transition. A rejected steer and a confirmed
+# queue withdrawal have no reliable RPC error code. Never save exception text.
+_CAUSES = {
+    "idle_writer_conflict": ("idle", -32600),
+    "idle_queue_withdrawn": ("idle", -32600),
+    "steer_declined": ("active", None),
+    "queue_withdrawn": ("active", None),
+    "context_window_exceeded": ("failed", "contextWindowExceeded"),
+    "http_413": ("failed", 413),
+}
+
+
+def _audit_key(slot, parent, child):
+    return "continuation-audit:" + key(slot, parent, child)
+
+
+def _advance(slot, chain, source, tid, reason):
+    """Write the edge, diagnosis and jobs together via the caller's put_many."""
+    changes = {slot: [*chain, tid]}
+    if reason is not None:
+        ensure(reason in _CAUSES)
+        state, code = _CAUSES[reason]
+        changes[_audit_key(slot, source["thread"], tid)] = dict(
+            reason=reason, at=int(time.time()), parentState=state, code=code
+        )
+    return changes
+
+
+def _with_archived(team, slot, chain):
+    # Keep the live index compatible with hosts that rename or revoke every
+    # listed thread. A separate predecessor map preserves the receipt history.
+    archived = team.s.get("archived-writers:" + slot, {}) if slot else {}
+    if not archived:
+        return chain
+    result = []
+    seen = set()
+    for tid in reversed(chain):
+        while tid:
+            ensure(isinstance(tid, str) and tid not in seen)
+            seen.add(tid)
+            result.append(tid)
+            tid = archived.get(tid)
+    ensure(len(result) == len(chain) + len(archived))
+    return result[::-1]
+
+
+def continuation_audit(team, chat):
+    """Read the original logical chat's chain in order, without message data."""
+    with team.s.lock:
+        slot, chain = _continuations(team, chat)
+        rows = []
+        parent = chat["thread"]
+        for child in _with_archived(team, slot, chain):
+            event = team.s.get(_audit_key(slot, parent, child))
+            reason = event.get("reason") if isinstance(event, dict) else None
+            if (not isinstance(reason, str) or reason not in _CAUSES
+                    or type(event.get("at")) is not int or event["at"] <= 0
+                    or _CAUSES[reason] != (event.get("parentState"), event.get("code"))):
+                # No backfill from titles, message content or timing.
+                event = dict(reason="unknown", at=None, parentState=None, code=None)
+            rows.append(dict(source=parent[-6:], target=child[-6:], reason=event["reason"],
+                             at=event["at"], parentState=event["parentState"], code=event.get("code")))
+            parent = child
+        return rows
+
+
 def _successor(chat, tid):
     return dict(chat, thread=tid, continuedFrom=chat["thread"])
 
@@ -68,8 +135,65 @@ def execution_for_receipt(team, chat, tid):
     """An earlier writer keeps its own answer even after the next input moves."""
     if tid == chat["thread"]:
         return chat
-    ensure(tid in _continuations(team, chat)[1])
+    slot, chain = _continuations(team, chat)
+    ensure(tid in _with_archived(team, slot, chain))
     return _successor(chat, tid)
+
+
+def managed_project(team, c):
+    if settings.desktop():
+        return c.get("project")
+    import local_sidebar
+    placement = team.s.get(local_sidebar._slot(c))
+    if (isinstance(placement, dict) and not placement.get("flat")
+            and placement.get("section")
+            and placement["section"] == team.s.get(local_sidebar.SECTION, {}).get("id")):
+        return placement.get("project")
+
+
+def archive_one(team, chat, member, api, delivered):
+    """One reversible cleanup per successful delivery. Never archive the root or head."""
+    with team.s.lock:
+        slot, chain = _continuations(team, chat)
+        if len(chain) < 2 or chain[-1] not in delivered:
+            return False
+        history = "archived-writers:" + slot
+        previous = team.s.get(history, {})
+        for old, new in zip(chain, chain[1:]):
+            if old not in delivered or new not in delivered or new in previous:
+                continue
+            event = team.s.get(_audit_key(slot, old, new), {})
+            if (not isinstance(event, dict)
+                    or event.get("reason") not in ("idle_writer_conflict", "idle_queue_withdrawn")
+                    or event.get("parentState") != "idle" or event.get("code") != -32600
+                    or type(event.get("at")) is not int or event["at"] <= 0):
+                continue
+            source, child = _successor(chat, old), _successor(chat, new)
+            project = managed_project(team, source)
+            if not project or managed_project(team, child) != project:
+                continue
+            guard = "archive-intent:" + key(slot, old, new)
+            if team.s.get(guard):
+                continue
+            args = dict(member, name=codex_name(team, member, chat), archiveProject=project)
+            team.s.put(guard, True)
+            break
+        else:
+            return False
+    try:
+        confirmed = api.archive_duplicate(args, source, child)
+    except Unknown:
+        # A timeout may mean the archive already happened. Do not reissue it.
+        return False
+    with team.s.lock:
+        if confirmed is False:
+            team.s.put(guard, False)
+            return False
+        current = _continuations(team, chat)[1]
+        if (confirmed is not True or current[:len(chain)] != chain or team.s.get(history, {}) != previous):
+            return False
+        team.s.put_many({slot: [tid for tid in current if tid != old], history: {**previous, new: old}})
+        return True
 
 
 def sidebar_chats(team, base):
@@ -90,7 +214,7 @@ def _wake_sidebar(team):
         team.local_sidebar.wake.set()
 
 
-def handoff(team, chat, source, tid, records):
+def handoff(team, chat, source, tid, records, *, idle=False):
     """Advance only the verified unsent batch. Never move the original active turn."""
     with team.s.lock:
         slot, chain = _continuations(team, chat)
@@ -100,10 +224,12 @@ def handoff(team, chat, source, tid, records):
                                and b["status"] == "核实中" and b.get("handoff") == "creating"
                                and not b.get("turn") and b.get("client") == records[0]["client"]
                                and team.s.get(b["id"]) == b for b in records))
-        changes = {slot: [*chain, tid]}
+        changes = _advance(slot, chain, source, tid, "idle_queue_withdrawn" if idle else "queue_withdrawn")
         for job in records:
             row = dict(job, status="排队", executionThread=tid, continuedInput=job["queue_text"])
-            for field in ("client", "queue_id", "queue_text", "targetTurn", "handoff",
+            if "text" in job:
+                row["continuedDigest"] = job.get("offerDigest", key(job["text"]))
+            for field in ("client", "queue_id", "queue_text", "targetTurn", "handoff", "idleOffer",
                           "guideAfter", "guideReason", "guideAttempts", "guideRequested"):
                 row.pop(field, None)
             changes[row["id"]] = row
@@ -111,7 +237,7 @@ def handoff(team, chat, source, tid, records):
         _wake_sidebar(team)
 
 
-def recover_failed(team, chat, source, tid, job, note, marker):
+def recover_failed(team, chat, source, tid, job, note, marker, *, reason=None):
     """Publish a verified empty writer and its one retry as a single update."""
     with team.s.lock:
         slot, chain = _continuations(team, chat)
@@ -128,7 +254,10 @@ def recover_failed(team, chat, source, tid, job, note, marker):
                       "guideAfter", "guideReason", "guideAttempts", "guideRequested",
                       "guided", "requestStartNs"):
             row.pop(field, None)
-        team.s.put_many({slot: [*chain, tid], row["id"]: row})
+        ensure(reason in (None, "context_window_exceeded", "http_413"))
+        changes = _advance(slot, chain, source, tid, reason)
+        changes[row["id"]] = row
+        team.s.put_many(changes)
         _wake_sidebar(team)
 
 
@@ -157,7 +286,7 @@ def idle_revision(api, chat):
         raise Busy() from exc
 
 
-def continue_idle(team, chat, source, tid, records):
+def continue_idle(team, chat, source, tid, records, *, reason=None):
     """Compare and advance the native head and its unsent jobs in one transaction."""
     with team.s.lock:
         slot, chain = _continuations(team, chat)
@@ -167,9 +296,10 @@ def continue_idle(team, chat, source, tid, records):
                                and b["thread"] == chat["thread"] and b.get("client")
                                and not b.get("queue_id") and not b.get("turn")
                                and team.s.get(b["id"]) == b for b in records))
-        team.s.put_many({slot: [*chain, tid], **{
-            b["id"]: dict(b, executionThread=tid) for b in records
-        }})
+        ensure(reason in (None, "idle_writer_conflict", "steer_declined"))
+        changes = _advance(slot, chain, source, tid, reason)
+        changes.update({b["id"]: dict(b, executionThread=tid) for b in records})
+        team.s.put_many(changes)
         for b in records:
             b["executionThread"] = tid
         _wake_sidebar(team)

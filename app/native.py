@@ -183,12 +183,13 @@ def latest_desktop_settings(path):
     return None
 
 
-def desktop_handoff_policy(c, thread, m):
+def desktop_handoff_policy(c, thread, m, *, local_project=None):
     """Only the original conversation's saved workspace may take a desktop handoff."""
     try:
-        if (not settings.desktop()
+        project = c["project"] if settings.desktop() else local_project
+        if (not project
                 or c["cid"] != c["uid"] + ":" + m["id"] or m["id"] != c["member"]
-                or thread["id"] != c["thread"] or thread["projectId"] != c["project"]
+                or thread["id"] != c["thread"] or thread["projectId"] != project
                 or not same(thread["cwd"], c["cwd"]) or thread.get("canAcceptDirectInput") is False):
             return False
         path, _ = _codex_child(Path(thread["path"].removeprefix("\\\\?\\")), "sessions")
@@ -2074,7 +2075,62 @@ class Native:
             raise Busy()
         return page["data"]
 
-    def take_queued(self, m, c, queue_id, client, expected, turn_id) -> bool:
+    def _idle_source(self, m, c, client, project):
+        """Identify an unchanged, completed parent without taking the desktop's lock."""
+        tid = self._collaboration_target(m, c, client)
+        if self._live_writer(tid):
+            raise Busy()
+        proof = self._queue_target(c)
+        thread = self.reader.read(c)
+        turns = thread.get("turns")
+        if (thread.get("originator") != ("banzi" if settings.desktop() else "banzi_community")
+                or thread.get("archived")
+                or thread.get("attachedToThreadId") or thread.get("ephemeral")
+                or thread.get("status", {}).get("type") not in ("idle", "notLoaded")
+                or not desktop_handoff_policy(c, thread, session_member(m), local_project=project)
+                or not turns or not _idle_history(turns) or turns[-1]["status"] != "completed"):
+            raise Busy()
+        if find_turn(turns, dict(client=client)):
+            raise Unknown("Input already observed")
+        latest = self.reader.call("thread/turns/list", threadId=tid, cursor=None,
+                                  limit=1, sortDirection="desc", itemsView="notLoaded")
+        rows = latest.get("data")
+        if (not isinstance(rows, list) or len(rows) != 1
+                or any(rows[0].get(k) != turns[-1][k] for k in ("id", "completedAt", "status"))):
+            raise Busy()
+        return key(tid, c["cid"], client, proof, thread["projectId"], _history_signature(turns))
+
+    def offer_idle(self, m, c, client, payload, project, reserve):
+        """Give the existing writer one native queue item. Never equate it to a turn."""
+        if (not project or not payload or (self.guest and not _feishu_text(payload))
+                or any(x.get("type") != "text" or not isinstance(x.get("text"), str)
+                       or not x["text"].startswith(("【飞书】", "【web】")) for x in payload)):
+            return None
+        tid = c["thread"]
+        with self._gate(tid), self.reader.history_process():
+            try:
+                proof = self._idle_source(m, c, client, project)
+            except Busy:
+                # No enqueue has happened. Normal verified idle fork is still safe.
+                return None
+            if self._continuation_queue(tid):
+                raise Busy()
+        # The dispatcher uses a store lock that must not nest inside a writer gate.
+        reserve(proof)
+        with self._gate(tid), self.reader.history_process():
+            if self._idle_source(m, c, client, project) != proof or self._continuation_queue(tid):
+                raise Busy()
+            try:
+                item = self.reader.call("thread/queue/add", threadId=tid, input=payload,
+                                        clientUserMessageId=client)["queuedSubmission"]
+                if (not isinstance(item["id"], str) or not item["id"].strip()
+                        or item.get("clientUserMessageId") != client or item.get("input") != payload):
+                    raise ValueError()
+                return item["id"], "已入原队列"
+            except Exception as exc:
+                raise Unknown("Unconfirmed idle queue receipt") from exc
+
+    def take_queued(self, m, c, queue_id, client, expected, turn_id, *, idle_proof=None, project=None) -> bool:
         """Withdraw one still-pending channel request. Never replay an uncertain delete."""
         tid = self._collaboration_target(m, c, client)
         if (not isinstance(queue_id, str) or not queue_id.strip()
@@ -2086,11 +2142,16 @@ class Native:
             raise Rejected()
         with self._gate(tid), self.reader.history_process():
             try:
-                _, active, proof = self._continuation_source(m, c, tid, client, turn_id)
+                if idle_proof:
+                    proof = self._idle_source(m, c, client, project)
+                    active = proof == idle_proof and turn_id is None
+                else:
+                    _, active, proof = self._continuation_source(m, c, tid, client, turn_id)
                 queue = self._continuation_queue(tid)
                 if (not active or len(queue) != 1 or not isinstance(queue[0], dict)
                         or queue[0].get("id") != queue_id or queue[0].get("clientUserMessageId") != client
-                        or queue[0].get("input") != expected or self._desktop_turn(c) != turn_id):
+                        or queue[0].get("input") != expected
+                        or (not idle_proof and self._desktop_turn(c) != turn_id)):
                     return False
             except Busy:
                 return False
@@ -2106,7 +2167,10 @@ class Native:
                     return False
                 if self._continuation_queue(tid):
                     raise Busy()
-                _, _, current = self._continuation_source(m, c, tid, client, turn_id)
+                if idle_proof:
+                    current = self._idle_source(m, c, client, project)
+                else:
+                    _, _, current = self._continuation_source(m, c, tid, client, turn_id)
                 if current != proof:
                     raise Busy()
                 return True
@@ -2411,7 +2475,7 @@ class Native:
                 # authorize a second start or an automatic business action.
                 raise Unknown("Unconfirmed fresh conversation") from exc
 
-    def fork_idle(self, m, c, client_id):
+    def fork_idle(self, m, c, client_id, *, idle_proof=None, project=None):
         """Continue a verified idle desktop lock. No business input is sent here."""
         from dialogs import continued_name
 
@@ -2428,6 +2492,8 @@ class Native:
 
         with self._gate(tid):
             if self._live_writer(tid):
+                raise Busy()
+            if idle_proof and self._idle_source(m, c, client_id, project) != idle_proof:
                 raise Busy()
             with closing(self._connect()) as api:
                 args = api.config(m, c)
@@ -2453,11 +2519,87 @@ class Native:
                         raise Rejected()
                     api.call("thread/name/set", threadId=new, name=continued_name(m["name"], new))
                     after, latest = snapshot(api, c)
-                    if latest != before or after.get("updatedAt") != original.get("updatedAt"):
+                    if (latest != before or after.get("updatedAt") != original.get("updatedAt")
+                            or (idle_proof and self._idle_source(m, c, client_id, project) != idle_proof)):
                         raise Rejected()
                     return new
                 except Busy as exc:
                     raise Rejected("Continuation interrupted") from exc
+
+    def archive_duplicate(self, m, source, child):
+        """Archive a redundant intermediate fork only while both writers are ours."""
+        from contextlib import ExitStack
+        from dialogs import continued_name
+
+        attempted = False
+        try:
+            old = self._collaboration_target(m, source, "archive")
+            new = self._collaboration_target(m, child, "archive")
+            root = source["continuedFrom"]
+            project = source["project"] if settings.desktop() else m["archiveProject"]
+            if (not all(isinstance(s, str) and s.strip() for s in (root, project, m["name"]))
+                    or len({old, new, root}) != 3 or child != dict(source, thread=new)):
+                return False
+
+            def snapshot(api, chat):
+                row = api.read(chat)
+                tid = chat["thread"]
+                path = Path(row["path"].removeprefix("\\\\?\\"))
+                turns = row["turns"]
+                if (row.get("archived") or "archived_sessions" in path.parts
+                        or "sessions" not in path.parts or not path.name.endswith(tid + ".jsonl")
+                        or row["ephemeral"] is not False or row.get("section") or row.get("nextCursor")
+                        or row["originator"] != ("banzi" if settings.desktop() else "banzi_community")
+                        or row["projectId"] != project or row.get("attachedToThreadId")
+                        or row.get("parentThreadId") or row.get("canAcceptDirectInput") is False
+                        or row["name"] != continued_name(m["name"], tid)
+                        or (tid == new and row.get("forkedFromId") != old)
+                        or not turns or not _idle_history(turns) or turns[-1]["status"] != "completed"
+                        or any(t.get("itemsView", "full") != "full" or not isinstance(t["items"], list)
+                               for t in turns)):
+                    raise Busy()
+                if api.call("thread/goal/get", threadId=tid)["goal"] is not None:
+                    raise Busy()
+                api._require_idle(chat, row)
+                # Resuming an idle writer alone updates updatedAt. Compare
+                # the actual history, including tool items, across the lock.
+                return row.get("forkedFromId"), path, turns
+
+            with ExitStack() as stack:
+                for tid in sorted((old, new)):
+                    gate = self._gate(tid)
+                    if not gate.acquire(blocking=False):
+                        return False
+                    stack.callback(gate.release)
+                    if tid in self.writers:
+                        return False
+                api = stack.enter_context(closing(self._connect()))
+                # Pin the transport on the first read. Never reopen and archive
+                # on an unverified connection after an app-server restart.
+                stack.enter_context(api.history_process())
+                before = snapshot(api, source)
+                after = snapshot(api, child)
+                count = len(before[2])
+                if len(after[2]) <= count or after[2][:count] != before[2]:
+                    return False
+                # A desktop may own even a completed chat. There is no
+                # compare-and-archive RPC, so don't race either writer.
+                api.resume(m, source, only_idle=True)
+                api.resume(m, child, only_idle=True)
+                if snapshot(api, child) != after or snapshot(api, source) != before:
+                    return False
+                attempted = True
+                if api.call("thread/archive", threadId=old) != {}:
+                    raise Unknown()
+                saved = api.read(source, False)
+                path = Path(saved["path"])
+                if ("archived_sessions" not in path.parts or path.name != Path(before[1]).name):
+                    raise Unknown()
+                return True
+        except Exception as exc:
+            if attempted:
+                raise Unknown("Unconfirmed conversation archive") from exc
+            return False
 
     def send_fresh(self, m, c, payload, client_id):
         tid = self._collaboration_target(m, c, client_id)

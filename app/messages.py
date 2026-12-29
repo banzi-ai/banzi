@@ -408,6 +408,12 @@ def _recovery_marker(turns):
 
 
 def _failure_text(code):
+    if code == "withdrawn":
+        return tr("原对话未接收这条消息，已撤回排队项。接续未完成，本次没有重新提交。",
+                  "The pending message was withdrawn. Continuation failed and the message was not resubmitted.")
+    if code == "unconfirmed":
+        return tr("暂时无法确认原对话是否接收了这条消息。为避免重复执行，请先核对任务进度。",
+                  "Message acceptance is unconfirmed. Check the original conversation before retrying.")
     if code == "size":
         return tr("本次请求超出模型或接口的大小限制，未能安全接续。请先核对已完成的步骤和提交记录，避免重复操作。可将材料分批发来。",
                   "The model or gateway size limit was reached. I could not safely continue. "
@@ -1462,8 +1468,12 @@ class Dispatcher:
             b.update(status=state, **opt)
             if state not in ("提交中", "核实中"):
                 b.pop("queue_text", None)
+            if state not in ("提交中", "核实中"):
+                b.pop("idleOffer", None)
+                b.pop("offerDigest", None)
             if state not in ("排队", "提交中", "核实中"):
                 b.pop("continuedInput", None)
+                b.pop("continuedDigest", None)
                 b.pop("handoff", None)
                 b.pop("directQuote", None)
                 b.pop("groupContext", None)
@@ -1547,14 +1557,19 @@ class Dispatcher:
         except (KeyError, OSError, ValueError, Unknown, Rejected):
             pass
 
+    def _managed_project(self, c):
+        return dialogs.managed_project(self.team, c)
+
     def _handoff(self, api, c, m, group, turn):
         """Move a verified, unconsumed input only after an explicit negative steer."""
         b = group[0]
-        if (not turn or not getattr(type(api), "start_continuation", None)
+        idle = b.get("idleOffer") if turn is None else None
+        if (not (turn or idle) or not getattr(type(api), "start_continuation", None)
                 or not getattr(type(api), "take_queued", None)
                 or not all(isinstance(x.get("queue_text"), str)
                            and x["queue_text"].startswith("【" + x["via"] + "】")
                            and x.get("targetTurn") == turn and x["status"] == "核实中"
+                           and x.get("idleOffer") == idle
                            and not x.get("handoff") and not x.get("continuedInput")
                            and not x.get("guideRequested") and not x.get("turn")
                            and self.valid(self.team.get(), x) and self.check_access(x)
@@ -1583,21 +1598,34 @@ class Dispatcher:
         if not transition("checking"):
             return False
         try:
-            if not api.take_queued(m, c, b["queue_id"], b["client"], expected, turn):
+            options = {}
+            if idle:
+                project = self._managed_project(c)
+                if not project or project != idle["project"]:
+                    transition(None)
+                    return False
+                options = dict(idle_proof=idle["proof"], project=project)
+            if not api.take_queued(m, c, b["queue_id"], b["client"], expected, turn, **options):
                 transition(None)
                 return False
             if not transition("creating"):
                 return False
             name = dialogs.codex_name(self.team, m, logical)
-            child = api.start_continuation(dict(m, name=name), c, b["client"], turn)
+            child = (api.fork_idle(dict(m, name=name), c, b["client"], **options) if idle else
+                     api.start_continuation(dict(m, name=name), c, b["client"], turn))
             with self.s.lock:
                 current = self.team.get()
-                ensure(current["members"].get(m["id"]) == m
+                ensure((not idle or self._managed_project(c) == project)
+                       and current["members"].get(m["id"]) == m
                        and dialogs.matches(self.team, current["chats"].get(c["cid"]), logical)
                        and all(self.valid(current, x) for x in group))
-                dialogs.handoff(self.team, logical, c, child, group)
+                dialogs.handoff(self.team, logical, c, child, group, idle=bool(idle))
         except (Rejected, Unknown, OSError, ValueError, KeyError):
             # Never replay a request whose transfer could not be confirmed.
+            if idle and b.get("handoff") == "creating":
+                for job in group:
+                    self._failed_delivery(job, "withdrawn")
+                return True
             transition("uncertain")
             return False
         self.wake.set()
@@ -1623,6 +1651,13 @@ class Dispatcher:
         if any(x.get("queue_id") != b["queue_id"] or x.get("turn") or x.get("handoff") for x in group):
             return
         if not turns or not in_progress(turns[-1]):
+            if b.get("idleOffer"):
+                # Never treat a queue receipt as execution. An idle item can
+                # move only after a positive withdrawal of this exact input.
+                if self._handoff(api, c, m, group, None):
+                    return True
+                if b.get("handoff") or b["idleOffer"]["project"] != self._managed_project(c):
+                    return False
             # A queued receipt may outlive the process that held the write
             # lock. Age is not proof of consumption. Reconcile the exact
             # native item even when the desktop was busy for over an hour.
@@ -1644,6 +1679,9 @@ class Dispatcher:
                 ])
             except (Rejected, Unknown, OSError):
                 pass
+            return
+        if b.get("idleOffer"):
+            # The desktop may be starting the queued input right now.
             return
         target = turns[-1]["id"]
         if not target or any(x.get("targetTurn", target) != target for x in group):
@@ -1729,7 +1767,8 @@ class Dispatcher:
                 file_ok(c, "附件", f)
         if b.get("queue_id") and b.get("queue_text"):
             return b["queue_text"]
-        if b.get("continuedInput"):
+        if (b.get("continuedInput")
+                and ("continuedDigest" not in b or b["continuedDigest"] == key(b["text"]))):
             return b["continuedInput"]
         if (b.get("plan") or {}).get("referral") and deputy.owner_chat(c):
             # External links and unreviewed files are handled by the service.
@@ -2043,7 +2082,7 @@ class Dispatcher:
                             or self.s.get(j["id"]) != j or not self.valid(fresh, j) for j in pending)):
                     raise Busy()
                 for job, item in zip(pending, payload, strict=True):
-                    job.update(targetTurn=turn, queue_text=item["text"])
+                    job.update(targetTurn=turn, queue_text=item["text"], offerDigest=key(job["text"]))
                 self.s.put_many({j["id"]: j for j in pending})
 
         def conflict():
@@ -2104,6 +2143,33 @@ class Dispatcher:
             except _WriterConflict:
                 continue
 
+        if (getattr(type(api), "offer_idle", None) and same_sender(pending)
+                and all(j["via"] in ("飞书", "web") and not j.get("continuedInput") for j in pending)):
+            project = self._managed_project(target)
+            if project:
+                def reserve(proof):
+                    # Persist the exact input before queue/add. A lost response
+                    # is reconciled by client id, never by sending a new copy.
+                    with self.s.lock:
+                        fresh = self.team.get()
+                        if (self._managed_project(target) != project
+                                or fresh["members"].get(m["id"]) != m
+                                or fresh["chats"].get(c["cid"]) != base
+                                or not dialogs.matches(self.team, base, c)
+                                or dialogs.execution(self.team, c) != target
+                                or not all(self.s.get(j["id"]) == j and self.valid(fresh, j)
+                                           and j.get("client") == client and j["status"] == "提交中"
+                                           for j in pending)):
+                            raise Busy()
+                        now = time.time()
+                        for j, item in zip(pending, payload, strict=True):
+                            j.update(queue_text=item["text"], guideAfter=now + 2, offerDigest=key(j["text"]),
+                                     idleOffer=dict(proof=proof, project=project, at=now))
+                        self.s.put_many({j["id"]: j for j in pending})
+
+                offered = api.offer_idle(m, target, client, payload, project, reserve)
+                if offered is not None:
+                    return offered
         return self._continue_channel(api, base, c, target, m, pending, payload, client, pin_target)
 
     def _continue_channel(self, api, base, c, target, m, pending, payload, client, pin_target, *, declined=None):
@@ -2124,7 +2190,9 @@ class Dispatcher:
                        and fresh["members"].get(m["id"]) == m
                        and dialogs.matches(self.team, base, c)
                        and all(self.valid(fresh, j) for j in pending))
-                next_chat = dialogs.continue_idle(self.team, c, target, successor, pending)
+                next_chat = dialogs.continue_idle(
+                    self.team, c, target, successor, pending,
+                    reason="steer_declined" if declined else "idle_writer_conflict")
         except Busy:
             raise
         except Exception as exc:
@@ -2167,7 +2235,9 @@ class Dispatcher:
                 return False
             with self.s.lock:
                 verify()
-                dialogs.recover_failed(self.team, c, target, tid, job, note, marker)
+                reason = ("context_window_exceeded" if turns[-1]["error"]["codexErrorInfo"]
+                          == "contextWindowExceeded" else "http_413")
+                dialogs.recover_failed(self.team, c, target, tid, job, note, marker, reason=reason)
             self.wake.set()
             return True
         except Exception as exc:
@@ -2223,7 +2293,35 @@ class Dispatcher:
             prior = dialogs.execution_for_receipt(self.team, c, writer)
             self._run_target(cid, tid, t, c, base, m, api, batch, prior)
         if current:
-            return self._run_target(cid, tid, t, c, base, m, api, current, target)
+            result = self._run_target(cid, tid, t, c, base, m, api, current, target)
+            if (target.get("continuedFrom") and self is self._current_task()
+                    and getattr(type(api), "archive_duplicate", None)
+                    and all(j["status"] in ("完成", "飞书已接受") for j in current)):
+                try:
+                    self._organize(base, c, m, api, target)
+                except Exception as exc:
+                    LOG.warning("Continuation cleanup deferred (%s)", type(exc).__name__)
+            return result
+
+    def _organize(self, base, c, m, api, target):
+        with self.s.lock:
+            fresh = self.team.get()
+            if (fresh["chats"].get(c["cid"]) != base or c["cid"] in fresh["revoked"]
+                    or fresh["members"].get(m["id"]) != m
+                    or not dialogs.matches(self.team, base, c)
+                    or dialogs.execution(self.team, c) != target
+                    or len(dialogs._continuations(self.team, c)[1]) < 2):
+                return
+            delivered, blocked = set(), set()
+            for job in self.batch(c["cid"]):
+                if job.get("thread") != c["thread"]:
+                    continue
+                if job["status"] in self.IN_FLIGHT:
+                    return
+                success = (job.get("turn") and (job["status"] == "完成"
+                           or (job["status"] == "飞书已接受" and job.get("receipts"))))
+                (delivered if success else blocked).add(job.get("executionThread", c["thread"]))
+        dialogs.archive_one(self.team, c, m, api, delivered - blocked)
 
     def _run_target(self, cid, tid, t, c, base, m, api, todo, target):
         turns = None
@@ -2270,6 +2368,11 @@ class Dispatcher:
                         self.change(b, "核实中", queue_id=queued)
                 if b["status"] != "核实中":
                     self.change(b, "核实中")
+                if (b.get("idleOffer") and time.time() - b["idleOffer"]["at"] > 120
+                        and (not b.get("queue_id") or b.get("handoff"))):
+                    # A crash or lost RPC response cannot authorize another submission.
+                    self._failed_delivery(b, "unconfirmed")
+                    continue
                 if b["via"] != Collaboration.VIA and self.guide(api, target, m, b, todo, turns):
                     return
                 continue
@@ -2606,6 +2709,8 @@ class Dispatcher:
         else:
             for b, item in zip(pending, payload, strict=True):
                 if action == "已入原队列":
+                    if b.get("idleOffer"):
+                        b["guideAfter"] = time.time() + 2
                     self.change(b, "核实中", queue_id=tid, queue_text=item["text"])
                 else:
                     self.change(b, action, turn=tid)
