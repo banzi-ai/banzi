@@ -111,6 +111,27 @@ def handoff(team, chat, source, tid, records):
         _wake_sidebar(team)
 
 
+def recover_failed(team, chat, source, tid, job, note, marker):
+    """Publish a verified empty writer and its one retry as a single update."""
+    with team.s.lock:
+        slot, chain = _continuations(team, chat)
+        ensure(slot and execution(team, chat) == source and isinstance(tid, str) and tid.strip()
+               and tid not in chain and tid != chat["thread"])
+        ensure(job["cid"] == chat["cid"] and job["thread"] == chat["thread"]
+               and job.get("executionThread", job["thread"]) == source["thread"]
+               and job["status"] == "已提交" and job.get("recovery") == "creating"
+               and job.get("client") and job.get("turn") and team.s.get(job["id"]) == job)
+        row = dict(job, status="排队", recovery="moved", recoveredFrom=job["turn"],
+                   recoveryMarker=key(marker), recoveryText=key(job["text"]),
+                   executionThread=tid, continuedInput=note+"\n"+marker)
+        for field in ("turn", "client", "queue_id", "queue_text", "targetTurn", "handoff",
+                      "guideAfter", "guideReason", "guideAttempts", "guideRequested",
+                      "guided", "requestStartNs"):
+            row.pop(field, None)
+        team.s.put_many({slot: [*chain, tid], row["id"]: row})
+        _wake_sidebar(team)
+
+
 def idle_revision(api, chat):
     """Check the original thread and queue without loading a long transcript."""
     try:

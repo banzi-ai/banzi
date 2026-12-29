@@ -629,6 +629,113 @@ class Collaboration(Fixture):
     def methods(self):
         return [c.args[0] for c in self.api.call.call_args_list]
 
+    def submit_fresh(self):
+        return self.client.send_fresh(self.member, self.c, self.payload, "client")
+
+    def test_fresh_submission_keeps_normal_writer_feedback_and_approvals(self):
+        for desktop in (False, True):
+            for guest in (False, True):
+                with self.subTest(guest=guest, desktop=desktop):
+                    self.target(guest=guest, desktop=desktop)
+                    self.post["turns"] = []
+                    self.client.report_bridge = Mock()
+                    self.assertEqual(self.submit_fresh(), ("new", "已提交"))
+                    self.assertEqual(self.methods(), [
+                        "thread/read", "thread/queue/list", "thread/resume",
+                        "thread/read", "thread/queue/list", "turn/start",
+                    ])
+                    self.api.call.assert_called_with(
+                        "turn/start", threadId="thread", input=self.payload,
+                        clientUserMessageId="client", model="demo", effort="medium",
+                    )
+                    self.assertIs(self.client.writers["thread"], self.api)
+                    self.assertIs(self.api._feedback, self.client._feedback)
+                    self.assertIs(self.api._approvals.bridge, self.client.report_bridge)
+                    self.assertFalse(self.api._approvals.starting)
+                    self.assertEqual(self.api._input_client, "client")
+                    self.assertIsNone(self.api.collaboration)
+                    with self.assertRaises(native.Rejected):
+                        self.submit_fresh()
+                    self.assertEqual(self.methods().count("turn/start"), 1)
+                    self.client._enqueue.assert_not_called()
+
+    def test_fresh_submission_uses_task_transport_from_older_generation(self):
+        self.target()
+        self.post["turns"] = []
+
+        class Previous(native._Connection):
+            send_fresh = None
+            send = Mock(side_effect=AssertionError("unsafe send"))
+            call = self.api.call
+
+        with native.task_writer(Previous):
+            self.assertEqual(self.submit_fresh(), ("new", "已提交"))
+        writer = self.client.writers["thread"]
+        self.assertIs(type(writer), Previous)
+        self.assertIsNone(writer.collaboration)
+        self.client._connect.assert_not_called()
+        Previous.send.assert_not_called()
+
+    def test_fresh_submission_rejects_activity_without_steering_queueing_or_forking(self):
+        for case in ("old", "fork", "attached", "before", "after", "unread", "queued",
+                     "cursor", "locked", "disconnected", "started", "profile", "wrong-project"):
+            with self.subTest(case=case):
+                self.target(desktop=True)
+                if case != "old":
+                    self.post["turns"] = []
+                if case == "fork":
+                    self.post["forkedFromId"] = "unexpected"
+                if case == "attached":
+                    self.post["attachedToThreadId"] = "unexpected"
+                if case == "before":
+                    self.pre["status"] = dict(type="active")
+                if case == "after":
+                    self.post["status"] = dict(type="active")
+                if case == "unread":
+                    self.post.pop("turns")
+                if case == "queued":
+                    self.queue[1]["data"] = [dict(id="already-queued")]
+                if case == "cursor":
+                    self.queue[0]["nextCursor"] = "more"
+                if case == "locked":
+                    self.resume = native.OtherWriter("thread/resume")
+                if case == "disconnected":
+                    self.resume = native.Unknown("connection")
+                if case == "started":
+                    self.api.started = "active"
+                if case == "profile":
+                    self.resume["activePermissionProfile"]["id"] = "unexpected"
+                if case == "wrong-project":
+                    self.post["projectId"] = "other"
+                with self.assertRaises(native.Rejected):
+                    self.submit_fresh()
+                self.assertTrue(set(self.methods()) <= {"thread/read", "thread/resume", "thread/queue/list"})
+                self.client._enqueue.assert_not_called()
+                self.api.close.assert_called_once()
+
+    def test_fresh_submission_never_replays_uncertain_or_conflicting_receipts(self):
+        for receipt in (native.Unknown(), OSError(), None, dict(turn=dict(id="")),
+                        dict(threadId="another", turn=dict(id="new")),
+                        dict(turn=dict(id="new", clientUserMessageId="another")),
+                        native.Busy(), native.OtherWriter()):
+            with self.subTest(receipt=receipt):
+                self.target()
+                self.post["turns"] = []
+                self.receipt = receipt
+                rejected = isinstance(receipt, native.Rejected)
+                with self.assertRaises(native.Rejected if rejected else native.Unknown):
+                    self.submit_fresh()
+                if rejected:
+                    self.api.close.assert_called_once()
+                else:
+                    self.assertIs(self.client.writers["thread"], self.api)
+                    self.assertEqual(self.api.pending_client, "client")
+                    with self.assertRaises(native.Rejected):
+                        self.submit_fresh()
+                self.assertIsNone(self.api.collaboration)
+                self.assertEqual(self.methods().count("turn/start"), 1)
+                self.client._enqueue.assert_not_called()
+
     def active_collaboration(self, lost=False):
         self.api.proc = Mock()
         self.api.proc.poll.return_value = None
@@ -1967,6 +2074,191 @@ class ChannelContinuation(Fixture):
 
     def fork(self):
         return self.client.fork_idle(self.member, self.c, "fresh")
+
+    def failed_source(self, guest=False, *, desktop=False, paged=True):
+        from copy import deepcopy
+
+        self.target(guest)
+        if desktop:
+            self.c["project"] = "visible"
+        else:
+            self.old["projectId"] = None
+        self.failed = dict(id="failed", status="failed", completedAt=42, items=[
+            dict(type="userMessage", clientId="original", content=[dict(type="text", text="Request")]),
+        ], error=dict(codexErrorInfo="contextWindowExceeded"))
+        self.expected = deepcopy(self.failed)
+        self.old["turns"].append(self.failed)
+        self.child.update(turns=[], forkedFromId=None, projectId=self.old["projectId"])
+
+        def rpc(method, **params):
+            if method == "thread/start":
+                self.calls.append((method, None))
+                self.assertEqual(params["cwd"], self.c["cwd"])
+                self.assertNotIn("threadId", params)
+                self.assertNotIn("input", params)
+                self.assertFalse(params["ephemeral"])
+                self.assertFalse(params["allowProviderModelFallback"])
+                self.assertEqual(params["model"], self.member["model"])
+                self.assertEqual(params["config"]["model_reasoning_effort"], self.member["effort"])
+                self.assertEqual(params.get("projectId"), self.old["projectId"])
+                self.assertEqual(params["permissions"], ":workspace")
+                if guest:
+                    self.assertIs(params["config"]["features.memories"], False)
+                result = deepcopy(self.receipt)
+                if self.step:
+                    self.step(method, None, result)
+                return result
+            tid = params["threadId"]
+            if method == "thread/turns/list":
+                self.assertEqual(tid, "thread")
+                if not paged:
+                    raise native.Rejected()
+                rows = list(reversed(self.old["turns"]))
+                if params["itemsView"] == "notLoaded":
+                    rows = [dict(t, itemsView="notLoaded", items=[]) for t in rows]
+                return dict(itemsRevision="rev", data=deepcopy(rows[:params["limit"]]),
+                            nextCursor="older" if params["limit"] < len(rows) else None)
+            if method == "thread/read" and paged and tid == "thread":
+                self.assertFalse(params["includeTurns"], "must not read previous media")
+                r = self.rpc(method, **params)
+                r["thread"]["turns"] = []
+                return r
+            if method == "thread/name/set":
+                self.child["name"] = params["name"]
+            if method == "thread/settings/update":
+                self.assertEqual(params, dict(threadId="child", model="demo", effort="medium"))
+                return {}
+            return self.rpc(method, **params)
+
+        self.writer.call = Mock(side_effect=rpc)
+
+    def fresh(self):
+        return self.client.start_fresh(self.member, self.c, "original", "failed", expected_turn=self.expected)
+
+    def test_fresh_after_delivery_releases_failed_writer(self):
+        for confirmed in (False, True):
+            for paged in (False, True):
+                with self.subTest(confirmed=confirmed, paged=paged):
+                    self.failed_source(paged=paged)
+                    if not paged:
+                        self.old["turns"][0].update(status="interrupted", completedAt=None)
+                    self.old["status"] = {"type": "idle"}
+                    prior = native._Connection(self.root)
+                    prior.resumed = "thread"
+                    prior.turn = prior.started = "failed"
+                    prior.completed = "failed" if confirmed else None
+                    prior.close = Mock()
+                    prior.call = Mock(side_effect=self.rpc)
+                    self.client.writers["thread"] = prior
+                    self.client.reader.call = self.writer.call
+                    turns = (self.client.delivery_turns(self.c, [dict(turn="failed")]) if paged
+                             else self.client.read(self.c)["turns"])
+                    self.assertEqual(turns[-1], self.failed)
+                    self.assertNotIn("thread", self.client.writers)
+                    prior.close.assert_called_once()
+                    self.expected = dict(turns[-1], durationMs=77, itemsView="full")
+                    self.assertEqual(self.fresh(), "child")
+                    self.assertEqual(self.calls.count(("thread/start", None)), 1)
+
+    def test_fresh_owner_dm_group_retain_scope_but_no_history_or_turn(self):
+        for desktop in (False, True):
+            for kind in ("owner", "dm", "group"):
+                with self.subTest(desktop=desktop, kind=kind):
+                    self.failed_source(kind != "owner", desktop=desktop, paged=kind != "dm")
+                    self.c["group"] = kind == "group"
+                    with patch.object(settings, "desktop", return_value=desktop), \
+                         patch("native.desktop_proof", return_value="workspace:verified"), \
+                         patch("native.desktop_handoff_policy", return_value=True):
+                        self.assertEqual(self.fresh(), "child")
+                    self.assertEqual(self.calls.count(("thread/start", None)), 1)
+                    self.assertNotIn(("thread/fork", "thread"), self.calls)
+                    self.assertEqual(self.child["turns"], [])
+                    self.assertTrue(self.child["name"].endswith("child"))
+                    self.assertEqual(self.c["thread"], "thread")
+                    self.assertEqual(self.failed, self.expected)
+                    self.client._enqueue.assert_not_called()
+                    self.writer.close.assert_called_once()
+
+    def test_fresh_refuses_active_unrelated_partial_or_changed_source(self):
+        for case in ("writer", "unfinished", "other-client", "wrong-turn", "queued", "cursor",
+                     "different-error", "other-item", "incomplete", "partial", "active", "previous",
+                     "will-retry", "more-input"):
+            with self.subTest(case=case):
+                self.failed_source()
+                if case == "writer":
+                    self.client.writers["thread"] = object()
+                if case == "unfinished":
+                    self.failed["completedAt"] = None
+                if case == "other-client":
+                    self.failed["items"][0]["clientId"] = "someone-else"
+                if case == "wrong-turn":
+                    self.failed["id"] = "another"
+                if case == "different-error":
+                    self.failed["error"]["codexErrorInfo"] = "usageLimitExceeded"
+                if case == "will-retry":
+                    self.failed["error"]["willRetry"] = True
+                if case == "more-input":
+                    self.failed["items"].insert(0, dict(type="userMessage", clientId="other"))
+                    self.expected = self.failed
+                if case == "other-item":
+                    self.failed["items"].append(dict(type="commandExecution", status="completed"))
+                if case == "incomplete":
+                    self.failed["status"] = "inProgress"
+                if case == "partial":
+                    self.failed["itemsView"] = "notLoaded"
+                if case == "active":
+                    self.old["status"] = dict(type="active")
+                if case == "previous":
+                    self.old["turns"][0]["status"] = "inProgress"
+
+                def change(method, tid, result):
+                    if method == "thread/queue/list":
+                        if case == "queued":
+                            result["data"] = [{"id": "queued"}]
+                        if case == "cursor":
+                            result["nextCursor"] = "next"
+                self.step = change
+                with self.assertRaises((native.Busy, native.Rejected)):
+                    self.fresh()
+                self.assertNotIn(("thread/start", None), self.calls)
+
+    def test_fresh_rechecks_both_threads_and_never_retries_an_uncertain_start(self):
+        for case in ("name", "project", "permission", "fork", "active-child", "lost", "same-id",
+                     "child-history", "child-queue", "late-work", "source-revision", "source-queue"):
+            with self.subTest(case=case):
+                self.failed_source(guest=True)
+
+                def change(method, tid, result):
+                    if method == "thread/start":
+                        if case == "lost":
+                            raise native.Unknown()
+                        if case == "same-id":
+                            result["thread"]["id"] = self.c["thread"]
+                        if case == "permission":
+                            result["activePermissionProfile"]["id"] = "wrong"
+                        if case == "fork":
+                            result["thread"]["forkedFromId"] = "other"
+                    if method == "thread/name/set":
+                        if case == "name":
+                            self.child["name"] = "wrong"
+                        if case == "project":
+                            self.child["projectId"] = "wrong"
+                        if case == "active-child":
+                            self.child["status"] = dict(type="active")
+                        if case == "child-history":
+                            self.child["turns"].append(self.failed)
+                        if case == "late-work":
+                            self.failed["items"].append(dict(type="commandExecution", status="completed"))
+                        if case == "source-revision":
+                            self.old["updatedAt"] += 1
+                    if method == "thread/queue/list" and "name" in self.child and (
+                            (tid == "thread" and case == "source-queue") or (tid == "child" and case == "child-queue")):
+                        result["data"] = [dict(id="later")]
+                self.step = change
+                with self.assertRaises(native.Unknown):
+                    self.fresh()
+                self.assertEqual(self.calls.count(("thread/start", None)), 1)
+                self.client._enqueue.assert_not_called()
 
     def test_idle_owner_group_and_dm_keep_history_and_permissions(self):
         for kind in ("owner", "group", "dm"):

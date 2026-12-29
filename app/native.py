@@ -1179,7 +1179,7 @@ class _Connection:
         params.update(thread_permissions(c, self.guest))
         return params
 
-    def create(self, m, c):
+    def create(self, m, c, *, fresh_from=None):
         args = self.config(m, c)
         if settings.desktop():
             args["projectId"] = c["project"]
@@ -1191,6 +1191,18 @@ class _Connection:
         if not same(t["cwd"], c["cwd"]):
             raise Rejected(tr("工作目录不匹配", "Working directory mismatch."))
         tid = t["id"]
+        name = m["name"]
+        if fresh_from is not None:
+            from dialogs import continued_name
+
+            # Reject a stale start receipt before writing metadata to any thread.
+            if (not isinstance(tid, str) or not tid.strip() or tid == fresh_from["id"]
+                    or t.get("forkedFromId") or t.get("attachedToThreadId")
+                    or t.get("turns") != [] or t.get("canAcceptDirectInput") is False
+                    or response.get("model", args["model"]) != args["model"]
+                    or (not settings.desktop() and t.get("projectId") != fresh_from.get("projectId"))):
+                raise Rejected()
+            name = continued_name(name, tid)
         if settings.desktop():
             if not t.get("projectId"):
                 self.call(
@@ -1198,7 +1210,7 @@ class _Connection:
                 )
             elif t["projectId"] != c["project"]:
                 raise Rejected(tr("项目归属待核", "Project ownership mismatch."))
-        self.call("thread/name/set", threadId=tid, name=m["name"])
+        self.call("thread/name/set", threadId=tid, name=name)
         self.call(
             "thread/settings/update", threadId=tid, **_model_args(m)
         )
@@ -1284,6 +1296,35 @@ class _Connection:
                 raise Unknown(tr("请核对原协作轮次", "Reconcile the original collaboration."))
             opts = dict(input=payload, threadId=c["thread"], clientUserMessageId=client_id)
             return _Connection._start_verified(self, m, opts, prior={t["id"] for t in turns})
+
+    def send_fresh(self, m, c, payload, client_id):
+        """Reserve the empty successor and submit its first turn, without steering."""
+        with self.history_process():
+            try:
+                self.resume(m, c, only_idle=True)
+                thread = self.read(c)
+                self._require_idle(c, thread)
+                if (thread.get("turns") != [] or thread.get("forkedFromId")
+                        or thread.get("attachedToThreadId") or thread.get("nextCursor")
+                        or thread.get("canAcceptDirectInput") is False):
+                    raise Rejected()
+            except Exception as exc:
+                # No input was sent. Even an active desktop writer cannot
+                # redirect this request to its queue or to a second fork.
+                raise Rejected("Fresh conversation unavailable") from exc
+            opts = dict(input=payload, threadId=c["thread"], clientUserMessageId=client_id)
+            try:
+                # Use the strict receipt checks in the host's start protocol.
+                # This remains a normal message for approvals and follow-ups.
+                result = _Connection._start_verified(self, m, opts, prior=set())
+                self._input_client = client_id
+                return result
+            except Rejected as exc:
+                raise Rejected("Fresh submission refused") from exc
+            except Exception as exc:
+                raise Unknown("Unconfirmed fresh submission") from exc
+            finally:
+                self.collaboration = None
 
     def steer_collaboration(self, c, payload, client_id, turn_id):
         # Never resume a thread or let call() start a replacement process. A
@@ -2298,6 +2339,78 @@ class Native:
                 # The dispatcher must not try another creation or submit input.
                 raise Unknown("Unconfirmed continuation") from exc
 
+    def start_fresh(self, m, c, client, turn_id, *, expected_turn=None):
+        """Create an empty thread after a verified failure. Never submit input here."""
+        from dialogs import continued_name
+
+        tid = self._collaboration_target(m, c, client)
+
+        def header(turn):
+            return turn.get("id"), turn.get("status"), turn.get("completedAt")
+
+        def proof(turn):
+            # thread/read and turns/list can disagree on display metadata.
+            if (not isinstance(turn, dict) or not isinstance(turn.get("error"), dict)
+                    or turn.get("willRetry") or turn["error"].get("willRetry")
+                    or turn.get("itemsView", "full") != "full"
+                    or not isinstance(turn.get("items"), list)
+                    or any(not isinstance(i, dict) for i in turn["items"])):
+                raise Busy()
+            return header(turn), turn["error"].get("codexErrorInfo"), turn["items"]
+
+        def snapshot(api):
+            if self._live_writer(tid) or self._collaboration_target(m, c, client) != tid:
+                raise Busy()
+            meta = api.read(c, False)
+            # Avoid loading old media from the oversized conversation. Require
+            # every turn header and the entire last turn, never a summary.
+            headers = self._writer_headers(api, tid)
+            if headers is not None:
+                page = self._history_page(api, tid, None, 1)
+                if (not page or len(page["data"]) != 1 or not _idle_history(headers[::-1])
+                        or header(page["data"][0]) != header(headers[0])):
+                    raise Busy()
+                last, revision = page["data"][0], page.get("itemsRevision")
+            else:
+                meta = api.read(c)
+                turns = meta.get("turns")
+                if (not turns or not _idle_history(turns) or meta.get("nextCursor")
+                        or any(t.get("itemsView", "full") != "full"
+                               or not isinstance(t.get("items"), list) for t in turns)):
+                    raise Busy()
+                headers, last, revision = turns[::-1], turns[-1], None
+            current = proof(last)
+            messages = [i for i in last["items"] if i.get("type") == "userMessage"]
+            if (last["id"] != turn_id or last["status"] != "failed" or len(messages) != 1
+                    or (messages[0].get("clientId") or messages[0].get("id")) != client
+                    or (expected_turn is not None and current != proof(expected_turn))
+                    or meta.get("attachedToThreadId") or meta.get("canAcceptDirectInput") is False
+                    or (settings.desktop() and not self.guest and not desktop_handoff_policy(c, meta, m))):
+                raise Busy()
+            policy = self._queue_proof(c, meta)
+            api._require_idle(c, meta)
+            return meta, (meta.get("projectId"), meta.get("updatedAt"), policy, revision,
+                          [header(t) for t in headers], current)
+
+        with self._gate(tid), closing(self._connect()) as api, api.history_process():
+            source, before = snapshot(api)
+            try:
+                new = api.create(m, c, fresh_from=source)
+                target = dict(c, thread=new)
+                child = api.read(target)
+                api._require_idle(target, child)
+                if (child.get("turns") != [] or child.get("forkedFromId")
+                        or child.get("attachedToThreadId") or child.get("canAcceptDirectInput") is False
+                        or child.get("projectId") != source.get("projectId")
+                        or child.get("name") != continued_name(m["name"], new)
+                        or snapshot(api)[1] != before):
+                    raise Rejected()
+                return new
+            except Exception as exc:
+                # A lost thread/start receipt or changed original must never
+                # authorize a second start or an automatic business action.
+                raise Unknown("Unconfirmed fresh conversation") from exc
+
     def fork_idle(self, m, c, client_id):
         """Continue a verified idle desktop lock. No business input is sent here."""
         from dialogs import continued_name
@@ -2345,6 +2458,13 @@ class Native:
                     return new
                 except Busy as exc:
                     raise Rejected("Continuation interrupted") from exc
+
+    def send_fresh(self, m, c, payload, client_id):
+        tid = self._collaboration_target(m, c, client_id)
+        with self._gate(tid):
+            if self._live_writer(tid) is not None:
+                raise Rejected("Fresh conversation is in use")
+            return self._new_writer(m, c, payload, client_id, fresh=True)
 
     def send_channel(self, m, c, payload, client_id, pin_target):
         tid = c["thread"]
@@ -2461,7 +2581,7 @@ class Native:
         if bridge is not None:
             api._approvals = _WriterApprovals(api, bridge, c)
 
-    def _new_writer(self, m, c, payload, client_id, *, collaboration=False, pin_target=None):
+    def _new_writer(self, m, c, payload, client_id, *, collaboration=False, pin_target=None, fresh=False):
         tid = c["thread"]
         connection = _task_connection.get()
         api = (self._connect() if connection is None or connection is _Connection
@@ -2471,11 +2591,18 @@ class Native:
         self._bind_approvals(api, c)
         keep = False
         try:
-            send = api.send_collaboration if collaboration else api.send
-            result = send(m, c, payload, client_id)
+            if fresh:
+                # The transport can belong to the host generation, which
+                # predates send_fresh. Use this generation's preflight checks.
+                result = _Connection.send_fresh(api, m, c, payload, client_id)
+            else:
+                send = api.send_collaboration if collaboration else api.send
+                result = send(m, c, payload, client_id)
             keep = True
             return result
         except OtherWriter as error:
+            if fresh:
+                raise Rejected("Fresh conversation is in use") from error
             if collaboration:
                 if str(error) != "thread/resume":
                     raise

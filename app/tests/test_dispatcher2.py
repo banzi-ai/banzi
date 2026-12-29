@@ -161,6 +161,232 @@ class DispatcherTest(TestCase):
         uid = group_uid("deputy", self.binding["version"], x["chat"])
         return self.team.get()["chats"].get(uid + ":deputy")
 
+    def fresh_api(self, hook=None):
+        api = self.team.mockapi
+        self.send_fresh = self.enterContext(patch.object(api, "send_fresh", side_effect=api.send, create=True))
+        def fresh(m, target, client, turn_id, *, expected_turn):
+            self.assertEqual(expected_turn, self.current(target))
+            self.assertEqual(client, expected_turn["items"][0]["clientId"])
+            self.assertEqual(turn_id, expected_turn["id"])
+            tid = api.create(m, target)
+            if hook:
+                hook()
+            return tid
+        return self.enterContext(patch.object(api, "start_fresh", side_effect=fresh, create=True))
+
+    def fail_turn(self, c, info="contextWindowExceeded"):
+        self.current(c).update(status="failed", completedAt=time.time(),
+                               error=dict(message="private error 413", codexErrorInfo=info))
+
+    def test_size_recovery_dm_keeps_only_last_progress_and_restarts_once(self):
+        fresh = self.fresh_api()
+        c = self.receive()
+        self.pump(c)
+        self.current(c)["items"].append(dict(type="imageView", data="private-image"*10000))
+        self.finish(c, "step one complete")
+        self.receive(2, "next step")
+        self.pump(c)
+        self.fail_turn(c, {"httpConnectionFailed": {"httpStatusCode": 413}})
+        self.pump(c)
+        target = dialogs.execution(self.team, c)
+        self.assertNotEqual(c["thread"], target["thread"])
+        self.assertEqual(self.team.mockapi.threads[target["thread"]]["turns"], [])
+        self.start_dispatcher()
+        self.pump(c, 2)
+        note = self.current(target)["items"][0]["content"][0]["text"]
+        self.assertIn("step one complete", note)
+        self.assertIn("next step", note)
+        self.assertNotIn("private", note)
+        self.assertNotIn("First", note)
+        self.assertNotIn("【接续】", str(self.d.history(c, owner_view=True)))
+        self.finish(target)
+        self.receive(2, "next step")
+        self.pump(c, 3)
+        self.assertEqual([r["text"] for r in self.sent()], ["收到", "step one complete", "收到", "Done"])
+        self.assertEqual(len(self.team.mockapi.threads[c["thread"]]["turns"]), 2)
+        fresh.assert_called_once()
+
+    def test_size_recovery_group_file_and_failure_status_exactly_once(self):
+        from uuid import uuid4
+        stage = self.team.s.root / "接收" / self.binding["version"]
+        stage.mkdir(parents=True, exist_ok=True)
+        f = str(uuid4()) + ".zip"
+        (stage / f).write_bytes(b"private archive")
+        proof = dict(ok=True, group=True, groupFileSource="quoted", groupFiles=[f],
+                     groupFileNames={f: "example.zip"},
+                     groupContext=[dict(at=2995, speaker="Guest", text="Prior discussion")])
+        with patch.object(self.b.pipes["deputy"], "call", return_value=proof):
+            c = self.group_message(3, text="Review", groupQuote={"message":"om_original", "proof":"a"*64})
+        fresh = self.fresh_api()
+        self.pump(c)
+        original = self.current(c)["items"][0]["content"][0]["text"]
+        self.assertIn("附件原件", original)
+        self.fail_turn(c)
+        self.pump(c, 2)
+        target = dialogs.execution(self.team, c)
+        self.assertTrue(self.current(target)["items"][0]["content"][0]["text"].startswith(original+"\n"))
+        self.fail_turn(target)
+        self.pump(c, 3)
+        self.start_dispatcher()
+        self.pump(c, 2)
+        fresh.assert_called_once()
+        self.assertEqual(len(self.sent()), 2)
+        notice = self.sent()[-1]
+        self.assertEqual((notice["chat"],notice["message"]), ("oc_room","om_group3"))
+        self.assertIn("停止自动重试", notice["text"])
+        self.assertNotIn("private", str(notice))
+        self.assertEqual(self.d.history(c, owner_view=True)[-1]["text"], notice["text"])
+
+    def test_size_recovery_web_no_feishu_or_repeated_retry(self):
+        fresh = self.fresh_api()
+        c = self.app.owner("deputy")
+        self.d.accept(c, "web1", "Please review")
+        self.pump(c)
+        self.fail_turn(c)
+        self.pump(c, 2)
+        target = dialogs.execution(self.team, c)
+        self.fail_turn(target)
+        self.pump(c, 3)
+        fresh.assert_called_once()
+        self.assertIn("停止自动重试", self.d.history(c)[-1]["text"])
+        self.assertEqual(self.sent(), [])
+
+    def test_size_recovery_never_replays_tools_unknown_state_or_changed_input(self):
+        fresh = self.fresh_api()
+        for n, kind in enumerate(("commandExecution", "mcpToolCall", "fileChange", "agentMessage",
+                                  "unknown", "partial", "edited", "wrong-client", "multi", "plan"), 1):
+            c = self.receive(n, who="User"+str(n))
+            self.pump(c)
+            turn = self.current(c)
+            if kind == "partial":
+                turn["itemsView"] = "notLoaded"
+            elif kind == "edited":
+                turn["items"][0]["content"][0]["text"] += " changed"
+            elif kind == "wrong-client":
+                turn["items"][0]["clientId"] = "other"
+            elif kind == "multi":
+                turn["items"].append(turn["items"][0])
+            elif kind == "plan":
+                job, = self.d.batch(c["cid"])
+                self.d.change(job, job["status"], plan={"id": "dummy"})
+            else:
+                turn["items"].append(dict(type=kind, text="private body"))
+            self.fail_turn(c)
+            self.pump(c, 2)
+            self.assertEqual(dialogs.execution(self.team,c), c)
+            self.assertIn("未能安全接续", self.sent()[-1]["text"])
+        fresh.assert_not_called()
+
+    def test_size_recovery_skips_reconnect_and_unrelated_failures(self):
+        fresh = self.fresh_api()
+        for n, info in enumerate((None, "other", "responseStreamDisconnected",
+                                  {"httpConnectionFailed":{"httpStatusCode":503}},
+                                  {"other":{"httpStatusCode":413}}), 1):
+            c = self.receive(n, who="User"+str(n))
+            self.pump(c)
+            turn = self.current(c)
+            turn["error"] = dict(codexErrorInfo="contextWindowExceeded")
+            self.pump(c)
+            self.fail_turn(c)
+            turn["error"]["willRetry"] = True
+            self.pump(c, 2)
+            self.assertEqual(self.sent()[-1]["text"], "收到")
+            self.fail_turn(c, info)
+            self.pump(c, 2)
+            self.assertIn("本次执行失败", self.sent()[-1]["text"])
+            self.assertNotIn("private", self.sent()[-1]["text"])
+        fresh.assert_not_called()
+
+    def test_size_recovery_lost_creation_receipt_or_restart_never_creates_twice(self):
+        def lost():
+            raise Unknown()
+        fresh = self.fresh_api(lost)
+        c = self.receive()
+        self.pump(c)
+        self.fail_turn(c)
+        self.pump(c, 2)
+        self.assertEqual(dialogs.execution(self.team,c), c)
+        self.assertIn("接续未完成", self.sent()[-1]["text"])
+        other = self.receive(2, who="B")
+        self.pump(other)
+        self.fail_turn(other)
+        job, = self.d.batch(other["cid"])
+        self.d.change(job, job["status"], recovery="creating")
+        self.start_dispatcher()
+        self.pump(other, 2)
+        fresh.assert_called_once()
+        self.assertEqual(dialogs.execution(self.team,other), other)
+        self.assertEqual(len(self.sent()), 4)
+
+    def test_size_recovery_revoked_while_creating_leaves_writer_unchanged(self):
+        c = self.receive()
+        fresh = self.fresh_api(lambda: self.d.stop(c["cid"]))
+        self.pump(c)
+        self.fail_turn(c)
+        self.pump(c, 3)
+        fresh.assert_called_once()
+        self.assertEqual(dialogs.execution(self.team,c), c)
+        self.assertEqual(self.d.batch()[0]["status"], "已停止")
+        self.assertEqual([r["text"] for r in self.sent()], ["收到"])
+
+    def test_size_recovery_edited_dm_and_busy_new_writer_never_steer(self):
+        fresh = self.fresh_api()
+        for n in (1, 2):
+            c = self.receive(n, who="User"+str(n))
+            self.pump(c)
+            self.fail_turn(c)
+            self.pump(c)
+            if n == 1:
+                job, = self.d.batch(c["cid"])
+                self.d.change(job, "排队", text="Cancel", editedDM=True)
+            else:
+                self.send_fresh.side_effect = Busy()
+            self.pump(c, 3)
+            self.assertIn("接续未完成", self.sent()[-1]["text"])
+            self.assertEqual(self.team.mockapi.threads[dialogs.execution(self.team,c)["thread"]]["turns"], [])
+        self.assertEqual(fresh.call_count, 2)
+        self.send_fresh.assert_called_once()
+
+    def test_size_recovery_uncertain_send_reconciles_original_client_without_replay(self):
+        fresh = self.fresh_api()
+        c = self.receive()
+        self.pump(c)
+        self.fail_turn(c)
+        def lost(*args):
+            self.writer.send(*args)
+            raise Unknown()
+        self.send_fresh.side_effect = lost
+        self.pump(c, 2)
+        self.assertEqual(self.d.batch()[0]["status"], "核实中")
+        history = self.d.history(c, owner_view=True)
+        self.assertNotIn("【接续】", str(history))
+        self.assertIn("First", str(history))
+        self.start_dispatcher()
+        self.pump(c, 2)
+        self.finish(dialogs.execution(self.team,c))
+        fresh.assert_called_once()
+        self.send_fresh.assert_called_once()
+        self.assertEqual([r["text"] for r in self.sent()], ["收到", "Done"])
+
+    def test_size_recovery_rejection_during_access_outage_only_retries_notice(self):
+        fresh = self.fresh_api()
+        c = self.receive()
+        self.pump(c)
+        self.fail_turn(c)
+        self.pump(c)
+        self.send_fresh.side_effect = Rejected()
+        with patch.object(self.d, "check_access", side_effect=lambda b: not b.get("pendingFailure")):
+            self.pump(c, 2)
+        self.assertEqual(self.d.batch()[0]["pendingFailure"], "recovery")
+        self.assertEqual(len(self.sent()), 1)
+        self.start_dispatcher()
+        self.pump(c, 3)
+        self.assertEqual(len(self.sent()), 2)
+        self.assertIn("接续未完成", self.sent()[-1]["text"])
+        self.assertEqual(self.team.mockapi.threads[dialogs.execution(self.team,c)["thread"]]["turns"], [])
+        fresh.assert_called_once()
+        self.send_fresh.assert_called_once()
+
     def test_peer_mention_keeps_group_route_across_restart_and_unbinding(self):
         t = self.team.get()
         t["members"]["helper"] = dict(t["members"]["deputy"], id="helper", name="Helper")
