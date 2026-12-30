@@ -141,6 +141,63 @@ class NativeIdleDelivery(unittest.TestCase):
         self.assertEqual(self.api.fork_idle(self.member, self.chat, "fresh"), "child")
         self.assertEqual(self.child["turns"], self.parent["turns"])
 
+    def test_desktop_created_chat_can_consume_in_place_without_a_fork(self):
+        for installed in (False, True):
+            for who in ("owner", "dm", "group"):
+                with self.subTest(installed=installed, who=who), patch.object(
+                        native.settings, "desktop", return_value=installed):
+                    if installed:
+                        with patch.object(native.Native, "project", return_value="managed"):
+                            self.setup_chat(who)
+                    else:
+                        self.setup_chat(who)
+                    self.parent["originator"] = "Codex Desktop"
+                    if who == "owner":
+                        self.input[0]["text"] = "【web】Continue"
+                    self.assertEqual(self.offer(), ("queue", "已入原队列"))
+                    self.queue.clear()
+                    self.parent["turns"].append(dict(id="next", status="completed", completedAt=12,
+                        items=[dict(type="userMessage", clientId="fresh", content=self.input)]))
+                    with self.assertRaises(native.Unknown):
+                        self.take()
+                    self.assertEqual(self.methods.count("thread/queue/add"), 1)
+                    self.assertNotIn("thread/queue/delete", self.methods)
+                    self.assertNotIn("thread/fork", self.methods)
+
+    def test_desktop_origin_does_not_replace_workspace_or_identity_checks(self):
+        for case in ("origin", "policy", "project", "attached", "active", "identity"):
+            with self.subTest(case=case):
+                self.setup_chat("group")
+                self.parent["originator"] = "Codex Desktop"
+                if case == "origin":
+                    self.parent["originator"] = "other"
+                elif case == "policy":
+                    self.saved["permission_profile"]["network"] = "enabled"
+                    self.save_settings()
+                elif case == "project":
+                    self.parent["projectId"] = "another-project"
+                elif case == "attached":
+                    self.parent["attachedToThreadId"] = "other"
+                elif case == "active":
+                    self.parent["turns"][-1]["status"] = "inProgress"
+                else:
+                    self.chat["verifiedProfile"] = "another-profile"
+                if case == "identity":
+                    with self.assertRaises(native.Rejected):
+                        self.offer()
+                else:
+                    self.assertIsNone(self.offer())
+                self.assertNotIn("thread/queue/add", self.methods)
+
+    def test_desktop_origin_changes_before_enqueue_invalidate_proof(self):
+        self.parent["originator"] = "Codex Desktop"
+        def reserve(proof):
+            self.reserve(proof)
+            self.parent["originator"] = "banzi_community"
+        with self.assertRaises(native.Busy):
+            self.offer(reserve=reserve)
+        self.assertNotIn("thread/queue/add", self.methods)
+
     def test_mismatched_project_or_saved_permissions_cannot_receive_input(self):
         self.setup_chat("group")
         self.assertIsNone(self.offer(project="another-project"))

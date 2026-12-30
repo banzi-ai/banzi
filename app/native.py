@@ -2174,7 +2174,10 @@ class Native:
         proof = self._queue_target(c)
         thread = self.reader.read(c)
         turns = thread.get("turns")
-        if (thread.get("originator") != ("banzi" if settings.desktop() else "banzi_community")
+        # A bound thread created in Codex Desktop retains that origin even
+        # after Banzi has completed turns there. Verify its saved policy too.
+        origin = thread.get("originator")
+        if (origin not in ("Codex Desktop", "banzi" if settings.desktop() else "banzi_community")
                 or thread.get("archived")
                 or thread.get("attachedToThreadId") or thread.get("ephemeral")
                 or thread.get("status", {}).get("type") not in ("idle", "notLoaded")
@@ -2189,6 +2192,9 @@ class Native:
         if (not isinstance(rows, list) or len(rows) != 1
                 or any(rows[0].get(k) != turns[-1][k] for k in ("id", "completedAt", "status"))):
             raise Busy()
+        # Keep outstanding Banzi queue receipts valid across upgrades.
+        if origin == "Codex Desktop":
+            proof = key(origin, proof)
         return key(tid, c["cid"], client, proof, thread["projectId"], _history_signature(turns))
 
     def offer_idle(self, m, c, client, payload, project, reserve):
