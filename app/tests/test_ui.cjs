@@ -1940,6 +1940,20 @@ test('activity prioritizes work, links each task to its own thread and localizes
   assert.equal(work.querySelector('.empty').textContent,'No agents yet');
 });
 
+test('activity distinguishes waiting, retry and work and shows media estimate',async()=>{
+  const items=['waiting','retrying','running'].map(phase=>({state:'running',phase,source:'feishu',
+    at:1000,progressAt:1100,retries:phase==='retrying'?3:0,mediaBytes:20*1048576,summary:true}));
+  const {nodes:n}=await fixture({activity:()=>({now:1200,rows:[{name:'One',role:'Editor',avatar:'01',items}]})});
+  await n['#sign'].click();await n.nav.children[3].click();
+  const rows=n['#work'].querySelector('.activity-list').children;
+  assert.deepEqual(rows.map(x=>x.querySelector('.activity-state').textContent),['等待连接或响应','正在重试','工作中']);
+  const text=()=>rows[1].querySelector('.activity-progress').children.map(x=>x.textContent).join(' ');
+  assert.match(text(),/已重试 3 次.*最近进展.*20.0 MiB.*摘要/);
+  await n['#language'].click();
+  assert.equal(rows[1].querySelector('.activity-state').textContent,'Retrying');
+  assert.match(text(),/Retries: 3.*Last update/);
+});
+
 test('activity only polls in the foreground, drops stale responses and never overlaps requests',async()=>{
   const pending=[];
   const {nodes:n,calls,events,c,timers,tick}=await fixture({

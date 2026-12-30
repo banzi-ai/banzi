@@ -429,6 +429,10 @@ class SummaryPages(TestCase):
             dict(state="running", source="help", at=1003, thread=helper),
             dict(state="queued", source="help", at=1004, thread=""),
         ])
+        put(1, "已提交", executionThread=writer, transport=dict(phase="retrying", retries=3, at=1010),
+            mediaBytes=12345678, summaryReason="media_history")
+        self.assertEqual(items()[0], dict(state="running", source="feishu", at=1001, thread=writer,
+                                         phase="retrying", retries=3, progressAt=1010, mediaBytes=12345678, summary=True))
         t["revoked"] = [other["cid"]]
         self.team.save(t)
         self.assertEqual(len(items()), 1)

@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import uuid
 from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -151,6 +152,80 @@ def _codex_child(path, directory):
     if not rel.parts or ".." in rel.parts or path.resolve() != target / rel:
         raise ValueError("Invalid Codex path")
     return target / rel, rel
+
+
+_INLINE = re.compile(rb'"(?:image_url|audio_url|imageUrl|audioUrl|url)"\s{0,8}:\s{0,8}"data:(?:image|audio)/[^,"\r\n]{1,80};base64,'
+                     rb'|"input_audio"\s{0,8}:\s{0,8}\{\s{0,8}"data"\s{0,8}:\s{0,8}"')
+_RECORD = re.compile(rb'"type"\s*:\s*"([^"]+)"')
+
+
+def _sessions(api):
+    if settings.desktop():
+        return Path.home() / ".codex" / "sessions"
+    from provider_config import local_home
+    dedicated = api._home()
+    return (local_home(dedicated) or dedicated) / "sessions"
+
+
+def _history_file(api, c, meta):
+    """Only the rollout named by the verified thread in this client's sessions."""
+    if meta.get("id") != c["thread"] or not same(meta.get("cwd"), c["cwd"]):
+        raise Rejected()
+    root = _sessions(api)
+    real = root.resolve(strict=True)
+    path = Path(meta["path"].removeprefix("\\\\?\\"))
+    rel = path.relative_to(root if path.is_relative_to(root) else real)
+    if (".." in rel.parts or path.resolve(strict=True) != real / rel
+            or not path.name.endswith("-" + c["thread"] + ".jsonl") or not path.is_file()):
+        raise Rejected()
+    st = path.stat()
+    if st.st_nlink != 1:
+        raise Rejected()
+    return path, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _media_profile(path):
+    """Estimate decoded bytes, not HTTP size. Skip mirrored events and old compacted input."""
+    total, answer = 0, ""
+    # Lines can be much bigger than a request. Only hold one chunk and a
+    # bounded overlap for a data URI header split across reads.
+    with path.open("rb") as f:
+        start, count, inside, tail = True, False, False, b""
+        while chunk := f.readline(256 * 1024):
+            if start:
+                kind = _RECORD.search(chunk[:192])
+                count = kind and kind[1] in (b"response_item", b"compacted")
+                if kind and kind[1] == b"compacted":
+                    total, answer = 0, ""
+                if count and re.search(rb'"role"\s*:\s*"assistant"', chunk[:384]):
+                    answer = ""
+                    if len(chunk) < 65536:
+                        row = json.loads(chunk)["payload"]
+                        if (row.get("role") == "assistant" and row.get("type") == "message"
+                                and row.get("phase") in (None, "final_answer")):
+                            answer = "\n".join(i["text"] for i in row["content"] if i["type"] == "output_text")
+                inside, tail = False, b""
+            start = chunk.endswith(b"\n")
+            if not count:
+                continue
+            block = tail + chunk
+            pos = 0
+            tail = b""
+            while pos < len(block):
+                if not inside:
+                    match = _INLINE.search(block, pos)
+                    if not match:
+                        tail = block[max(pos, len(block) - 192):]
+                        break
+                    pos = match.end()
+                    inside = True
+                end = block.find(b'"', pos)
+                if end == -1:
+                    total += len(block) - pos
+                    break
+                total += end - pos
+                pos, inside = end + 1, False
+    return total * 3 // 4, answer
 
 
 def latest_desktop_settings(path):
@@ -711,6 +786,22 @@ class _Connection:
 
     def _notice(self, p, o):
         method = o.get("method")
+        params = o.get("params")
+        if method in ("error", "item/started", "item/completed", "item/agentMessage/delta",
+                      "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta") and isinstance(params, dict):
+            with self.lock:
+                turn = params.get("turnId")
+                retry = method == "error" and params.get("willRetry") is True
+                item = params.get("item")
+                progress = method not in ("error", "item/started", "item/completed") or (
+                    isinstance(item, dict) and item.get("type") not in (None, "userMessage"))
+                if ((retry or progress) and self.proc is p and self.resumed
+                        and self.resumed == params.get("threadId") and turn
+                        and turn == (self.started or self.turn) and self.completed != turn):
+                    old = getattr(self, "_transport", {})
+                    retries = old.get("retries", 0) if old.get("turn") == turn else 0
+                    self._transport = dict(turn=turn, retries=retries + int(retry),
+                                           phase="retrying" if retry else "running", at=int(time.time()))
         approvals = getattr(self, "_approvals", None)
         if approvals and method in ("item/started", "item/completed", "item/fileChange/patchUpdated",
                                     "serverRequest/resolved"):
@@ -1885,11 +1976,11 @@ class Native:
         return self._finished(api, api.read(c))
 
     @staticmethod
-    def _writer_headers(api, tid):
+    def _writer_headers(api, tid, *, pages=5):
         """Return all turn headers, newest first, at one persisted revision."""
         cursor = revision = None
         rows, seen, cursors = [], set(), set()
-        for _ in range(5):
+        for _ in range(pages):
             try:
                 page = api.call("thread/turns/list", threadId=tid, cursor=cursor,
                                 limit=100, sortDirection="desc", itemsView="notLoaded")
@@ -2403,8 +2494,28 @@ class Native:
                 # The dispatcher must not try another creation or submit input.
                 raise Unknown("Unconfirmed continuation") from exc
 
-    def start_fresh(self, m, c, client, turn_id, *, expected_turn=None):
-        """Create an empty thread after a verified failure. Never submit input here."""
+    def transport(self, c, turn):
+        writer = self.writers.get(c["thread"])
+        event = getattr(writer, "_transport", None)
+        if (event and event["turn"] == turn and writer.resumed == c["thread"]
+                and writer.completed != turn):
+            return event.copy()
+
+    def media_history(self, c):
+        """A missing or non-local rollout is unknown, never a reason to switch."""
+        try:
+            if not _sessions(self.reader).is_dir():
+                return None
+            meta = self.reader.read(c, False)
+            path, stamp = _history_file(self.reader, c, meta)
+            size, answer = _media_profile(path)
+            if _history_file(self.reader, c, meta) == (path, stamp):
+                return dict(size=size, stamp=stamp, answer=answer)
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, RuntimeError, Rejected, Unknown):
+            pass
+
+    def start_fresh(self, m, c, client, turn_id, *, expected_turn=None, history=None):
+        """Create an empty thread after a verified failure or before unsent input."""
         from dialogs import continued_name
 
         tid = self._collaboration_target(m, c, client)
@@ -2428,7 +2539,34 @@ class Native:
             meta = api.read(c, False)
             # Avoid loading old media from the oversized conversation. Require
             # every turn header and the entire last turn, never a summary.
-            headers = self._writer_headers(api, tid)
+            headers = self._writer_headers(api, tid, pages=50) if history is not None else self._writer_headers(api, tid)
+            if history is not None:
+                # Never resume, fork or fetch the original media. Recheck the
+                # entire terminal chain, policy, queue and file on both sides.
+                if (not headers or not _idle_history(headers[::-1]) or headers[0].get("willRetry")
+                        or (turn_id and headers[0]["id"] != turn_id)
+                        or meta.get("archived") or meta.get("attachedToThreadId") or meta.get("ephemeral")
+                        or meta.get("canAcceptDirectInput") is False
+                        or _history_file(api, c, meta)[1] != history["stamp"]
+                        or (settings.desktop() and not self.guest and not desktop_handoff_policy(c, meta, m))):
+                    raise Busy()
+                if headers[0]["status"] != "completed":
+                    # An explicit new instruction may follow a confirmed
+                    # transport failure, never an interrupted external action.
+                    if not history.get("explicit") or not turn_id:
+                        raise Busy()
+                    page = self._history_page(api, tid, None, 1)
+                    rows = page and page["data"]
+                    if (not rows or len(rows) != 1 or header(rows[0]) != header(headers[0])
+                            or rows[0].get("willRetry") or (rows[0].get("error") or {}).get("willRetry")
+                            or not rows[0]["items"] or any(i.get("type") not in ("userMessage", "reasoning")
+                                                         for i in rows[0]["items"])):
+                        raise Busy()
+                elif headers[0].get("error"):
+                    raise Busy()
+                policy = self._queue_proof(c, meta)
+                api._require_idle(c, meta)
+                return meta, (meta.get("projectId"), meta.get("updatedAt"), policy, [header(t) for t in headers])
             if headers is not None:
                 page = self._history_page(api, tid, None, 1)
                 if (not page or len(page["data"]) != 1 or not _idle_history(headers[::-1])

@@ -1352,7 +1352,7 @@ function activity(v){
   if(!minutes)return msg('不足 1 分钟')();
   return minutes<60?msg('已过 {0} 分钟',minutes)():msg('已过 {0} 小时 {1} 分钟',Math.floor(minutes/60),minutes%60)()
  }
- function row(m,{state,source,at,thread}){
+ function row(m,{state,source,at,thread,phase,progressAt,retries,mediaBytes,summary}){
   const linked=typeof thread==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(thread);
   const line=el(linked?'a':'div',null,'activity-row');
   const name=el('b',m.name);
@@ -1372,7 +1372,16 @@ function activity(v){
    const clock=el('span',()=>elapsed(at),'activity-clock');
    progress.append(clock);clocks.push(clock)
   }
-  line.append(box('activity-member',avatar(m.avatar),name),el('span',states[state],'activity-state '+state),progress);
+  const waiting=phase==='waiting'||phase==='retrying';
+  const status=phase==='waiting'?msg('等待连接或响应'):phase==='retrying'?msg('正在重试'):states[state];
+  if(Number.isInteger(retries)&&retries>0)progress.append(el('span',msg('已重试 {0} 次',retries)));
+  if(Number.isFinite(progressAt)&&progressAt>0){
+   const last=new Date(progressAt*1000);
+   progress.append(el('span',()=>msg('最近进展 {0}',last.toLocaleTimeString(language==='en'?'en-US':'zh-CN',{hourCycle:'h23'}))()))
+  }
+  if(Number.isFinite(mediaBytes)&&mediaBytes>0)progress.append(el('span',msg('历史媒体约 {0} MiB',(mediaBytes/1048576).toFixed(1))));
+  if(summary)progress.append(el('span',msg('已用摘要和文件引用接续')));
+  line.append(box('activity-member',avatar(m.avatar),name),el('span',status,'activity-state '+(waiting?'checking':state)),progress);
   if(linked){
    line.href='codex://threads/'+thread;
    line.append(el('span',msg('打开 Codex'),'activity-open'))

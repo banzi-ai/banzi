@@ -1730,13 +1730,21 @@ class Bridge:
         o = b["origin"]
         _, p = target
         receipt = tr("已读", "Read")
+        progress = b.get("progressNotice") is True and b.get("retryNotice") == "回执不明"
+        if progress:
+            retries = b["transport"]["retries"]
+            prefix = (tr(f"Codex 已报告 {retries} 次重试。", f"Codex reported {retries} retries. ")
+                      if retries else tr("已等待两分钟，尚未看到执行进展。", "No execution progress after two minutes. "))
+            receipt = prefix + tr("请勿重复提交。任务结束并核对回执后，可发“仅带摘要和文件引用接续”并附最新要求。",
+                                  "Please do not resubmit. After this task ends, check receipts "
+                                  "and prefix your next instruction with /summary-continue if needed.")
         return p.call(
             "send",
             timeout=10,
             to=o["from"],
             chat=o["chat"],
             message=o["message"],
-            token=key(b["id"], "ack")[:32],
+            token=key(b["id"], "retry" if progress else "ack")[:32],
             text=receipt,
             **media_check_fields(b),
             **({"confirmedRevision": b["text"], "boundDirect": self.bound_dm(b)} if b.get("editedDM") else {}),

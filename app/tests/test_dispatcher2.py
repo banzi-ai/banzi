@@ -416,6 +416,182 @@ class DispatcherTest(TestCase):
         with self.assertRaises(ValueError):
             messages._skill_revision("sample", str(source), time.monotonic() + 5)
 
+    def media_api(self, size, hook=None):
+        api = self.team.mockapi
+        self.profile = dict(size=size, answer="Checked shots; reference only")
+        self.inspect = self.enterContext(patch.object(type(api), "media_history", return_value=self.profile, create=True))
+        self.send_fresh = self.enterContext(patch.object(api, "send_fresh", side_effect=api.send, create=True))
+
+        def start(m, target, client, turn, *, history):
+            self.assertEqual(history["size"], self.profile["size"])
+            self.assertEqual(turn, self.current(target)["id"])
+            new = api.create(m, target)
+            if hook:
+                hook()
+            return new
+        return self.enterContext(patch.object(api, "start_fresh", side_effect=start, create=True))
+
+    def test_text_after_heavy_history_group_and_dm_exactly_once(self):
+        fresh = self.media_api(0)
+        for i, receive in enumerate((self.group_message, self.receive), 1):
+            self.profile["size"] = 0
+            with self.subTest(case=i):
+                c = receive(1, text="prior instruction")
+                self.pump(c)
+                self.current(c)["items"].append(dict(type="imageView", data="private-media"*90000))
+                self.finish(c, "prior result")
+                folder = Path(c["cwd"]) / "附件"
+                folder.mkdir(exist_ok=True)
+                (folder/"photo.png").write_bytes(b"local")
+                old, = self.d.batch(c["cid"])
+                old["files"] = ["photo.png"]
+                self.d.s.put(old["id"], old)
+                self.profile["size"] = (65 if c.get("group") else 39) * 1024**2
+                self.start_dispatcher()
+                receive(2, text="continue with latest edit")
+                self.pump(c)
+                target = dialogs.execution(self.team, c)
+                self.assertNotEqual(target["thread"], c["thread"])
+                self.assertEqual(c["cwd"], target["cwd"])
+                self.assertEqual(len(self.team.mockapi.threads[c["thread"]]["turns"]), 1)
+                note = self.current(target)["items"][0]["content"][0]["text"]
+                self.assertIn("continue with latest edit", note)
+                self.assertIn("Checked shots", note)
+                self.assertIn("附件/photo.png", note)
+                self.assertNotIn("private-media", note)
+                self.assertLess(len(note.encode()), 4096)
+                self.assertEqual(dialogs.continuation_audit(self.team, c)[0]["reason"], "media_history")
+                self.assertNotIn("【摘要接续】", str(self.d.history(c, owner_view=True)))
+                self.start_dispatcher()
+                self.finish(target, "done-" + str(i))
+                receive(2, text="continue with latest edit")
+                self.pump(c, 3)
+                result, = [r for r in self.sent() if r["text"] == "done-"+str(i)]
+                self.assertEqual(result["message"], "om_group2" if c.get("group") else "om_2")
+                self.assertEqual(fresh.call_count, i)
+                self.assertEqual(self.send_fresh.call_count, i)
+
+    def test_summary_opt_in_and_other_group_sender_not_copied(self):
+        fresh = self.media_api(1000)
+        c = self.group_message(text="previous-speaker")
+        self.pump(c)
+        self.finish(c)
+        self.group_message(2, who="B", text="仅带摘要和文件引用接续 只看原件")
+        self.pump(c)
+        fresh.assert_called_once()
+        note = self.current(dialogs.execution(self.team, c))["items"][0]["content"][0]["text"]
+        self.assertIn("只看原件", note)
+        self.assertNotIn("previous-speaker", note)
+        self.assertNotIn("Checked shots", note)
+
+    def test_heavy_history_revoked_during_switch(self):
+        def revoke():
+            t = self.team.get()
+            t["revoked"].append(c["cid"])
+            self.team.save(t)
+        fresh = self.media_api(0, revoke)
+        c = self.receive()
+        self.pump(c)
+        self.finish(c)
+        self.profile["size"] = 50000000
+        self.receive(2)
+        self.pump(c, 2)
+        fresh.assert_called_once()
+        self.assertIn(c["cid"], self.team.get()["revoked"])
+        self.send_fresh.assert_not_called()
+        self.assertEqual(dialogs.execution(self.team, c), c)
+
+    def test_unconfirmed_delivery_prevents_media_switch(self):
+        fresh = self.media_api(0)
+        c = self.receive()
+        self.pump(c)
+        self.loss = "uncertain"
+        self.finish(c, "uncertain")
+        self.profile["size"] = 50000000
+        self.receive(2)
+        self.pump(c, 3)
+        fresh.assert_not_called()
+        self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
+        self.assertIn("未自动重发", self.sent()[-1]["text"])
+
+    def test_summary_creation_crash_and_lost_send_receipt_never_replayed(self):
+        fresh = self.media_api(0)
+        for i, who in enumerate(("A", "B"), 1):
+            self.profile["size"] = 0
+            c = self.receive(i, who=who)
+            self.pump(c)
+            self.finish(c)
+            self.profile["size"] = 50000000
+            self.receive(i+2, who=who)
+            if who == "A":
+                with patch.object(self.d, "_switch_summary", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.pump(c)
+                self.start_dispatcher()
+                self.pump(c, 3)
+                fresh.assert_not_called()
+                self.assertIn("未自动重发", self.sent()[-1]["text"])
+            else:
+                def accepted(*args):
+                    self.team.mockapi.send(*args)
+                    raise Unknown()
+                self.send_fresh.side_effect = accepted
+                self.pump(c)
+                target = dialogs.execution(self.team, c)
+                self.assertNotEqual(target, c)
+                self.start_dispatcher()
+                self.pump(c, 2)
+                self.finish(target, "one reply")
+                self.pump(c, 2)
+                self.assertEqual([x["text"] for x in self.sent()].count("one reply"), 1)
+                fresh.assert_called_once()
+                self.send_fresh.assert_called_once()
+
+    def test_summary_refuses_unclear_charge_and_large_data_in_excerpt(self):
+        from messages import _excerpt
+        fresh = self.media_api(0)
+        c = self.receive()
+        self.pump(c)
+        self.finish(c)
+        self.profile.update(size=50000000, answer="上次扣费状态不明")
+        self.receive(2)
+        self.pump(c, 2)
+        fresh.assert_not_called()
+        self.assertEqual(_excerpt("note data:audio/wav;base64,"+"A"*1000), "")
+        self.assertEqual(_excerpt("A"*5000), "")
+        self.assertIn("未自动重发", self.sent()[-1]["text"])
+
+    def test_waiting_is_not_evidence_of_retries_or_permission_to_resubmit(self):
+        c = self.receive()
+        self.pump(c)
+        job, = self.d.batch()
+        job["transport"]["at"] -= 130
+        self.d.s.put(job["id"], job)
+        self.pump(c, 2)
+        self.start_dispatcher()
+        self.pump(c, 2)
+        self.assertEqual(len(self.sent()), 2)
+        self.assertIn("尚未看到执行进展", self.sent()[-1]["text"])
+        self.assertEqual(self.d.batch()[0]["transport"]["retries"], 0)
+        self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
+
+    def test_retry_warning_never_replays_or_completes_business_input(self):
+        c = self.group_message()
+        self.pump(c)
+        event = dict(phase="retrying", retries=3, at=int(time.time()))
+        with patch.object(type(self.team.mockapi), "transport", return_value=event, create=True):
+            self.pump(c, 2)
+            self.start_dispatcher()
+            event["retries"] = 4
+            self.pump(c)
+            self.assertEqual(self.d.batch()[0]["transport"]["retries"], 4)
+            self.assertEqual(self.d.batch()[0]["status"], "已提交")
+            self.assertEqual(len(self.sent()), 2)
+            self.assertIn("请勿重复提交", self.sent()[1]["text"])
+            self.finish(c)
+            self.assertEqual(len({p["token"] for p in self.sent()}), 3)
+            self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
+
     def test_size_recovery_dm_keeps_only_last_progress_and_restarts_once(self):
         fresh = self.fresh_api()
         c = self.receive()

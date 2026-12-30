@@ -2135,6 +2135,105 @@ class ChannelContinuation(Fixture):
     def fresh(self):
         return self.client.start_fresh(self.member, self.c, "original", "failed", expected_turn=self.expected)
 
+    def test_media_profile_counts_only_current_images_and_audio(self):
+        import json
+        path = self.root / "synthetic.jsonl"
+        rows = []
+        def record(kind, data):
+            rows.append(json.dumps(dict(type=kind, payload=data)) + "\n")
+        img = dict(image_url="data:image/png;base64," + "a"*400)
+        audio = dict(audio_url="data:audio/wav;base64," + "x"*800000)
+        record("response_item", img)
+        record("compacted", {})
+        record("event_msg", audio)
+        record("response_item", dict(pad="z"*262080, content=[img, audio, img]))
+        record("response_item", dict(type="message", role="assistant",
+                                     content=[dict(type="output_text", text="final")]))
+        path.write_bytes("".join(rows).encode())
+        self.assertEqual(native._media_profile(path), (600600, "final"))
+        self.assertEqual(path.read_bytes(), "".join(rows).encode())
+
+    def test_retry_event_uses_only_current_writer_and_turn(self):
+        w = self.writer
+        w.proc = p = object()
+        w.turn = w.started = "current"
+        w.resumed = "thread"
+        params = dict(turnId="current", threadId="thread", willRetry=True, error={"message": "private"})
+        self.client.writers["thread"] = w
+        for bad in (dict(turnId="old"), dict(threadId="other"), dict(willRetry=False)):
+            w._notice(p, dict(method="error", params={**params, **bad}))
+        w._notice(object(), dict(method="error", params=params))
+        self.assertIsNone(self.client.transport(self.c, "current"))
+        for _ in range(3):
+            w._notice(p, dict(method="error", params=params))
+        result = self.client.transport(self.c, "current")
+        self.assertEqual((result["phase"], result["retries"]), ("retrying", 3))
+        self.assertNotIn("private", str(result))
+        w._notice(p, dict(method="item/started", params=dict(params, item=dict(type="commandExecution"))))
+        self.assertEqual(self.client.transport(self.c, "current")["phase"], "running")
+        self.assertIsNone(self.client.transport(self.c, "wrong"))
+
+    def test_explicit_summary_after_failure_rejects_retry_and_tool_effects(self):
+        for case in ("safe", "retry", "automatic", "tool"):
+            with self.subTest(case=case):
+                self.failed_source()
+                if case == "retry":
+                    self.failed["error"]["willRetry"] = True
+                elif case == "tool":
+                    self.failed["items"].append(dict(type="commandExecution"))
+                with patch.object(native, "_history_file", return_value=("path", "old")):
+                    def start():
+                        return self.client.start_fresh(self.member, self.c, "new", "failed",
+                            history=dict(stamp="old", explicit=case != "automatic"))
+                    if case == "safe":
+                        self.assertEqual(start(), "child")
+                    else:
+                        with self.assertRaises(native.Busy):
+                            start()
+
+    def test_history_file_requires_verified_session_root_id_and_workspace(self):
+        import uuid
+        chat = dict(self.c, thread=str(uuid.uuid4()))
+        root = self.root / "sessions"
+        root.mkdir(exist_ok=True)
+        path = root / ("rollout-" + chat["thread"] + ".jsonl")
+        path.write_bytes(b"")
+        (root / "elsewhere.jsonl").write_bytes(b"")
+        (self.root / path.name).write_bytes(b"")
+        meta = dict(id=chat["thread"], cwd=chat["cwd"], path=str(path))
+        with patch.object(native, "_sessions", return_value=root):
+            self.assertEqual(native._history_file(self.writer, chat, meta)[0], path)
+            for wrong in (dict(id="foreign"), dict(cwd=str(root)), dict(path=str(root / "elsewhere.jsonl")),
+                          dict(path=str(self.root / path.name))):
+                with self.assertRaises((native.Rejected, ValueError)):
+                    native._history_file(self.writer, chat, {**meta, **wrong})
+
+    def test_light_handoff_does_not_read_media_or_cross_a_live_writer(self):
+        for case in ("ok", "live", "changed", "queue", "interrupted", "wrong"):
+            with self.subTest(case=case):
+                self.failed_source()
+                self.old["turns"].pop()
+                if case == "interrupted":
+                    self.old["turns"][0].update(status="interrupted", completedAt=None)
+                if case == "live":
+                    self.client.writers["thread"] = object()
+                if case == "queue":
+                    def busy(method, tid, result):
+                        if method == "thread/queue/list":
+                            result["data"].append(dict(id="queued"))
+                    self.step = busy
+                proof = [("path", "old"), ("path", "other" if case == "changed" else "old")]
+                with patch.object(native, "_history_file", side_effect=proof):
+                    def start():
+                        return self.client.start_fresh(self.member, self.c, "new",
+                                "other" if case == "wrong" else "previous", history=dict(stamp="old"))
+                    if case == "ok":
+                        self.assertEqual(start(), "child")
+                    else:
+                        with self.assertRaises((native.Unknown, native.Rejected)):
+                            start()
+                self.assertFalse(any(method in ("thread/resume", "thread/fork", "turn/start") for method, _ in self.calls))
+
     def test_fresh_after_delivery_releases_failed_writer(self):
         for confirmed in (False, True):
             for paged in (False, True):

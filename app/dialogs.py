@@ -65,6 +65,8 @@ _CAUSES = {
     "queue_withdrawn": ("active", None),
     "context_window_exceeded": ("failed", "contextWindowExceeded"),
     "http_413": ("failed", 413),
+    "media_history": ("idle", None),
+    "summary_requested": ("idle", None),
 }
 
 
@@ -296,12 +298,15 @@ def continue_idle(team, chat, source, tid, records, *, reason=None):
                                and b["thread"] == chat["thread"] and b.get("client")
                                and not b.get("queue_id") and not b.get("turn")
                                and team.s.get(b["id"]) == b for b in records))
-        ensure(reason in (None, "idle_writer_conflict", "steer_declined"))
+        ensure(reason in (None, "idle_writer_conflict", "steer_declined", "media_history", "summary_requested"))
         changes = _advance(slot, chain, source, tid, reason)
         changes.update({b["id"]: dict(b, executionThread=tid) for b in records})
+        for b in records:
+            changes[b["id"]].pop("summaryPreparing", None)
         team.s.put_many(changes)
         for b in records:
             b["executionThread"] = tid
+            b.pop("summaryPreparing", None)
         _wake_sidebar(team)
         return _successor(chat, tid)
 

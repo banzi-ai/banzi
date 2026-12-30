@@ -167,6 +167,14 @@ def activity(team, dispatcher, t):
             if not live:
                 last[mid] = item
                 continue
+            transport = job.get("transport") or {}
+            if status in ("已提交", "插话") and transport.get("phase") in ("running", "waiting", "retrying"):
+                item.update(phase=transport["phase"], retries=transport["retries"],
+                            progressAt=transport["at"])
+            if job.get("mediaBytes"):
+                item["mediaBytes"] = job["mediaBytes"]
+            if job.get("summaryReason") and not job.get("summaryPreparing"):
+                item["summary"] = True
             # Steering a working thread is not a second running conversation.
             # Unassigned collaborations have no thread yet and remain distinct.
             running = active.setdefault(mid, {})
@@ -174,6 +182,12 @@ def activity(team, dispatcher, t):
             old["at"] = min(old["at"], item["at"])
             if item["state"] == "running" or old["state"] == "queued":
                 old.update(state=item["state"], source=item["source"])
+            if item.get("progressAt", 0) > old.get("progressAt", 0):
+                old.update({k: item[k] for k in ("phase", "retries", "progressAt")})
+            if item.get("mediaBytes"):
+                old["mediaBytes"] = item["mediaBytes"]
+            if item.get("summary"):
+                old["summary"] = True
     for mid, row in rows.items():
         if mid in active:
             row["items"] = sorted(active[mid].values(), key=lambda i: i["at"])
