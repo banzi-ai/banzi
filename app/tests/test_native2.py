@@ -2208,6 +2208,36 @@ class ChannelContinuation(Fixture):
                 with self.assertRaises((native.Rejected, ValueError)):
                     native._history_file(self.writer, chat, {**meta, **wrong})
 
+    def test_standalone_fresh_uses_the_original_server_project(self):
+        for kind in ("owner", "dm", "group"):
+            for summary in (True, False):
+                with self.subTest(kind=kind, summary=summary):
+                    self.failed_source(guest=kind != "owner")
+                    self.c["group"] = kind == "group"
+                    self.old["projectId"] = self.child["projectId"] = "original-server-project"
+                    self.assertNotEqual(self.c["project"], self.old["projectId"])
+                    if summary:
+                        self.old["turns"].pop()
+                        with patch.object(native, "_history_file", return_value=("path", "stamp")):
+                            tid = self.client.start_fresh(self.member, self.c, "new", "previous",
+                                                          history=dict(stamp="stamp"))
+                    else:
+                        tid = self.fresh()
+                    self.assertEqual(tid, "child")
+                    self.assertEqual(self.calls.count(("thread/start", None)), 1)
+                    self.assertFalse(any(method in ("thread/metadata/update", "turn/start", "thread/fork")
+                                         for method, _ in self.calls))
+
+    def test_standalone_wrong_project_receipt_never_gets_input_or_metadata(self):
+        self.failed_source(guest=True)
+        self.old["projectId"] = "original-server-project"
+        self.child["projectId"] = "another-project"
+        with self.assertRaises(native.Unknown):
+            self.fresh()
+        self.assertEqual(self.calls.count(("thread/start", None)), 1)
+        self.assertFalse(any(method in ("thread/metadata/update", "thread/name/set",
+                                        "thread/settings/update", "turn/start") for method, _ in self.calls))
+
     def test_light_handoff_does_not_read_media_or_cross_a_live_writer(self):
         for case in ("ok", "live", "changed", "queue", "interrupted", "wrong"):
             with self.subTest(case=case):

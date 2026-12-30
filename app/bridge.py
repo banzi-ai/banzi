@@ -1733,11 +1733,9 @@ class Bridge:
         progress = b.get("progressNotice") is True and b.get("retryNotice") == "回执不明"
         if progress:
             retries = b["transport"]["retries"]
-            prefix = (tr(f"Codex 已报告 {retries} 次重试。", f"Codex reported {retries} retries. ")
-                      if retries else tr("已等待两分钟，尚未看到执行进展。", "No execution progress after two minutes. "))
-            receipt = prefix + tr("请勿重复提交。任务结束并核对回执后，可发“仅带摘要和文件引用接续”并附最新要求。",
-                                  "Please do not resubmit. After this task ends, check receipts "
-                                  "and prefix your next instruction with /summary-continue if needed.")
+            receipt = (tr("正在重试，不用重发。", "Still retrying. No need to resend your message.")
+                       if retries else tr("这次处理时间较长，还没有结果，不用重发。",
+                                          "This is taking longer than usual. No need to resend your message."))
         return p.call(
             "send",
             timeout=10,

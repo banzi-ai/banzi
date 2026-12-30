@@ -1275,6 +1275,14 @@ class _Connection:
         args = self.config(m, c)
         if settings.desktop():
             args["projectId"] = c["project"]
+        elif fresh_from is not None and fresh_from.get("projectId") is not None:
+            # Standalone chats can already belong to a Codex project. The
+            # local Banzi grouping key is not that server-issued project ID.
+            project = fresh_from["projectId"]
+            if (not isinstance(project, str) or not project.strip()
+                    or fresh_from.get("id") != c["thread"] or not same(fresh_from["cwd"], c["cwd"])):
+                raise Rejected()
+            args["projectId"] = project
         response = self.call(
             "thread/start", ephemeral=False, allowProviderModelFallback=False, **args
         )

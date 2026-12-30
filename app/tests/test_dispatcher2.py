@@ -512,7 +512,81 @@ class DispatcherTest(TestCase):
         self.pump(c, 3)
         fresh.assert_not_called()
         self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
-        self.assertIn("未自动重发", self.sent()[-1]["text"])
+        self.assertIn("上一项任务", self.sent()[-1]["text"])
+        self.assertIn("没有执行", self.sent()[-1]["text"])
+
+    def test_advice_about_missing_receipts_does_not_block_a_new_instruction(self):
+        fresh = self.media_api(0)
+        for index, receive in enumerate((self.group_message, self.receive), 1):
+            self.profile["size"] = 0
+            c = receive(1, text="previous")
+            self.pump(c)
+            self.finish(c)
+            self.profile.update(size=40_000_000, answer="请先避免回执不明。防止出现“交付状态未确认”。")
+            receive(2, text="保存这条规则")
+            self.pump(c)
+            target = dialogs.execution(self.team, c)
+            self.assertNotEqual(c["thread"], target["thread"])
+            self.finish(target, "已保存")
+            self.start_dispatcher()
+            receive(2, text="保存这条规则")
+            self.pump(c, 2)
+            self.assertEqual(self.sent()[-1]["text"], "已保存")
+            self.assertEqual(self.send_fresh.call_count, index)
+            self.assertEqual(fresh.call_count, index)
+
+    def test_summary_failures_report_no_execution_once_without_internal_instructions(self):
+        for i, case in enumerate(("busy", "lost-create", "refused", "uncertain"), 1):
+            with self.subTest(case=case):
+                fresh = self.media_api(0)
+                who = "user" + str(i)
+                c = self.receive(1, who=who)
+                self.pump(c)
+                self.finish(c)
+                n = len(self.sent())
+                self.profile["size"] = 40_000_000
+                if case == "uncertain":
+                    self.profile["answer"] = "防止回执不明。上一次提交结果待核实。"
+                elif case == "refused":
+                    self.send_fresh.side_effect = Rejected("private")
+                else:
+                    fresh.side_effect = Busy("private") if case == "busy" else Unknown("private")
+                self.receive(2, text="save", who=who)
+                self.pump(c, 2)
+                self.start_dispatcher()
+                self.receive(2, text="save", who=who)
+                self.pump(c, 2)
+                ack, failure = self.sent()[n:]
+                self.assertEqual(ack["text"], "已读")
+                self.assertEqual(failure["message"], "om_2")
+                self.assertIn("没有执行", failure["text"])
+                self.assertNotRegex(failure["text"], r"回执|接续|扣费|队列|核对|private")
+                self.assertEqual(fresh.call_count, int(case != "uncertain"))
+                self.assertEqual(self.send_fresh.call_count, int(case == "refused"))
+                self.assertEqual(sum(op == "turn/start" for op, _ in self.log), i)
+
+    def test_web_summary_refusal_reports_no_execution_without_feishu(self):
+        fresh = self.media_api(0)
+        c = self.app.owner("deputy")
+        self.d.accept(c, "one", "previous")
+        self.pump(c)
+        self.finish(c)
+        self.profile["size"] = 40_000_000
+        fresh.side_effect = Rejected()
+        self.d.accept(c, "two", "save")
+        self.pump(c, 2)
+        self.assertIn("没有执行", self.d.history(c)[-1]["state"])
+        self.assertEqual(self.sent(), [])
+        self.send_fresh.assert_not_called()
+
+    def test_user_notices_do_not_expose_recovery_procedures(self):
+        from messages import _failure_text
+        for lang in ("zh", "en"):
+            with patch.dict(os.environ, BANZI_LANG=lang):
+                for code in ("summary", "summary_pending", "unconfirmed", "withdrawn", "size", "recovery", "failed"):
+                    text = _failure_text(code)
+                    self.assertNotRegex(text.lower(), r"回执|接续|扣费|队列|核对|codex|/summary|receipt|queue|charge")
+                self.assertNotIn("没有执行", _failure_text("unconfirmed"))
 
     def test_summary_creation_crash_and_lost_send_receipt_never_replayed(self):
         fresh = self.media_api(0)
@@ -530,7 +604,7 @@ class DispatcherTest(TestCase):
                 self.start_dispatcher()
                 self.pump(c, 3)
                 fresh.assert_not_called()
-                self.assertIn("未自动重发", self.sent()[-1]["text"])
+                self.assertIn("没有执行", self.sent()[-1]["text"])
             else:
                 def accepted(*args):
                     self.team.mockapi.send(*args)
@@ -548,7 +622,10 @@ class DispatcherTest(TestCase):
                 self.send_fresh.assert_called_once()
 
     def test_summary_refuses_unclear_charge_and_large_data_in_excerpt(self):
-        from messages import _excerpt
+        from messages import _excerpt, _uncertain_result
+        self.assertTrue(_uncertain_result("无法避免回执不明"))
+        self.assertTrue(_uncertain_result("避免回执不明。实际扣费结果未确认。"))
+        self.assertFalse(_uncertain_result("为避免回执不明，请保存记录。"))
         fresh = self.media_api(0)
         c = self.receive()
         self.pump(c)
@@ -559,7 +636,7 @@ class DispatcherTest(TestCase):
         fresh.assert_not_called()
         self.assertEqual(_excerpt("note data:audio/wav;base64,"+"A"*1000), "")
         self.assertEqual(_excerpt("A"*5000), "")
-        self.assertIn("未自动重发", self.sent()[-1]["text"])
+        self.assertIn("上一项任务", self.sent()[-1]["text"])
 
     def test_waiting_is_not_evidence_of_retries_or_permission_to_resubmit(self):
         c = self.receive()
@@ -571,7 +648,8 @@ class DispatcherTest(TestCase):
         self.start_dispatcher()
         self.pump(c, 2)
         self.assertEqual(len(self.sent()), 2)
-        self.assertIn("尚未看到执行进展", self.sent()[-1]["text"])
+        self.assertIn("还没有结果", self.sent()[-1]["text"])
+        self.assertNotRegex(self.sent()[-1]["text"], "回执|接续|扣费|队列|核对")
         self.assertEqual(self.d.batch()[0]["transport"]["retries"], 0)
         self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
 
@@ -587,7 +665,9 @@ class DispatcherTest(TestCase):
             self.assertEqual(self.d.batch()[0]["transport"]["retries"], 4)
             self.assertEqual(self.d.batch()[0]["status"], "已提交")
             self.assertEqual(len(self.sent()), 2)
-            self.assertIn("请勿重复提交", self.sent()[1]["text"])
+            self.assertIn("重试", self.sent()[1]["text"])
+            self.assertIn("不用重发", self.sent()[1]["text"])
+            self.assertNotRegex(self.sent()[1]["text"], "回执|接续|扣费|队列|核对|Codex")
             self.finish(c)
             self.assertEqual(len({p["token"] for p in self.sent()}), 3)
             self.assertEqual(sum(op == "turn/start" for op, _ in self.log), 1)
@@ -647,7 +727,7 @@ class DispatcherTest(TestCase):
         self.assertEqual(len(self.sent()), 2)
         notice = self.sent()[-1]
         self.assertEqual((notice["chat"],notice["message"]), ("oc_room","om_group3"))
-        self.assertIn("停止自动重试", notice["text"])
+        self.assertIn("没能完成", notice["text"])
         self.assertNotIn("private", str(notice))
         self.assertEqual(self.d.history(c, owner_view=True)[-1]["text"], notice["text"])
 
@@ -662,7 +742,7 @@ class DispatcherTest(TestCase):
         self.fail_turn(target)
         self.pump(c, 3)
         fresh.assert_called_once()
-        self.assertIn("停止自动重试", self.d.history(c)[-1]["text"])
+        self.assertIn("没能完成", self.d.history(c)[-1]["text"])
         self.assertEqual(self.sent(), [])
 
     def test_size_recovery_never_replays_tools_unknown_state_or_changed_input(self):
@@ -688,7 +768,7 @@ class DispatcherTest(TestCase):
             self.fail_turn(c)
             self.pump(c, 2)
             self.assertEqual(dialogs.execution(self.team,c), c)
-            self.assertIn("未能安全接续", self.sent()[-1]["text"])
+            self.assertIn("内容太多", self.sent()[-1]["text"])
         fresh.assert_not_called()
 
     def test_size_recovery_skips_reconnect_and_unrelated_failures(self):
@@ -707,7 +787,7 @@ class DispatcherTest(TestCase):
             self.assertEqual(self.sent()[-1]["text"], "已读")
             self.fail_turn(c, info)
             self.pump(c, 2)
-            self.assertIn("本次执行失败", self.sent()[-1]["text"])
+            self.assertIn("没能完成", self.sent()[-1]["text"])
             self.assertNotIn("private", self.sent()[-1]["text"])
         fresh.assert_not_called()
 
@@ -720,7 +800,7 @@ class DispatcherTest(TestCase):
         self.fail_turn(c)
         self.pump(c, 2)
         self.assertEqual(dialogs.execution(self.team,c), c)
-        self.assertIn("接续未完成", self.sent()[-1]["text"])
+        self.assertIn("没能完成", self.sent()[-1]["text"])
         other = self.receive(2, who="B")
         self.pump(other)
         self.fail_turn(other)
@@ -756,7 +836,7 @@ class DispatcherTest(TestCase):
             else:
                 self.send_fresh.side_effect = Busy()
             self.pump(c, 3)
-            self.assertIn("接续未完成", self.sent()[-1]["text"])
+            self.assertIn("没能完成", self.sent()[-1]["text"])
             self.assertEqual(self.team.mockapi.threads[dialogs.execution(self.team,c)["thread"]]["turns"], [])
         self.assertEqual(fresh.call_count, 2)
         self.send_fresh.assert_called_once()
@@ -796,7 +876,7 @@ class DispatcherTest(TestCase):
         self.start_dispatcher()
         self.pump(c, 3)
         self.assertEqual(len(self.sent()), 2)
-        self.assertIn("接续未完成", self.sent()[-1]["text"])
+        self.assertIn("没能完成", self.sent()[-1]["text"])
         self.assertEqual(self.team.mockapi.threads[dialogs.execution(self.team,c)["thread"]]["turns"], [])
         fresh.assert_called_once()
         self.send_fresh.assert_called_once()
