@@ -455,6 +455,12 @@ function hire(){
  const skillSlot=box('wide'),deputy=data.rows.find(m=>m.id==='deputy');
  let skills=hireSkills(),referralPayload;
  skillSlot.append(skills.group);grid.append(skillSlot);
+ const room=el('input',null,'room-request');room.type='checkbox';
+ if(!data.demo){
+  const option=el('label',null,'wide room-option');
+  option.append(room,el('span',msg('负责在飞书建群、邀请其他牛马')));
+  grid.append(option)
+ }
  const recommend=button('',()=>askDeputy(deputy),'hire-deputy');
  if(deputy){
   const title=el('b',msg('找{0}招',deputy.name));
@@ -528,6 +534,7 @@ function hire(){
    // Swap the reviewed bytes and the skill list together, only after a successful read.
    // Even a names-only package depends on the local skill catalog at preview time.
    referralPayload=r.review?{referralData:encoded,referralReview:r.review}:undefined;
+   room.checked=false;
    skills=next;skillSlot.replaceChildren(skills.group);
    name.value=r.name;role.value=r.role;duty.value=r.duty;
    kind.value=r.kind;picks.clear();picks.set(r.kind,r.avatar);portraits();
@@ -569,7 +576,7 @@ function hire(){
   try{
    const r=await api('hire',{name:name.value.trim(),role:role.value.trim(),duty:dutyText(duty),
     kind:kind.value,avatar:pic,model:model.value,effort:effort.value,...(selected.length||referralPayload?{skills:selected}:{}),
-    ...referralPayload,
+    ...referralPayload,...(room.checked?{roomManagement:true}:{}),
     ...(experience?{experience:experience.value.trim()}:{})});
    hired=true;
    dialog.close();mid=r.mid;tab=1;await refresh();
@@ -1207,7 +1214,9 @@ function card(m,v){
  if(data.guests&&!data.demo&&data.role==='owner')conn.append(sharing);
  const warning=el('p',null,'form-error');
  warning.setAttribute('role','status');warning.hidden=true;
- conn.append(status,warning,actions);wrap.append(b,conn);
+ const roomAccess=el('p',null,'room-access');
+ roomAccess.setAttribute('role','status');roomAccess.hidden=true;
+ conn.append(status,roomAccess,warning,actions);wrap.append(b,conn);
  work.append(wrap);
  if(data.demo){display(status,msg('模拟连接'));actions.append(chatButton);return}
  if(data.role!=='owner')return;
@@ -1286,6 +1295,18 @@ function card(m,v){
    ?msg('网页可直接使用。需要在飞书收发消息时，再绑定应用。'):statusLabel(x.state));
   warning.textContent=typeof x.mediaWarning==='string'?x.mediaWarning.trim():'';
   warning.hidden=!warning.textContent;
+  const grants={
+   requested:msg('扫码绑定时将申请建群和邀请成员权限。'),
+   checking:msg('正在核验建群和邀请成员权限…'),
+   ready:msg('建群和邀请成员权限已生效。'),
+   pending:msg('飞书应用版本待审核。请联系管理员审核，班子会自动复核。'),
+   unknown:msg('暂时未能核实建群权限，班子会自动重试。'),
+   noCreate:msg('建群权限未生效，请检查飞书应用的权限和发布状态。'),
+   noInvite:msg('邀请成员权限未生效，请检查飞书应用的权限和发布状态。'),
+   missing:msg('建群和邀请成员权限未生效，请检查飞书应用的权限和发布状态。')
+  };
+  roomAccess.hidden=!Object.hasOwn(grants,x.roomAccess);
+  display(roomAccess,roomAccess.hidden?'':grants[x.roomAccess]);
   sharing.hidden=!!x.bound;
   if(waiting){
    display(hint,x.qr?msg('请用飞书扫码绑定「{0}」',m.name):msg('正在获取{0}的二维码…',m.name));
@@ -1307,7 +1328,7 @@ function card(m,v){
    else actions.replaceChildren(start)
   }
   // A successful scan returns before the Feishu socket has connected.
-  if(x.waiting||x.pending||(x.bound&&x.state==='连接中'))schedule(step,waiting&&!x.qr?650:2200)
+  if(x.waiting||x.pending||(x.bound&&(x.state==='连接中'||x.roomAccess==='checking')))schedule(step,waiting&&!x.qr?650:2200)
  }
  show(m.feishu)
 }

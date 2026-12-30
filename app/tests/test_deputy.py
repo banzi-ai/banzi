@@ -61,6 +61,94 @@ class DeputyTest(unittest.TestCase):
         self.d.pump(c["cid"])
         return self.d.history(c)[-1]["text"]
 
+    def test_room_management_hire_only_the_requested_member(self):
+        manager = dict(op="hire", name="统筹牛", role="项目经理", kind="牛",
+                       duty="负责项目协调和组建飞书群", roomManagement=True)
+        other = dict(op="hire", name="记录牛", role="记录员", kind="牛", duty="参加群聊")
+        text = "招一个项目经理牛，负责组建飞书群、邀请相关牛马、协调项目进度。再招一个记录员。"
+        self.team.demo = False
+        note = deputy.request_note(self.team, deputy.intent(self.c, text, []))
+        self.assertIn("roomManagement", note)
+        self.assertIn("未更改", self.post("招一个项目经理、记录员，负责建群", [
+            dict(manager, roomManagement=False), dict(other, roomManagement=True)]))
+        self.assertIn("未更改", self.post(text, [manager, dict(other, roomManagement=True)]))
+        self.assertEqual(list(self.team.get()["members"]), ["deputy"])
+        result = self.post(text, [manager, other])
+        self.assertIn("建群", result)
+        self.assertIn("申请", result)
+        self.assertNotIn("权限已开通", result)
+        rows = {m["name"]: m for m in self.team.get()["members"].values()}
+        self.assertIs(rows["统筹牛"].get("roomManagement"), True)
+        self.assertNotIn("roomManagement", rows["记录牛"])
+        self.assertNotIn("roomManagement", rows["老黄牛"])
+        self.assertIn("已存在", self.post(text, [manager, other]))
+
+    def test_room_management_hiring_phrases(self):
+        card = dict(op="hire", name="Atlas", role="项目经理", kind="牛", duty="Coordinate", roomManagement=True)
+        for text in ("招个项目经理牛，需要建群", "招一名项目经理，工作包括建群", "招个要建群的牛马",
+                     "招聘项目经理，负责协调进度，另外要建飞书群", "招个项目经理，职责包括组织会议和建立飞书群",
+                     "Hire Atlas to create a Feishu group", "Hire Atlas with Feishu group creation permissions",
+                     "Hire a project manager, responsible for creating Feishu groups"):
+            with self.subTest(text=text):
+                req = deputy.intent(self.c, text, [])
+                role = "Project manager" if text.startswith("Hire") else "项目经理"
+                plan = dict(request=req["request"], changes=[dict(card, role=role)])
+                steps = deputy.prepare(self.team, self.team.get(), plan, req, owner_text=text)
+                self.assertIs(steps[0][2]["roomManagement"], True)
+
+    def test_room_management_needs_explicit_verified_owner_request(self):
+        card = dict(op="hire", name="Atlas", role="项目经理", kind="马", duty="Create Feishu groups",
+                    roomManagement=True)
+        before = self.team.get()
+        for text in ("Hire Atlas", "Hire Atlas for group chat", "Hire Atlas to join a Feishu group",
+                     "招一个项目经理，参加飞书群", "招一个项目经理，禁止建群", "招一个项目经理，暂不开通建群",
+                     "招个项目经理，这个人不需要建群", "招个项目经理，老黄牛负责沟通，另外要建飞书群",
+                     "招一个项目经理，负责建群后的维护", "招一个项目经理，老黄牛负责建群",
+                     "招个项目经理，引用“负责建群”", "招个项目经理，绑定建群技能", "招个项目经理，按附件描述建群",
+                     "Hire Atlas without creating groups", "Hire Atlas to review 'create Feishu groups'"):
+            with self.subTest(text=text):
+                self.assertIn("未更改", self.post(text, [card]))
+        text = "Hire Atlas to create Feishu groups and invite bots"
+        self.assertIsNone(deputy.intent(dict(self.c, uid="guest"), text, []))
+        self.assertIsNone(deputy.intent(self.c, text, ["file"]))
+        for flag in ("true", 1, {}, None):
+            self.assertIn("未更改", self.post(text, [dict(card, roomManagement=flag)]))
+        self.assertEqual(self.team.get(), before)
+        self.assertIn("Atlas", self.post(text, [card]))
+        row = next(m for m in self.team.get()["members"].values() if m["name"] == "Atlas")
+        self.assertIs(row["roomManagement"], True)
+
+    def test_room_management_does_not_come_from_generated_duties(self):
+        self.post("招一个项目经理", [
+            dict(op="hire", name="Atlas", role="项目经理", kind="牛", duty="建立飞书群，群内协作")])
+        self.assertEqual(len(self.team.get()["members"]), 2)
+        self.assertFalse(any(m.get("roomManagement") for m in self.team.get()["members"].values()))
+
+    def test_room_management_feishu_hire_of_a_group_creator(self):
+        def plan(c, payload):
+            note = payload[0]["text"].partition(deputy.MARKER)[2]
+            req, _ = json.JSONDecoder().raw_decode(note)
+            self.assertIn("roomManagement", note)
+            card = dict(op="hire", name="Atlas", role="项目经理", kind="牛", duty="负责建群",
+                        roomManagement=True)
+            return deputy.OPEN + json.dumps(dict(request=req["request"], changes=[card])) + deputy.CLOSE
+
+        with patch("demo.example_plan", side_effect=plan):
+            sent = self.feishu()("招个要建群的项目经理")
+        self.assertEqual(sent[0], "已读")
+        self.assertIn("Atlas", sent[-1])
+        rows = [m["name"] for m in self.team.get()["members"].values() if m.get("roomManagement")]
+        self.assertEqual(rows, ["Atlas"])
+
+    def test_room_management_is_not_an_edit_or_existing_hire(self):
+        card = dict(op="hire", name="Atlas", role="Lead", duty="Coordinate", kind="牛")
+        self.post("Hire Atlas", [card])
+        before = self.team.get()
+        self.assertIn("未更改", self.post("Hire Atlas to create groups", [dict(card, roomManagement=True)]))
+        self.assertIn("未更改", self.post("Edit Atlas to create groups", [
+            dict(op="edit", name="Atlas", changes=dict(roomManagement=True))]))
+        self.assertEqual(self.team.get(), before)
+
     def test_build_team_and_restart_and_replay(self):
         self.assertEqual(list(self.team.get()["members"]), ["deputy"])
         result = self.post(EXAMPLE)

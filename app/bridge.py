@@ -132,6 +132,32 @@ def _room_api(path, *, token=None, body=None):
         conn.close()
 
 
+def _room_grants(app):
+    """Check the bound app's own tenant grants. Never create a probe chat."""
+    auth = _room_api("auth/v3/tenant_access_token/internal",
+                     body=dict(app_id=app["client_id"], app_secret=app["client_secret"]))
+    if auth["code"] or not auth.get("tenant_access_token"):
+        return "unknown"
+    result = _room_api("application/v6/applications/me?lang=zh_cn", token=auth["tenant_access_token"])
+    if result["code"]:
+        return "unknown"
+    info = result["data"]["app"]
+    if info.get("app_id") != app["client_id"]:
+        return "unknown"
+    scopes = {s["scope"] for s in info.get("scopes") or []
+              if isinstance(s.get("token_types"), list) and "tenant" in s["token_types"]}
+    create = bool({"im:chat", "im:chat:create"} & scopes)
+    invite = bool({"im:chat", "im:chat.members:write_only"} & scopes)
+    live = info.get("status") == 1 and bool(info.get("online_version_id"))
+    if live and create and invite:
+        return "ready"
+    if info.get("unaudit_version_id"):
+        return "pending"
+    if not live or "im:message:send_as_bot" not in scopes:
+        return "unknown"
+    return "noInvite" if create else "noCreate" if invite else "missing"
+
+
 def _room_targets(t, mid, names, room=None):
     """Resolve all names or none. Pin the app and binding version, never an alias or raw ID."""
     targets = []
@@ -189,6 +215,8 @@ def app_preset(member, avatar):
     # Feishu fetches images remotely. Only preset public artwork is mapped.
     # Never upload local files or send local paths to an image host.
     preset = dict(name=member["name"], desc=member["role"])
+    if member.get("roomManagement") is True:
+        preset["roomManagement"] = True
     base = os.environ.get("BANZI_FEISHU_AVATAR_BASE_URL", "").strip()
     number = avatar.get("no")
     if number:
@@ -526,6 +554,7 @@ class Bridge:
         self.pipe = pipe
         self.pipes = {}
         self.status = {}
+        self._room_access = {}
         self.inbox = Queue()
         self._media_due = {}
         self.tickets = {}
@@ -899,6 +928,7 @@ class Bridge:
                         sync_local_guest(self.team, chat)
             p = self.pipes.pop(mid, None)
             self.status.pop(mid, None)
+            self._room_access.pop(mid, None)
         if p:
             p.close()
 
@@ -941,6 +971,10 @@ class Bridge:
                 pending=r["version"] if r else None,
                 waiting=mid in self.tickets,
             )
+            if t["members"].get(mid, {}).get("roomManagement") is True:
+                version, state = self._room_access.get(mid, (None, "checking"))
+                info["roomAccess"] = ("requested" if not info["bound"] else
+                                      state if version == t["apps"][mid]["version"] else "checking")
             # Stop showing an expired image. Keep the valid binding attempt
             # alive for a scan that arrived just before its polling deadline.
             if info.get("qr") and info["qrExpiresAt"] <= time.time() * 1000:
@@ -986,12 +1020,74 @@ class Bridge:
             if self.pipes.get(mid) == p:
                 self.status[mid] = dict(state="已连接，历史消息补收不完整")
 
+    def _check_room_grants(self, mid, a):
+        import plan_reports
+
+        def current(t):
+            m = t["members"].get(mid) or {}
+            return (not self.stopping.is_set() and m.get("roomManagement") is True
+                    and m.get("ready") and not m.get("retired") and t["apps"].get(mid) == a)
+
+        if not current(self.team.get()):
+            return
+        try:
+            state = _room_grants(a["app"])
+        except (OSError, Unknown, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError):
+            state = "unknown"
+        with self.s.lock:
+            t = self.team.get()
+            if not current(t):
+                return
+            self._room_access[mid] = (a["version"], state)
+            if state != "pending":
+                return state
+            # Reuse the verified lead DM route. A report recipient or a second
+            # scanner is not the lead. Reserve before sending, even across restarts.
+            chat = t["chats"].get("owner:" + mid)
+            slot = "room-review:" + key(mid, a["version"], a["app"]["client_id"])
+            if not chat or self.s.get(slot):
+                return state
+            dest = plan_reports._route_approval(self, chat)
+            if not dest:
+                return state
+            via, pin, pipe, proof, to, name = dest
+            if (not current(self.team.get()) or self.pipes.get(via) is not pipe
+                    or plan_reports._approval_pin(self, self.team.get(), chat, via) != pin):
+                return state
+            self.s.put(slot, "attempted")
+        text = tr(f"「{name}」的飞书应用有版本待审核，建群和邀请权限尚未全部生效。请联系管理员审核，班子会自动复核，无需重新扫码。",
+                  f"The Feishu app for {name} is under review. Group permissions are not fully active. "
+                  "Please ask an administrator to review it. Banzi will recheck automatically. No new scan is needed.")
+        try:
+            result = pipe.call("send", timeout=35, to=to, planOwner=proof, token=key(slot)[:32], text=text)
+            if result.get("state") == "飞书已接受" and result.get("receipt"):
+                self.s.put(slot, "accepted")
+        except (OSError, Rejected, Unknown):
+            pass
+        return state
+
+    def _watch_room_grants(self, mid, a):
+        # One worker per opted-in binding. No network access on the UI or inbox
+        # threads. Stop when active, unbound, retired or shutting down.
+        delay = 10
+        while not self.stopping.is_set():
+            if not self._paused:
+                state = self._check_room_grants(mid, a)
+                if state in (None, "ready"):
+                    return
+            if self.stopping.wait(delay):
+                return
+            delay = min(delay * 3, 3600)
+
     def connect(self, mid, a):
         # A new binding must not keep a version's request handlers alive
         # for the lifetime of the Feishu connection.
         if self is not self._transport:
             return self._transport.connect(mid, a)
         self.status[mid] = dict(state="连接中")
+        if self.team.get()["members"].get(mid, {}).get("roomManagement") is True:
+            threading.Thread(target=self._watch_room_grants, args=(mid, a),
+                             name="feishu-room-grants", daemon=True).start()
 
         def runner():
             while not self.stopping.is_set() and self.team.get()["apps"].get(mid) == a:

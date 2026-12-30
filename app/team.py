@@ -1927,6 +1927,11 @@ class Team:
                 k: cfg[k]
                 for k in ("name", "role", "duty", "kind", "avatar", "model", "effort")
             }
+            # Keep the binding request on this hire only, never infer it from a role or a skill.
+            ensure(type(cfg.get("roomManagement", False)) is bool)
+            if cfg.get("roomManagement"):
+                ensure(not first)
+                m["roomManagement"] = True
             m.update(
                 id=mid,
                 personal="banzi-deputy" if first else "member-" + mid,

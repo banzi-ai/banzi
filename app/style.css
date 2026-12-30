@@ -214,6 +214,9 @@ aside{flex-shrink:0}
 .hire-divider{display:flex;align-items:center;gap:12px;font-size:13px;color:var(--mute);margin-top:16px}
 .hire-divider:before,.hire-divider:after{content:"";height:1px;flex:1;background:var(--line)}
 .hire-skills{position:relative;border:none;min-width:0;margin:0;padding:0}
+.config .room-option{display:flex;align-items:center;gap:8px;color:var(--ink);cursor:pointer;line-height:1.5}
+.room-option .room-request{flex:none;margin:0;padding:0;width:16px;height:16px;accent-color:var(--sea)}
+.room-access{color:var(--mute);font-size:14px;line-height:1.55}
 .hire-skills legend{font-size:13px;color:var(--mute);padding:0;margin-bottom:5px}
 .skill-count{position:absolute;right:0;top:-26px;color:var(--sea);font-size:13px}
 .config .skill-search{margin:0 0 6px;font-size:14px;padding:6px 10px}

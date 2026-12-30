@@ -515,6 +515,16 @@ def request_note(team, request):
     if request.get("referral"):
         return tr("班子将在本机核对内推或技能资料并返回结果。只回复已读，不打开附件、不执行操作、不生成管理计划。",
                   "Banzi will check the referral or skill locally. Only acknowledge. Do not open files, take actions or generate a plan.")
+    # An old deputy conversation can retain a pre-upgrade staffing guide.
+    pairing = ""
+    if "hire" in request.get("actions", ()):
+        pairing = tr(
+            '仅当班长本条明确要求新成员建飞书群时，在对应 hire 中填 "roomManagement":true，保留原文姓名或岗位。'
+            '普通入群、群内协作和其他成员省略此项。不从技能或引文推断。扫码时才申请权限。',
+            'Only for a new hire explicitly assigned Feishu group creation in this owner message, include '
+            '"roomManagement":true on that hire and keep the stated name or role. Omit it for group participation '
+            'and other hires. Never infer it from skills or quotes. Permissions are requested at pairing.',
+        )
     # Include the current roster on each management request. Running turns may
     # retain an older copy of AGENTS.md after a concurrent web edit.
     return (
@@ -526,6 +536,7 @@ def request_note(team, request):
             "Banzi executes the plan. Do not repeat it via commands or the web. Only for explicitly requested changes, return exactly one JSON object with this request and changes between <banzi-plan> and </banzi-plan>, following the staffing guide. Otherwise answer normally.",
         )
         + " "
+        + (pairing + " " if pairing else "")
         + " ".join(guidance(team, team.get(), live=True))
     )
 
@@ -605,12 +616,65 @@ def save_instructions(team, item):
     team.sync()
 
 
-def prepare(team, t, plan, req):
+_CREATE_ROOM = re.compile(
+    r"(?:组建|创建|建立|新建|开设|建|拉)\s*(?:一?个|多个)?\s*(?:飞书\s*)?"
+    r"(?:项目|工作|协作|沟通|讨论|业务|客户|团队|任务|制作|运营|专属)?群(?:聊|组)?"
+    r"(?!众|体|落|后|之后|完成|技能|教程|流程|文档|培训|案例|由|交给|通知)"
+    r"|\b(?:creat(?:e|ing)|set(?:ting)? up|start(?:ing)?)\s+(?:(?:a|the|new|feishu|lark|project|work|chat)\s+)*"
+    r"groups?\b|\b(?:feishu |lark )?group creation\b", re.I,
+)
+
+
+def _room_hires(text, changes):
+    """Verify the scope against the owner's message, never the generated duty or skill."""
+    hires = [(i, h) for i, h in enumerate(changes) if isinstance(h, dict) and h.get("op") == "hire"]
+    allowed = set()
+    if not hires or re.search(DISCUSS, text, re.I):
+        return allowed
+    text = re.sub(r"""“[^”]*”|「[^」]*」|『[^』]*』|"[^"]*"|'[^']*'|\x60[^\x60]*\x60""", " ", text)
+    # Anchor Latin names to whole words so a short name like Al cannot match Alice.
+    labels = [(i, re.compile((r"\b" + re.escape(label) + r"\b") if label.isascii()
+                             else re.escape(label), re.I))
+              for i, h in hires for label in (h.get("name"), h.get("role"))
+              if isinstance(label, str) and label and len(label) <= 120]
+    for line in re.split(r"[。\n；;！!]|\.\s+", text):
+        if re.search(r"不|禁止|无需|无须|别让|暂停|取消|仅供|参考|例如|引用|附件|转发|转述|"
+                     r"\b(?:without|avoid|forbid|cannot|instead|quote|attachment)\b", line, re.I):
+            continue
+        # Keep enumerated subjects together. "A、B，负责建群" is ambiguous.
+        subject = ""
+        for part in re.split(r"[，,]", line):
+            part = part.strip()
+            marker = _CREATE_ROOM.search(part)
+            if not marker:
+                # A list of duties retains its preceding subject, a new actor resets it.
+                if not re.match(r"^(?:负责|(?:工作|职责)(?:包括|是)|responsible for )", part, re.I):
+                    subject = part
+                continue
+            prefix = part[:marker.start()].strip()
+            if not re.fullmatch(
+                r"(?:另外|此外|还|负责|要|须|需|能|可以|会|要求|在飞书|开通|申请|并|也|帮我)*"
+                r"|(?:工作|职责)(?:是|包括|包含)(?:.{1,40}(?:和|以及))?"
+                r"|to|responsible for|who can|can|must|will|also", prefix, re.I
+            ):
+                subject = prefix
+            matched = {i for i, label in labels if label.search(subject)}
+            if len(matched) == 1:
+                allowed.update(matched)
+            elif len(hires) == 1 and re.fullmatch(
+                    r"(?:请|帮我|请帮我)?招(?:聘|募)?(?:一?[个位名])?(?:负责|能|会|可以|需要|要)?"
+                    r"|(?:hire|recruit) (?:someone|an? (?:agent|assistant)) to", subject, re.I):
+                allowed.add(hires[0][0])
+    return allowed
+
+
+def prepare(team, t, plan, req, *, owner_text=""):
     ensure(req and req["request"] == plan["request"])
     skills = {slug: path for path, slug in team.available_skills().items()}
     state = deepcopy(t)
     deputy = session_member(t["members"]["deputy"])
     prepared = []
+    room_hires = None
     for idx, item in enumerate(plan["changes"]):
         ensure(
             type(item) is dict
@@ -650,8 +714,14 @@ def prepare(team, t, plan, req):
                     "model",
                     "effort",
                     "skills",
+                    "roomManagement",
                 }
             )
+            ensure(type(item.get("roomManagement", False)) is bool)
+            if item.get("roomManagement"):
+                if room_hires is None:
+                    room_hires = _room_hires(owner_text, plan["changes"])
+                ensure(idx in room_hires and (not m or m.get("roomManagement") is True))
             slugs = item.get("skills", [])
             ensure(
                 isinstance(slugs, list)
@@ -687,6 +757,8 @@ def prepare(team, t, plan, req):
                 model=model,
                 effort=item.get("effort", default),
             )
+            if item.get("roomManagement"):
+                card["roomManagement"] = True
             mid = "plan-" + str(idx)
             row = dict(card, id=mid, business={s: skills[s] for s in slugs}, ready=True)
             team.validate(state, row)
@@ -742,6 +814,8 @@ def summary(team, mid):
             else tr("网页可用", "Web chat ready")
         )
     )
+    if m.get("roomManagement") and not bound:
+        channel += tr(" · 扫码绑定时将申请建群和邀请成员权限", " · Linking will request group creation and invitations")
     kind = tr(m["kind"], "Ox" if m["kind"] == "牛" else "Horse")
     return f"- **{m['name']}** · {kind} · {m['role']} · {skills} · {channel}\n  {m['duty']}"
 
@@ -770,7 +844,7 @@ def apply_plan(team, c, turn, answer, b, *, transfer=None):
                 return result
             return referral.apply(team, c, b, rid, transfer=transfer)
         try:
-            changes = prepare(team, t, parse_plan(answer), b.get("plan"))
+            changes = prepare(team, t, parse_plan(answer), b.get("plan"), owner_text=b.get("text", ""))
         except (ValueError, KeyError, IndexError, TypeError, Rejected, RecursionError):
             result = tr(
                 "未更改团队。请用一句话明确要创建的岗位、要调整的成员或已导入的技能名。我会先核对现有分工。",

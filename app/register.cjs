@@ -6,7 +6,13 @@ function libraries() {
   return { registerApp, render: url => QR.toDataURL(url, { type: 'image/png', margin: 4, scale: 7, errorCorrectionLevel: 'M' }) };
 }
 
-async function register(appPreset, emit, { registerApp, render }) {
+async function register(preset, emit, { registerApp, render }) {
+  // Only the local hiring record may opt this scan into group management.
+  const { roomManagement, ...appPreset } = preset;
+  const requested = Object.hasOwn(preset, 'roomManagement');
+  if (requested && typeof roomManagement !== 'boolean') throw new LocalError('PAIR_FAILED');
+  const roomScopes = requested && roomManagement === true
+    ? ['im:chat:create', 'im:chat.members:write_only'] : [];
   const controller = new AbortController();
   let rendering, failure, timer;
   const timeout = new Promise((_, reject) => {
@@ -29,7 +35,7 @@ async function register(appPreset, emit, { registerApp, render }) {
           // Keep the history grant. Bot-inclusive events do not replace it.
           // chatMembers.isInChat verifies the addressed bot is still in this room.
           'im:message.group_at_msg:readonly', 'im:chat:read', 'im:chat.members:read', 'im:message.group_msg',
-          'im:message.group_at_msg.include_bot:readonly', 'im:message.group_msg.include_bot:read'] },
+          'im:message.group_at_msg.include_bot:readonly', 'im:message.group_msg.include_bot:read', ...roomScopes] },
         events: { items: { tenant: ['im.message.receive_v1'] } },
       },
       onStatusChange({ status }) {

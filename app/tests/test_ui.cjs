@@ -1790,6 +1790,37 @@ test('an owner can paste or drop once per attachment and guest history stays rea
   assert.equal(post.conversation,undefined);
 });
 
+test('Feishu group management is a fresh, explicit choice per hire',async()=>{
+  for(const requested of [true,false]){
+    const {nodes:n,calls}=await fixture({bound:false});
+    await n['#sign'].click();
+    await n['#people'].button('招聘牛马').click();
+    const form=n['#dialog'],check=form.querySelector('.room-request');
+    assert.equal(check.type,'checkbox');
+    assert.ok(!check.checked);
+    form.all().filter(x=>(x.tag==='input'&&!x.type)||x.tag==='textarea')
+      .forEach((x,i)=>x.value=['Rae','Coordinator','Join the work group'][i]);
+    check.checked=requested;
+    await form.button('确认招聘').click();
+    const created=calls.find(([url])=>url==='/api/hire')[1];
+    assert.equal(created.roomManagement,requested||undefined);
+  }
+});
+test('Feishu app connection and tenant permissions are separate states',async()=>{
+  const {nodes:n,rows,tick}=await fixture();
+  rows[0].feishu.roomAccess='pending';
+  await n['#sign'].click();
+  await n.nav.children[1].click();
+  const work=n['#work'],status=()=>work.querySelector('.room-access').textContent;
+  assert.match(status(),/审核/);
+  assert.ok(work.button('解绑'));
+  for(const [state,expected] of [['noInvite',/邀请/],['unknown',/未能核实/],['ready',/已生效/]]){
+    rows[0].feishu={bound:true,state:'已连接',roomAccess:state};
+    await tick(15000);
+    assert.match(status(),expected);
+  }
+});
+
 test('Feishu polling reaches connected and disconnecting leaves the web chat available',async()=>{
   const qr={waiting:true,bound:false,state:'请扫码',qr:'data:image/png;base64,QQ==',qrExpiresAt:Date.now()+60000,avatarPreset:true};
   const {nodes:n,tick,rows,calls}=await fixture({bound:false,qr});

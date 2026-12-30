@@ -21,6 +21,37 @@ test('first scan keeps group history and requests bot-inclusive events without u
  });
  assert.equal(events[0].type,'qr');
 });
+test('only the selected hire requests room scopes and no local policy reaches the app preset',async()=>{
+ const src=fs.readFileSync(path.join(__dirname,'..','register.cjs'),'utf8');
+ const register=vm.compileFunction(src+'\nreturn register;', ['module'])({});
+ const preset={name:'Helper',desc:'Group coordinator',avatar:'https://cdn.example.org/01.png'};
+ const calls=[];
+ const sdk={
+  render:async()=>'data:image/png;base64,AA==',
+  registerApp:async options=>{
+   calls.push(options);
+   options.onQRCodeReady({url:'https://open.feishu.cn/mock',expireIn:120});
+   return {};
+  }
+ };
+ for(const member of [preset,{...preset,roomManagement:true},{...preset,roomManagement:false},preset]){
+  await register(Object.freeze(member),()=>{},sdk);
+ }
+ const [first,lead,ordinary,again]=calls;
+ for(const call of calls){
+  assert.deepEqual(call.appPreset,preset);
+  assert.equal(call.createOnly,true);
+ }
+ assert.deepEqual(lead.addons,{...first.addons,scopes:{tenant:[
+  ...first.addons.scopes.tenant,'im:chat:create','im:chat.members:write_only'
+ ]}});
+ assert.deepEqual(ordinary.addons,first.addons);
+ assert.deepEqual(again.addons,first.addons);
+ for(const roomManagement of [null,undefined,1,0,'true','false',{},[]]){
+  await assert.rejects(register({...preset,roomManagement},()=>{},sdk),/PAIR_FAILED/);
+ }
+ assert.equal(calls.length,4);
+});
 test('registration returns only the app credentials and the scanner open ID',()=>{
  const {minimal}=require('../register.cjs');
  const fake={client_id:'cli_example',client_secret:'fake',user_info:{open_id:'ou_scanner',name:'Demo'},legacy:'skip'};

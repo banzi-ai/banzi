@@ -187,6 +187,141 @@ class ChannelTest(TestCase):
                          ["pauseInbound", "resumeInbound"])
         self.assertFalse(self.b.busy_for_update())
 
+    def room_binding(self):
+        t = self.team.get()
+        row = t["members"]["deputy"]
+        row["roomManagement"] = True
+        self.binding["app"]["client_secret"] = "fixture"
+        t["apps"]["deputy"] = self.binding
+        self.team.save(t)
+        self.b.status["deputy"] = dict(state="已连接")
+        return row
+
+    def test_room_request_only_explicit_hires(self):
+        t = self.team.get()
+        cfg = dict(t["members"]["deputy"], name="Test", role="Manager", duty="Create Feishu groups")
+        avatar = {"file": "avatars/01.png"}
+        self.assertNotIn("roomManagement", app_preset(cfg, avatar))
+        with self.assertRaises(Rejected):
+            self.team.hire(dict(cfg, roomManagement="true"))
+        mid = self.team.hire(dict(cfg, roomManagement=True))
+        saved = self.team.get()["members"][mid]
+        self.assertTrue(app_preset(saved, avatar)["roomManagement"])
+        self.assertEqual(self.b.info(mid)["roomAccess"], "requested")
+        self.assertNotIn("roomAccess", self.b.info("deputy"))
+        other = self.team.hire(dict(cfg, name="Other"))
+        self.assertNotIn("roomManagement", self.team.get()["members"][other])
+
+    def test_room_verification_requires_same_active_app_and_tenant_scopes(self):
+        from bridge import _room_grants
+        self.room_binding()
+        app = self.binding["app"]
+        def scope(name, kind="tenant"):
+            return dict(scope=name, token_types=[kind])
+        source = dict(app_id=app["client_id"], status=1, online_version_id="live",
+                      scopes=[scope("im:message:send_as_bot")])
+        create = scope("im:chat:create")
+        invite = scope("im:chat.members:write_only")
+        for extra, changes, expected in [
+            ([create, invite], {}, "ready"), ([create], {}, "noInvite"), ([invite], {}, "noCreate"),
+            ([scope("im:chat")], {}, "ready"), ([scope("im:chat", "user")], {}, "missing"),
+            ([], dict(unaudit_version_id="review"), "pending"),
+            ([create, invite], dict(status=0), "unknown"),
+            ([create, invite], dict(app_id="cli_other"), "unknown"),
+            ([create, invite], dict(online_version_id=""), "unknown"),
+            ([], dict(scopes=[]), "unknown"),
+        ]:
+            info = dict(source, scopes=source["scopes"] + extra)
+            info.update(changes)
+            with self.subTest(expected=expected), patch("bridge._room_api", side_effect=[
+                dict(code=0, tenant_access_token="sample"), dict(code=0, data=dict(app=info))
+            ]) as api:
+                self.assertEqual(_room_grants(app), expected)
+                self.assertEqual(api.call_args.args[0], "application/v6/applications/me?lang=zh_cn")
+                self.assertEqual(api.call_args.kwargs, dict(token="sample"))
+
+    def test_room_hire_survives_restart_through_pair_and_confirmation(self):
+        cfg = dict(self.team.get()["members"]["deputy"], name="Lead", roomManagement=True)
+        mid = self.team.hire(cfg)
+        offered, checked, drained = threading.Event(), threading.Event(), threading.Event()
+        connected, end = threading.Event(), threading.Event()
+        app = dict(client_id="cli_new", client_secret="sample", user_info=dict(open_id="ou_second"))
+        sent = []
+        def pipe(emit):
+            def call(op, **fields):
+                sent.append((op, fields))
+                if op == "bind":
+                    return dict(principal="on_second", app=app)
+                if op == "verify":
+                    return dict(principal="on_second")
+                if op == "connect":
+                    connected.set()
+                    return {}
+                self.fail(op)
+            def wait():
+                end.wait(5)
+                drained.set()
+            return SimpleNamespace(call=call, close=offered.set, p=SimpleNamespace(wait=wait))
+        b = Bridge(self.team, self.d, pipe=pipe)
+        def inspect(who, binding):
+            try:
+                return Bridge._check_room_grants(b, who, binding)
+            finally:
+                checked.set()
+        with patch("bridge._room_grants", return_value="ready") as grants, \
+                patch.object(b, "_check_room_grants", side_effect=inspect):
+            try:
+                b.start_pair(mid)
+                self.assertTrue(offered.wait(5))
+                self.assertTrue(sent[0][1]["preset"]["roomManagement"])
+                self.assertTrue(b.info(mid)["pending"])
+                grants.assert_not_called()
+                b.confirm(mid, b.info(mid)["pending"], "owner")
+                self.assertTrue(connected.wait(5) and checked.wait(5))
+                grants.assert_called_once_with(app)
+                self.assertEqual(b.info(mid)["roomAccess"], "ready")
+                self.assertNotIn("roomAccess", b.info("deputy"))
+            finally:
+                b.stop()
+                end.set()
+                if connected.is_set():
+                    self.assertTrue(drained.wait(5))
+
+    def test_room_check_persists_only_one_owner_review_notice(self):
+        self.room_binding()
+        with patch("bridge._room_grants", side_effect=[TimeoutError("private"), "pending", "pending", "ready"]):
+            for state in ("unknown", "pending", "pending", "ready"):
+                self.b._check_room_grants("deputy", self.binding)
+                self.assertEqual(self.b.info("deputy")["roomAccess"], state)
+        self.pipe.call.assert_called_once()
+        notice = self.pipe.call.call_args.kwargs
+        self.assertEqual(notice["to"], "ou_owner")
+        self.assertEqual(notice["planOwner"]["principal"], "on_owner")
+        self.assertIn("审核", notice["text"])
+        self.assertNotIn("private", notice["text"])
+        self.assertNotIn("fixture", repr(self.b.info("deputy")))
+        with patch("bridge._room_grants", return_value="pending"):
+            after_restart = Bridge(self.team, self.d)
+            after_restart.status = self.b.status
+            after_restart.pipes = self.b.pipes
+            after_restart._check_room_grants("deputy", self.binding)
+        self.pipe.call.assert_called_once()
+
+    def test_room_check_stale_or_ineligible_binding_is_not_used(self):
+        with patch("bridge._room_grants") as check:
+            self.b._check_room_grants("deputy", self.binding)
+            check.assert_not_called()
+        self.room_binding()
+        def replaced(app):
+            t = self.team.get()
+            t["apps"]["deputy"]["version"] = "version2"
+            self.team.save(t)
+            return "pending"
+        with patch("bridge._room_grants", side_effect=replaced):
+            self.b._check_room_grants("deputy", self.binding)
+        self.pipe.call.assert_not_called()
+        self.assertNotEqual(self.b.info("deputy").get("roomAccess"), "pending")
+
     def test_update_missing_fence_aborts_and_restarts_failed_connection(self):
         self.update_channel()
         self.b.UPDATE_TIMEOUT = 0.05

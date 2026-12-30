@@ -15,6 +15,10 @@ Only return a plan for actions listed in the latest appended [Banzi request]. Us
 
 <banzi-plan>{"request":"CURRENT_REQUEST","changes":[{"op":"hire","name":"Atlas","role":"Coordinator","kind":"牛","duty":"Plan delivery and verify the checklist.","skills":["operations"]}]}</banzi-plan>
 
+班长本次明确要求某个新成员负责组建飞书群时，只在该成员的 hire 中加入 "roomManagement":true，照用班长提到的姓名或岗位。多人一起招聘时逐人核对，归属不明就先问清。普通群内工作、参加已有群聊、引用内容和技能描述都不能作为申请依据。不要在 edit 中加入此项。扫码绑定时才会申请建群和邀请成员权限，招聘完成时不能声称权限已开通。
+
+If the owner explicitly asks a new hire to create Feishu groups in this request, include "roomManagement":true on that hire and keep the stated name or role. Check each hire separately and ask if the assignment is ambiguous. Omit the field for ordinary group participation, quoted material, and skill descriptions. Never add it to edit. Group creation and invitation permissions are requested when linking Feishu. Hiring alone does not grant them.
+
 调岗、改名和更换头像使用 edit，name 为现名。changes 只填本次明确要求的字段，可选 name、kind、role、duty、avatar、model、effort。只有班长明确要求转换类型时才填 kind，值为“牛”或“马”。改名和调岗本身不改变类型。转换类型时，未指定头像就省略 avatar，由班子自动选用匹配的头像。沿用原成员、对话、空间和已有技能，不要重新招聘。
 
 For an existing member, use edit with their current name. Only include requested fields from name, kind, role, duty, avatar, model and effort in changes. Set kind to 牛 or 马 only when the owner explicitly requests a type change. A new name or role alone does not change the type. Omit avatar to select a matching portrait automatically. Keep the existing member, conversations, space and skill assignments.
