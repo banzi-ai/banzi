@@ -45,6 +45,7 @@ tools/release.py tools/latest.json INSTALL.md
 """.split()
 TEST_FILES = """
 test_workspace_ego_guide.py test_dispatcher_recovery.py
+test_room_guard.py test_room_batch.py
 test_approval_dm.py test_approval_inbound.py test_approval_native.py
 __init__.py test_dialogs.py test_banzi_inference.py test_referral.py test_local_sidebar.py test_horse_plans.py test_plan_reports.py test_forecast.py
 test_comm_unit.py test_web_unit.py test_task_unit.py test_live_units.py test_local_units.py test_hot_execution.py test_live_supervisor.py

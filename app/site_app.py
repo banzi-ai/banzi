@@ -397,6 +397,17 @@ class App:
         if act == "activity":
             ensure(role == "owner" and not self.demo and not x)
             return activity(team, self.d, t)
+        if act in ("room-settings", "room-check", "room-grants"):
+            from bridge import room_settings
+            fields = {"mid", "ownerChatKey"}
+            if act == "room-grants":
+                fields.update(("revision", "enabled"))
+            ensure(role == "owner" and not self.demo and set(x) == fields)
+            with team.lock:
+                ensure(x["ownerChatKey"] == owner_chat_key(mid, self.owner(mid)))
+                if act != "room-check":
+                    return room_settings(self.f, mid, act, x)
+            return room_settings(self.f, mid, act, x)
         if act == "autonomy":
             ensure(role == "owner" and not self.demo and set(x) == {"enabled","mid","ownerChatKey"})
             with team.lock:

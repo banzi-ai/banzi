@@ -1095,6 +1095,245 @@ class DispatcherTest(TestCase):
         self.b.pipes[mid] = SimpleNamespace(call=lookup)
         return lookup
 
+    def room_setup(self, enabled=("link", "send", "invite", "create")):
+        from bridge import room_settings
+        self.room_api()
+        self.owner_id = "ou_A"
+        self.messages = []
+        def transport(path, *, token=None, body=None, **other):
+            if path.startswith("auth/"):
+                return self.response(path, token=token, body=body)
+            self.assertEqual(token, "example")
+            self.ops.append((path, body))
+            if path.startswith("application/"):
+                data = dict(app=dict(app_id="cli_test", status=1, online_version_id="v",
+                                     scopes=[dict(scope="im:chat:create", token_types=["tenant"]),
+                                             dict(scope="im:message:send_as_bot", token_types=["user"])]))
+            elif path.startswith("im/v1/messages") and body:
+                self.messages.append(body)
+                data = dict(chat_id="oc_room", message_id="om_out")
+            elif path.startswith("im/v1/messages/"):
+                data = dict(items=[dict(chat_id="oc_room" if "om_same" in path else "oc_else", message_id=path.split("?")[0].split("/")[-1])])
+            elif path.endswith("/is_in_chat"):
+                data = dict(is_in_chat=True)
+            elif "/members/bots" in path:
+                data = dict(items=[dict(bot_id="ou_helper", bot_name="Helper")])
+            elif "/members?" in path:
+                data = dict(items=[dict(member_id=self.owner_id)], has_more=False)
+            elif path in ("im/v1/images", "im/v1/files"):
+                self.assertIn("multipart/form-data", other["content_type"])
+                data = dict(image_key="img_1", file_key="file_1")
+            elif path.startswith("im/v1/chats?") and not body:
+                data = dict(items=[dict(chat_id="oc_room", name="one", owner_id=self.owner_id),
+                                   dict(chat_id="oc_other", name="private", owner_id="ou_B")], has_more=False)
+            else:
+                data = dict(chat_id="oc_room", owner_id=self.owner_id, chat_mode="group", name="Example")
+            return dict(code=0, data=data)
+
+        self.group_transport = transport
+        self.transport.side_effect = transport
+        self.settings = lambda action, **opts: room_settings(self.b, "deputy", action, opts)
+        initial = self.settings("room-settings")
+        self.assertEqual(initial["enabled"], [])
+        self.policy = self.settings("room-grants", enabled=list(enabled), revision=initial["revision"])
+
+    def room_start(self, who="A", n=1):
+        from bridge import RoomTools
+        c = self.receive(n=n, who=who)
+        self.pump(c, 2)
+        jobs = self.d.batch(c["cid"])
+        b = jobs[-1]
+        self.assertEqual(b["status"], "已提交")
+        self.assertIn("roomGrant", b)
+        return RoomTools(self.b, c, b)
+
+    def test_room_platform_scope_switches_and_rebinding(self):
+        from site_app import owner_chat_key
+        self.room_setup(())
+        self.app.demo = False
+        payload = dict(mid="deputy", ownerChatKey=owner_chat_key("deputy", self.app.owner("deputy")))
+        with self.assertRaises(Rejected):
+            self.app._handle_action("guest", "room-settings", payload, None)
+        with self.assertRaises(Rejected):
+            self.app._handle_action("owner", "room-settings", dict(payload, ownerChatKey="other"), None)
+        actual = self.app._handle_action("owner", "room-check", payload, None)
+        self.assertTrue(actual["scopes"]["create"])
+        self.assertFalse(actual["scopes"]["send"])
+        update = dict(payload, enabled=["create"], revision=actual["revision"])
+        self.app._handle_action("owner", "room-grants", update, None)
+        with self.assertRaises(Rejected):
+            self.app._handle_action("owner", "room-grants", update, None)
+        self.assertNotIn("client_secret", json.dumps(actual))
+        t = self.team.get()
+        t["apps"]["deputy"]["version"] = "other"
+        self.team.save(t)
+        self.assertEqual(self.settings("room-settings")["enabled"], [])
+        self.assertIsNone(self.settings("room-settings")["scopes"])
+
+    def test_room_platform_create_dedupe_isolation_and_reply(self):
+        from bridge import RoomTools
+        self.room_setup()
+        a = self.room_start()
+        def call(tag, **r):
+            return RoomTools(self.b, a.c, a.job).run("tool-request-" + tag, r)
+        self.assertEqual(len(call("groups", action="groups")["result"]["items"]), 1)
+        create = dict(action="create", name="Group", ref="one")
+        self.assertEqual(call("create", **create)["state"], "done")
+        self.assertEqual(call("create", **create)["state"], "done")
+        self.assertEqual(call("again", **create)["state"], "failed")
+        creates = [b for p, b in self.ops if "set_bot_manager" in p]
+        self.assertEqual(creates, [dict(name="Group", owner_id="ou_A", chat_type="private")])
+        self.assertEqual(call("rename", action="rename", name="New", ref="one")["state"], "done")
+        self.assertEqual(call("members", action="members", ref="one")["result"]["users"], {"ou_A": ""})
+        self.assertEqual(call("invite", action="invite", ref="one", users=["ou_B"])["state"], "failed")
+        self.assertEqual(call("known", action="invite", ref="one", bots=["Helper"])["state"], "done")
+        self.assertEqual(call("other", action="send", ref="one", reply="om_other", text="test")["state"], "failed")
+        self.assertEqual(call("send", action="send", ref="one", bot="Helper", text="test", reply="om_same")["state"], "done")
+        self.assertIn('user_id="ou_helper"', json.loads(self.messages[0]["content"])["text"])
+        self.assertEqual(call("check", action="status", id="tool-request-send")["result"]["receipt"], "om_out")
+        self.assertEqual(call("raw", action="send", ref="one", text='<at user_id="all">')["state"], "failed")
+        self.assertEqual(call("leak", action="send", ref="one", text="D:\\data")["state"], "failed")
+        b = self.room_start("B", 2)
+        self.assertEqual(b.run("tool-request-links", dict(action="links"))["result"]["items"], [])
+        self.assertEqual(b.run("tool-request-other", dict(action="send", ref="one", text="test"))["state"], "failed")
+        self.assertEqual(b.run("tool-request-bind", dict(action="link", ref="one", chat="oc_room"))["state"], "failed")
+        self.assertEqual(len(self.messages), 1)
+        self.assertNotIn("test", json.dumps(self.settings("room-settings")["logs"]))
+
+    def test_room_platform_unknown_restart_no_replay_and_revocation(self):
+        from bridge import RoomTools
+        self.room_setup()
+        a = self.room_start()
+        self.assertEqual(a.run("room-link-1111", dict(action="link", ref="one", chat="oc_room"))["state"], "done")
+        def lost(path, **options):
+            data = self.group_transport(path, **options)
+            if path.startswith("im/v1/messages"):
+                raise Unknown()
+            return data
+        self.transport.side_effect = lost
+        req = dict(action="send", ref="one", text="Only once")
+        def send():
+            return RoomTools(self.b, a.c, a.job).run("room-send-1111", req)
+        self.assertEqual(send()["state"], "uncertain")
+        self.start_dispatcher()
+        self.assertEqual(send()["state"], "uncertain")
+        self.assertEqual(len(self.messages), 1)
+        self.settings("room-grants", revision=self.policy["revision"], enabled=[])
+        with self.assertRaises(Rejected):
+            send()
+        self.assertEqual(len(self.messages), 1)
+
+    def test_room_platform_files_and_permissions(self):
+        from bridge import RoomTools
+        self.room_setup()
+        a = self.room_start()
+        self.assertEqual(a.run("room-bind-1111", dict(action="link", ref="one", chat="oc_room"))["state"], "done")
+        folder = Path(a.c["cwd"]) / "交付"
+        folder.mkdir(exist_ok=True)
+        (folder / "ok.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(100))
+        (folder / "ok.txt").write_bytes(b"test")
+        for i, (kind, path, state) in enumerate((("image", "交付/ok.png", "done"), ("file", "交付/ok.txt", "done"),
+                                                ("image", "交付/ok.txt", "failed"), ("file", "交付/../AGENTS.md", "failed"))):
+            result = RoomTools(self.b, a.c, a.job).run("room-send-111" + str(i), dict(action="send", ref="one", **{kind: path}))
+            self.assertEqual(result["state"], state)
+        self.assertEqual(len(self.messages), 2)
+        self.assertEqual(self.messages[0]["msg_type"], "image")
+        self.assertEqual(self.messages[1]["msg_type"], "file")
+
+    def test_room_platform_mailbox_and_final_once(self):
+        self.room_setup()
+        a = self.room_start()
+        folder = self.d.help.directory(a.c)
+        self.d.help.scan()
+        desc = json.loads((folder / "directory.json").read_text("utf8"))
+        self.assertIn("roomTools", desc)
+        for i, request in enumerate([dict(action="link", ref="one", chat="oc_room"), dict(action="route", ref="one")]):
+            tag = "operation-111" + str(i)
+            self.d.help.publish(folder, "room-" + tag + ".json", dict(request, scope=desc["scope"], returnTo=a.job["returnTo"]))
+            self.d.help.scan()
+            limit = time.monotonic() + 2
+            while self.d.help.room_workers and time.monotonic() < limit:
+                time.sleep(.01)
+            result = json.loads((folder / ("room-result-" + tag + ".json")).read_text("utf8"))
+            self.assertEqual(result["state"], "done")
+        self.finish(a.c, "Reviewed")
+        self.pump(a.c, 2)
+        self.assertEqual(len(self.messages), 1)
+        self.assertEqual(json.loads(self.messages[0]["content"]), dict(text="Reviewed"))
+        self.assertFalse(any("Reviewed" in x["text"] for x in self.sent()))
+
+    def test_room_platform_delegation_route_only_reviewed_text(self):
+        from bridge import RoomTools
+        self.room_setup()
+        self.owner_id = "ou_owner"
+        self.team.mockapi.send_collaboration = self.writer.send
+        src = self.receive(31, "Delegate sample", who="owner")
+        dst = self.app.owner(self.helper())
+        self.pump(src)
+        [parent] = self.d.batch(src["cid"])
+        def tool(tag, **r):
+            return RoomTools(self.b, src, parent).run("delegation-" + tag, r)
+        self.assertEqual(tool("link", action="link", ref="one", chat="oc_room")["state"], "done")
+        self.assertEqual(tool("route", action="route", ref="one")["state"], "done")
+        self.request_help(src, returnTo=parent["returnTo"])
+        self.assertEqual(tool("task", action="task", id="test_request_01")["result"]["task"], "queued")
+        self.pump(dst)
+        self.finish(src, "Handed off")
+        self.assertEqual(self.messages, [])
+        self.finish(self.help_chat(dst), "Raw result")
+        self.d.help.scan()
+        self.pump(src, 2)
+        self.assertEqual(self.messages, [])
+        self.finish(src, "Checked summary")
+        self.d.help.scan()
+        self.pump(src, 2)
+        self.assertEqual([json.loads(m["content"])["text"] for m in self.messages], ["Checked summary"])
+        self.assertNotIn("Raw result", str(self.sent()))
+        self.assertNotIn("Checked summary", str(self.sent()))
+
+    def test_room_platform_web_restore_and_changed_target(self):
+        from bridge import RoomTools
+        self.room_setup()
+        self.owner_id = "ou_owner"
+        src = self.app.owner("deputy")
+        self.d.accept(src, "web-request", "Text")
+        self.pump(src, 2)
+        [b] = self.d.batch(src["cid"])
+        self.assertEqual(RoomTools(self.b, src, b).run("operation-create", dict(action="link", chat="oc_room", ref="one"))["state"], "done")
+        self.assertEqual(RoomTools(self.b, src, b).run("operation-route", dict(action="route", ref="one"))["state"], "done")
+        self.finish(src, "Result")
+        self.assertEqual(len(self.messages), 1)
+        self.start_dispatcher()
+        self.d.accept(src, "web-request-2", "More text")
+        self.pump(src, 2)
+        b = self.d.batch(src["cid"])[-1]
+        route = dict(action="route", ref="one")
+        self.assertEqual(RoomTools(self.b, src, b).run("operation-route2", route)["state"], "done")
+        self.assertEqual(RoomTools(self.b, src, b).run("operation-unlink", dict(action="unlink", ref="one"))["state"], "done")
+        self.finish(src, "Suppressed")
+        self.assertEqual(len(self.messages), 1)
+
+    def test_room_platform_bot_trigger_never_grants_room_actions(self):
+        self.room_setup()
+        self.b.pipes["deputy"].call = lambda *args, **kw: dict(
+            ok=True, group=True, senderApp="cli_peer", groupProof="b"*64, name="Helper")
+        c = self.group_message(1, who="peer", botMention=True)
+        self.assertTrue(c)
+        [job] = self.d.batch(c["cid"])
+        self.assertNotIn("roomGrant", job)
+
+    def test_room_platform_grant_does_not_imply_others(self):
+        from bridge import RoomTools
+        self.room_setup(("send",))
+        c = self.group_message()
+        self.pump(c, 2)
+        [b] = self.d.batch(c["cid"])
+        for tag, action in enumerate(("create", "invite", "link", "route", "rename")):
+            result = RoomTools(self.b, c, b).run("limited-tool-" + str(tag), dict(action=action, ref="one"))
+            self.assertEqual(result["state"], "failed")
+        self.assertEqual(RoomTools(self.b, c, b).run("limited-tool-send", dict(action="send", user="ou_A", text="Done"))["state"], "done")
+        self.assertIn('user_id="ou_A"', json.loads(self.messages[0]["content"])["text"])
+
     def room_api(self):
         self.binding["app"]["client_secret"] = "fixture"
         t = self.team.get()

@@ -36,6 +36,12 @@ Standalone setup and updates prepare a shared connection by default on supported
 
 If your API key is available only in a particular terminal, start Banzi from that terminal. A desktop shortcut might not inherit those variables. You can continue working in Banzi if desktop sharing is unavailable. Set `BANZI_SHARED_DESKTOP=0` before launch to disable automatic connection. See [Security](docs/SECURITY.md).
 
+### Choose who can work with Feishu groups
+
+Select a member under **My team** and open **Feishu group permissions**. Check the app’s Feishu permissions. Grant only the capabilities the member needs and save. Creating and renaming groups, inviting members, sending proactive group messages, and linking groups to tasks are separate options. All start off. Each member uses its own app. New tasks can use newly granted capabilities. Revocation takes effect immediately. Rebinding requires fresh authorization.
+
+To route a final reply to a group, enable proactive messages and linking, then specify the requester, task and group. Automatic routing accepts only a final plain-text answer to one identifiable text request. It excludes merged requests, mixed follow-ups, files and internal collaboration records. Check the activity log in the permissions panel. Feishu acceptance confirms delivery to the service. Check the task separately for completion. If a receipt is unclear, check the original group before taking further action.
+
 ## Give Old Ox a first task
 
 When Banzi opens in your browser, go to **Chats**, select **Old Ox** and try this message.
@@ -146,7 +152,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.104/Banzi-Community-0.2.0-alpha.104.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.106/Banzi-Community-0.2.0-alpha.106.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 

@@ -217,6 +217,16 @@ aside{flex-shrink:0}
 .config .room-option{display:flex;align-items:center;gap:8px;color:var(--ink);cursor:pointer;line-height:1.5}
 .room-option .room-request{flex:none;margin:0;padding:0;width:16px;height:16px;accent-color:var(--sea)}
 .room-access{color:var(--mute);font-size:14px;line-height:1.55}
+.room-panel{margin-top:18px;border-top:1px solid #dce6de;padding-top:16px}
+.room-body:not(:empty){display:grid;gap:12px;margin-top:12px;padding:16px;background:#f6f9f7;border-radius:12px;font-size:14px}
+.room-body p{margin:0;line-height:1.55}
+.room-options{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:10px 18px}
+.room-options label,.room-scope,.room-event{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.room-options input{width:18px;height:18px;margin:0;accent-color:#226c48}
+.room-scope{justify-content:space-between}
+.room-log{max-height:220px;overflow:auto;overflow-wrap:anywhere}
+.room-event{border-top:1px solid #dce6de;padding:8px 0}
+.room-event small{color:var(--mute);min-width:0}
 .hire-skills legend{font-size:13px;color:var(--mute);padding:0;margin-bottom:5px}
 .skill-count{position:absolute;right:0;top:-26px;color:var(--sea);font-size:13px}
 .config .skill-search{margin:0 0 6px;font-size:14px;padding:6px 10px}

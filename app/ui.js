@@ -1111,6 +1111,65 @@ function autonomyPanel(m,v){
  paint(m);
  return {panel,paint}
 }
+function roomPanel(m,v){
+ const {id,ownerChatKey}=m,outer=box('room-panel'),body=box('room-body');
+ const live=()=>version===v&&mid===id&&data.role==='owner'&&current()?.ownerChatKey===ownerChatKey;
+ const labels={create:msg('创建群和修改群名'),invite:msg('邀请班友和牛马'),send:msg('主动发送群消息'),link:msg('跨会话关联群和任务')};
+ const scopes={read:msg('群列表和信息'),members:msg('群成员'),create:msg('建群'),rename:msg('改群名'),invite:msg('邀请'),
+  send:msg('发消息'),upload:msg('上传图片和文件'),mentions:msg('接收机器人提及')};
+ const actions={...scopes,grants:msg('授权变更'),link:msg('关联群'),unlink:msg('取消群关联'),route:msg('指定回复群'),
+  unroute:msg('取消指定回复群'),status:msg('查询操作'),task:msg('查询协作任务'),groups:msg('查询群列表'),
+  links:msg('查询关联群'),info:msg('查询群信息'),members:msg('查询群成员')};
+ const states={done:msg('已完成'),uncertain:msg('待核实'),failed:msg('未完成')};
+ let busy=false;
+ const open=button(msg('飞书群协作权限'),()=>load('room-settings'),'minor room-open');
+ outer.append(open,body);
+ async function load(action,options={}){
+  if(busy||!live())return;
+  busy=open.disabled=true;
+  try{
+   const p=await api(action,{mid:id,ownerChatKey,...options});
+   if(!live())return;
+   display(open,msg('刷新权限和记录'));
+   body.replaceChildren(el('p',msg('仅作用于这位牛马自己的飞书应用。勾选并保存后对新任务生效，撤销立即生效。')));
+   const toggles=box('room-options'),inputs={};
+   for(const [k,label] of Object.entries(labels)){
+    const row=el('label'),input=inputs[k]=el('input');
+    input.type='checkbox';input.checked=p.enabled.includes(k);input.disabled=!p.bound;
+    row.append(input,el('span',label));toggles.append(row)
+   }
+   const save=button(msg('保存群权限'),()=>load('room-grants',{revision:p.revision,
+    enabled:Object.keys(inputs).filter(k=>inputs[k].checked)}),'cta');
+   const check=button(msg('核对飞书授权'),()=>load('room-check'),'minor');
+   save.disabled=check.disabled=!p.bound;
+   body.append(toggles,box('row',save,check));
+   if(!p.bound)body.append(el('small',msg('请先绑定飞书应用')));
+   else if(!p.scopes)body.append(el('small',p.checked?msg('无法核对飞书授权'):msg('飞书授权尚未核对')));
+   else {
+    const grid=box('room-options');
+    for(const [k,label] of Object.entries(scopes)){
+     grid.append(box('room-scope',el('span',label),el('b',p.scopes[k]?msg('已授权'):msg('未查到'))))
+    }
+    body.append(el('small',new Date(p.checked*1000).toLocaleString()),grid)
+   }
+   const logs=box('room-log');
+   body.append(el('b',msg('最近的操作记录')),logs);
+   if(!p.logs.length)logs.append(el('small',msg('暂无群操作')));
+   for(const item of p.logs){
+    const line=box('room-event',el('small',new Date(item.at*1000).toLocaleString()),
+     el('span',actions[item.action]||item.action),el('b',states[item.state]||item.state));
+    if(item.enabled){
+     if(!item.enabled.length)line.append(el('small',msg('关闭全部')));
+     for(const k of item.enabled)line.append(el('small',labels[k]))
+    }
+    line.append(el('small',[item.id,item.chat,item.receipt].filter(Boolean).join(' · ')));logs.append(line)
+   }
+   if(action==='room-grants')toast(msg('群权限已保存'))
+  }finally{busy=open.disabled=false}
+ }
+ return outer
+}
+
 function card(m,v){
  const id=m.id,wrap=box('panel'),ctl={},grid=box('config');
  let pic,alternate;
@@ -1220,6 +1279,7 @@ function card(m,v){
  work.append(wrap);
  if(data.demo){display(status,msg('模拟连接'));actions.append(chatButton);return}
  if(data.role!=='owner')return;
+ if(m.ownerChatKey)wrap.append(roomPanel(m,v));
  const scan=el('dialog',null,'pair-dialog'),title=el('h2',msg('绑定飞书应用')),hint=el('p'),qr=el('img',null,'qr');
  const close=button(msg('关闭'),()=>scan.close(),'minor'),countdown=el('small',null,'qr-time'),avatarNotice=el('small',msg('未预设头像，飞书将使用默认头像。'),'qr-avatar');
  title.id='pair-title';scan.setAttribute('aria-labelledby',title.id);

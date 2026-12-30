@@ -111,15 +111,15 @@ def _room_dm_text(msg):
             return "".join(cell["text"] for cell in lines[0]).strip()
 
 
-def _room_api(path, *, token=None, body=None):
+def _room_api(path, *, token=None, body=None, method=None, content_type="application/json"):
     """Only fixed Feishu endpoints. No redirects, retries or raw errors in replies."""
     conn = http.client.HTTPSConnection("open.feishu.cn", timeout=12)
     try:
-        headers = {"Content-Type": "application/json"}
+        headers = {"Content-Type": content_type}
         if token:
             headers["Authorization"] = "Bearer " + token
-        data = None if body is None else json.dumps(body).encode()
-        conn.request("GET" if body is None else "POST", "/open-apis/" + path, data, headers)
+        data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
+        conn.request(method or ("GET" if body is None else "POST"), "/open-apis/" + path, data, headers)
         response = conn.getresponse()
         if not 200 <= response.status < 500 or 300 <= response.status < 400:
             raise Unknown()
@@ -177,6 +177,593 @@ def _room_targets(t, mid, names, room=None):
             return None
         targets.append((name, peer, aid, version))
     return targets
+
+
+# The four grants govern autonomous calls, independently of the explicit
+# human commands above. A grant never follows a replacement app binding.
+ROOM_GRANTS = ("create", "invite", "send", "link")
+_ROOM_SCOPES = {
+    "read": {"im:chat", "im:chat:read", "im:chat:readonly"},
+    "members": {"im:chat", "im:chat.members:read", "im:chat:readonly"},
+    "create": {"im:chat", "im:chat:create"},
+    "rename": {"im:chat", "im:chat:update"},
+    "invite": {"im:chat", "im:chat.members:write_only"},
+    "send": {"im:message", "im:message:send_as_bot", "im:message:send"},
+    "upload": {"im:resource", "im:resource:upload"},
+    "mentions": {"im:message.group_at_msg.include_bot:readonly", "im:message.group_msg.include_bot:read"},
+}
+
+
+def room_binding(t, mid):
+    a = t["apps"].get(mid) or {}
+    app = a.get("app", {})
+    if a.get("version") and app.get("client_id"):
+        return key("room-binding", mid, a["version"], app["client_id"])
+
+
+def room_policy(store, t, mid):
+    binding = room_binding(t, mid)
+    record = store.get("room-policy:" + mid) or {}
+    if binding and record.get("binding") == binding:
+        return record
+    return dict(binding=binding, enabled=[], revision=key("off", mid, binding or ""))
+
+
+def _room_token(app):
+    result = _room_api("auth/v3/tenant_access_token/internal",
+                       body=dict(app_id=app["client_id"], app_secret=app["client_secret"]))
+    ensure(result["code"] == 0 and result.get("tenant_access_token"))
+    return result["tenant_access_token"]
+
+
+def room_settings(bridge, mid, action, payload):
+    """Owner route. The UI never gets app credentials, message bodies or workspace tickets."""
+    s = bridge.s
+    with s.lock:
+        t = bridge.team.get()
+        m = t["members"].get(mid)
+        ensure(m and m.get("ready") and not m.get("retired"))
+        policy = room_policy(s, t, mid)
+        if action == "room-grants":
+            enabled = payload["enabled"]
+            ensure(policy["binding"] and policy["revision"] == payload["revision"]
+                   and isinstance(enabled, list) and len(enabled) <= len(ROOM_GRANTS)
+                   and all(g in ROOM_GRANTS for g in enabled) and len(set(enabled)) == len(enabled))
+            if sorted(enabled) != policy["enabled"]:
+                policy = dict(binding=policy["binding"], enabled=sorted(enabled),
+                              revision=secrets.token_hex(16), since=time.time())
+                log = dict(action="grants", at=time.time(), state="done", enabled=policy["enabled"])
+                s.put_many({"room-policy:" + mid: policy, "room-log:" + policy["binding"] + ":" + policy["revision"]: log})
+        app = (t["apps"].get(mid) or {}).get("app")
+    if action == "room-check":
+        scopes = None
+        try:
+            token = _room_token(app)
+            result = _room_api("application/v6/applications/me?lang=zh_cn", token=token)
+            info = result["data"]["app"]
+            ensure(result["code"] == 0 and info["app_id"] == app["client_id"]
+                   and info["status"] == 1 and info.get("online_version_id"))
+            actual = {r["scope"] for r in info["scopes"] if "tenant" in r.get("token_types", [])}
+            scopes = {k: bool(v & actual) for k, v in _ROOM_SCOPES.items()}
+        except (Unknown, Rejected, KeyError, TypeError, ValueError, OSError, http.client.HTTPException):
+            pass
+        with s.lock:
+            ensure(room_binding(bridge.team.get(), mid) == policy["binding"])
+            s.put("room-check:" + mid, dict(binding=policy["binding"], scopes=scopes, at=time.time()))
+    with s.lock:
+        policy = room_policy(s, bridge.team.get(), mid)
+        check = s.get("room-check:" + mid) or {}
+        if check.get("binding") != policy["binding"]:
+            check = {}
+        prefix = "room-log:" + policy["binding"] + ":" if policy["binding"] else None
+        logs = [s.get(k) for k in reversed(s.keys(prefix)[-50:])] if prefix else []
+        return dict(enabled=policy["enabled"], revision=policy["revision"], bound=bool(policy["binding"]),
+                    scopes=check.get("scopes"), checked=check.get("at"), logs=logs)
+
+
+class RoomTools:
+    """One authenticated, idempotent request from a single running task."""
+
+    FIELDS = {
+        "groups": (), "links": (), "info": ("ref",), "members": ("ref",),
+        "create": ("ref", "name"), "rename": ("ref", "name"),
+        "invite": ("ref", "users", "bots"), "link": ("ref", "chat"), "unlink": ("ref",),
+        "send": ("ref", "text", "file", "image", "reply", "user", "bot"),
+        "route": ("ref",), "unroute": (), "status": ("id",), "task": ("id",),
+    }
+    RIGHTS = {"create": "create", "rename": "create", "invite": "invite", "send": "send",
+              "link": "link", "unlink": "link", "route": "link", "unroute": "link", "task": "link"}
+    READS = frozenset(("info", "members", "links", "groups", "status", "task"))
+
+    def __init__(self, bridge, chat, job):
+        from team import help_scope
+        self.bridge, self.d, self.s = bridge, bridge.d, bridge.s
+        self.c, self.job, self.mid = chat, job, chat["member"]
+        self.scope = help_scope(chat)
+        t = bridge.team.get()
+        self.policy = room_policy(self.s, t, self.mid)
+        self.app = t["apps"][self.mid]["app"]
+        self.actor = (job.get("origin") or {}).get("from") or self.app["user_info"]["open_id"]
+        self.room = (job.get("origin") or {}).get("chat") if chat.get("group") else None
+        self.owner = chat["uid"] == "owner" and self.actor == self.app["user_info"]["open_id"]
+        self.space = key(self.policy["binding"], self.scope, self.actor)
+        self.links = "room-links:" + self.space
+        self.route = "room-route:" + job["id"]
+        self.token = None
+        self.dirty = False
+        self.target = self.room
+        self.bound = None
+        self.replay = None
+        self.listed = None
+        self.expected = None
+        self.peer = None
+        self.invitees = None
+        self.slot = None
+        self.accepted = []
+
+    def valid(self):
+        t = self.bridge.team.get()
+        b, c = self.job, self.c
+        ensure(self.policy["enabled"] and b.get("roomGrant") == self.policy["revision"]
+               and room_policy(self.s, t, self.mid) == self.policy
+               and self.d.help.enabled(t, c) and self.mid in self.bridge.pipes
+               and not self.bridge.stopping.is_set()
+               and permitted_sender(t["apps"][self.mid], self.actor))
+        now = self.s.get(b["id"])
+        ensure(now and now["status"] in ("已提交", "插话") and now.get("turn") and now.get("client")
+               and all(now.get(k) == b.get(k) for k in (
+                   "id", "cid", "via", "thread", "dialog", "turn", "client", "roomGrant",
+                   "origin", "returnBatch", "executionThread", "text", "returnTo"))
+               and now["cid"] == c["cid"] and self.d.valid(t, now)
+               and now["via"] in ("web", "飞书") and not now.get("plan")
+               and not (now.get("origin") or {}).get("botMention")
+               and not (now.get("origin") or {}).get("senderApp"))
+        if now["via"] == "飞书":
+            ensure(self.bridge.destination(now))
+        if self.target:
+            ensure(self.allowed_target(t, self.target))
+        if self.listed is not None:
+            ensure(self.listed == (self.s.get(self.links) or {}))
+        if self.expected:
+            ensure(self.s.get(self.route) == self.expected)
+            current = (self.s.get(self.links) or {}).get(self.expected["ref"])
+            ensure(current and current["version"] == self.expected["version"])
+        if self.peer:
+            name, binding = self.peer
+            ensure(self.bridge._peer_binding(self.mid, self.target, name) == binding)
+        if self.invitees:
+            names, targets = self.invitees
+            ensure(_room_targets(t, self.mid, names, self.target) == targets)
+        if self.bound:
+            ensure((self.s.get(self.links) or {}).get(self.ref) == self.bound)
+        return t
+
+    def allowed_target(self, t, chat):
+        return group_uid(self.mid, t["apps"][self.mid]["version"], chat) + ":" + self.mid not in t["revoked"]
+
+    def receipt(self, response):
+        """Called with the store lock at both durable and mailbox publication."""
+        try:
+            t = self.valid()
+            for item in response.get("result", {}).get("items", ()):
+                ensure(self.allowed_target(t, item["chat"]))
+        except Exception:
+            return dict(state="uncertain" if self.dirty else "failed", reason="check_task_or_access")
+        return response
+
+    def guard(self):
+        with self.s.lock:
+            self.valid()
+        if self.job["via"] == "飞书":
+            ensure(self.bridge.access(self.job))
+        with self.s.lock:
+            return self.valid()
+
+    @staticmethod
+    def ident(value, prefix):
+        ensure(isinstance(value, str) and re.fullmatch(prefix + r"_[a-zA-Z0-9_-]{1,128}", value))
+        return value
+
+    def api(self, path, *, body=None, **options):
+        if not self.token:
+            self.token = _room_token(self.app)
+        if body is not None:
+            self.guard()
+            self.dirty = True
+        else:
+            self.valid()
+        result = _room_api(path, token=self.token, body=body, **options)
+        if result["code"] != 0:
+            if not self.accepted and result["code"] in (99991672, 230002, 230013, 232003, 232006):
+                self.dirty = False
+            raise Rejected()
+        return result.get("data") or {}
+
+    def pages(self, url):
+        rows, seen = [], set()
+        for _ in range(50):
+            data = self.api(url if not seen else url + "&page_token=" + quote(cursor, safe=""))
+            ensure(isinstance(data.get("items", []), list))
+            rows.extend(data.get("items", []))
+            if data.get("has_more") is False:
+                return rows
+            cursor = data.get("page_token")
+            ensure(data.get("has_more") is True and isinstance(cursor, str) and cursor and cursor not in seen)
+            seen.add(cursor)
+        raise Rejected()
+
+    def inspect(self, *, manage=False):
+        path = "im/v1/chats/" + self.ident(self.target, "oc")
+        ensure(self.api(path + "/members/is_in_chat").get("is_in_chat") is True)
+        info = self.api(path + "?user_id_type=open_id")
+        ensure(info.get("chat_mode") in ("group", "topic")
+               and info.get("chat_id", self.target) == self.target
+               and info.get("chat_status", "normal") == "normal")
+        admin = self.actor == info.get("owner_id") or self.actor in (info.get("user_manager_id_list") or [])
+        if not admin:
+            ensure(not manage and (self.room == self.target or self.owner or self.bound))
+            if self.target != self.room:
+                ensure(self.actor in self.users())
+        return info
+
+    def users(self):
+        rows = self.pages("im/v1/chats/" + self.target + "/members?member_id_type=open_id&page_size=100")
+        return {self.ident(r["member_id"], "ou"): str(r.get("name", ""))[:120] for r in rows
+                if r.get("member_id_type", "open_id") == "open_id"}
+
+    def bots(self):
+        rows = self.api("im/v1/chats/" + self.target + "/members/bots")["items"]
+        return {self.ident(r["bot_id"], "ou"): str(r.get("bot_name", ""))[:120] for r in rows}
+
+    def _bind(self, name):
+        with self.s.lock:
+            self.valid()
+            links = self.s.get(self.links) or {}
+            ensure(self.ref not in links and len(links) < 500)
+            links[self.ref] = dict(chat=self.target, name=name[:120], version=secrets.token_hex(12),
+                                   task=self.job["id"], at=time.time())
+            self.s.put(self.links, links)
+            self.bound = links[self.ref]
+
+    def _select(self, links):
+        if self.ref:
+            self.bound = links[self.ref]
+            self.target = self.ident(self.bound["chat"], "oc")
+        ensure(self.target)
+        if self.replay:
+            ensure(self.target == self.replay.get("chat")
+                   and (self.bound or {}).get("version") == self.replay.get("linkVersion"))
+        if self.target != self.room:
+            ensure("link" in self.policy["enabled"] or self.bound["task"] == self.job["id"])
+        self.valid()
+
+    def _perform(self, r):
+        op, rights = r["action"], self.policy["enabled"]
+        ensure(op in self.FIELDS and set(r) <= {"action", *self.FIELDS[op]})
+        ensure(op not in self.RIGHTS or self.RIGHTS[op] in rights)
+        self.ref = r.get("ref", "")
+        ensure(isinstance(self.ref, str) and (not self.ref or re.fullmatch(r"[\w.-]{1,80}", self.ref)))
+        links = self.s.get(self.links) or {}
+        if op == "status":
+            rec = self.s.get("room-op:" + key(self.space, r["id"].lower()))
+            ensure(rec and rec.get("grant") == self.policy["revision"])
+            if rec.get("chat"):
+                self.target = self.ident(rec["chat"], "oc")
+                self.valid()
+                if self.target != self.room:
+                    # A status lookup needs no new Feishu scopes. Return only
+                    # the outcome when the old link no longer identifies a room.
+                    match = [(k, v) for k, v in links.items() if v["chat"] == self.target
+                             and v["version"] == rec.get("linkVersion")]
+                    if not match:
+                        self.target = self.room
+                        return {k: rec[k] for k in ("action", "state", "at")}
+                    (self.ref, self.bound), = match
+                    if rec["action"] in ("send", "invite"):
+                        self.inspect()
+            return {k: rec[k] for k in ("action", "state", "at", "receipt", "chat", "accepted") if k in rec}
+        if op == "task":
+            ensure(re.fullmatch(r"[\w-]{12,48}", r["id"], re.ASCII))
+            child = self.s.get("msg:" + key(self.d.help.VIA, self.scope, r["id"].lower()))
+            ensure(child and child["help"].get("roomSpace") == self.space and self.d.help.valid(self.bridge.team.get(), child))
+            return dict(task=self.d.help.result(child)["status"])
+        if op == "links":
+            self.listed = links
+            t = self.valid()
+            return dict(items=[dict(ref=k, name=v["name"], chat=v["chat"]) for k, v in links.items()
+                               if self.allowed_target(t, v["chat"])])
+        if op == "groups":
+            if self.room:
+                return dict(items=[dict(chat=self.target, name=self.inspect().get("name", ""))])
+            rows = self.pages("im/v1/chats?user_id_type=open_id&page_size=100")
+            t = self.valid()
+            return dict(items=[dict(chat=self.ident(g["chat_id"], "oc"), name=g.get("name", ""))
+                               for g in rows if (self.owner or g.get("owner_id") == self.actor)
+                               and self.allowed_target(t, g["chat_id"])])
+        if op == "unlink":
+            with self.s.lock:
+                self.valid()
+                ensure(self.ref in links and self.s.get(self.links) == links)
+                self.target = links.pop(self.ref)["chat"]
+                self.s.put(self.links, links)
+            return {}
+        if op == "unroute":
+            with self.s.lock:
+                self.valid()
+                self.s.put(self.route, None)
+            return {}
+        if op in ("create", "rename"):
+            name = r["name"]
+            ensure(isinstance(name, str) and re.fullmatch(r"[^\x00-\x1f\x7f]{1,60}", name)
+                   and name.strip() == name)
+        if op in ("link", "create"):
+            ensure(self.ref and self.ref not in links and len(links) < 500)
+            if op == "link":
+                self.target = self.ident(r["chat"], "oc")
+                ensure(not self.room or self.target == self.room)
+                info = self.inspect(manage=self.target != self.room and not self.owner)
+                name = info.get("name", "")
+            else:
+                # Pin the business-neutral reference across new messages and restarts.
+                slot = "room-create:" + key(self.space, self.ref)
+                with self.s.lock:
+                    self.valid()
+                    ensure(not self.s.get(slot))
+                    self.s.put(slot, self.tag)
+                    self.slot = slot
+                result = self.api("im/v1/chats?user_id_type=open_id&set_bot_manager=true&uuid=" +
+                                  key(self.space, self.ref)[:32],
+                                  body=dict(name=name, owner_id=self.actor, chat_type="private"))
+                self.target = self.ident(result["chat_id"], "oc")
+                self.accepted.append(self.target)
+            self._bind(name)
+            return dict(chat=self.target, name=name)
+        self._select(links)
+        if op == "route":
+            ensure(self.ref and "send" in rights and not self.job.get("returnBatch"))
+            self.inspect()
+            with self.s.lock:
+                self.valid()
+                self.s.put(self.route, dict(space=self.space, grant=self.policy["revision"],
+                                            ref=self.ref, version=self.bound["version"]))
+            return dict(chat=self.target)
+        info = self.inspect(manage=op == "rename")
+        if op == "invite" and info.get("add_member_permission") != "all_members":
+            ensure(self.actor == info.get("owner_id") or self.actor in (info.get("user_manager_id_list") or []))
+        if op == "info":
+            return dict(chat=self.target, name=info.get("name", ""), owner=info.get("owner_id"),
+                        users=info.get("user_count"), bots=info.get("bot_count"))
+        if op == "members":
+            return dict(users=self.users(), bots=self.bots())
+        if op == "rename":
+            self.api("im/v1/chats/" + self.target, method="PUT", body=dict(name=name))
+            self.accepted.append(self.target)
+            if self.bound:
+                with self.s.lock:
+                    self.valid()
+                    links = self.s.get(self.links)
+                    links[self.ref]["name"] = name
+                    self.bound = links[self.ref]
+                    self.s.put(self.links, links)
+            return dict(name=name)
+        if op == "invite":
+            return self.invite(r)
+        ensure(op == "send")
+        return self.send(r)
+
+    def invite(self, r):
+        t = self.valid()
+        users, names = r.get("users", []), r.get("bots", [])
+        ensure(isinstance(users, list) and isinstance(names, list) and (users or names)
+               and len(users) <= 50 and len(names) <= 15
+               and len(set(users)) == len(users) and len(set(names)) == len(names))
+        # Guest invitations cannot be used to enumerate other customers.
+        known = {self.actor}
+        if self.owner:
+            known.update(p.get(self.mid) for p in t["people"].values() if not p.get("group"))
+        ensure(all(self.ident(u, "ou") in known for u in users))
+        targets = _room_targets(t, self.mid, names, self.target)
+        ensure(targets is not None and len(targets) == len(names))
+        self.invitees = (names, targets)
+        result = {}
+        batches = []
+        if users:
+            existing = self.users()
+            result.update({u: "member" for u in users if u in existing})
+            batches.append(("open_id", [(u, u) for u in users if u not in existing]))
+        for offset in range(0, len(targets), 5):
+            todo = []
+            for name, peer, aid, version in targets[offset:offset+5]:
+                if self.bridge._room_member(self.mid, self.target, name, peer, aid, version):
+                    result[name] = "member"
+                else:
+                    todo.append((name, aid))
+            batches.append(("app_id", todo))
+        for kind, batch in batches:
+            if not batch:
+                continue
+            ensure(_room_targets(self.valid(), self.mid, names, self.target) == targets)
+            data = self.api("im/v1/chats/" + self.target + "/members?member_id_type=" + kind,
+                            body=dict(id_list=[v for _, v in batch]))
+            invalid = set(data.get("invalid_id_list") or []) | set(data.get("not_existed_id_list") or [])
+            pending = set(data.get("pending_approval_id_list") or [])
+            for label, ident in batch:
+                result[label] = "invalid" if ident in invalid else "pending" if ident in pending else "accepted"
+                if ident not in invalid:
+                    self.accepted.append(label)
+        return dict(members=result)
+
+    def upload(self, kind, ref):
+        from messages import attachment_path
+        from dialogs import select
+        ensure(isinstance(ref, str) and Path(ref).parts[0] == "交付")
+        c = select(self.bridge.team, self.c, self.job.get("dialog", ""))
+        path = attachment_path(c, ref)
+        image = kind == "image"
+        limit = (10 if image else 30) * 1024 * 1024
+        ensure(re.fullmatch(r'[^<>:"/\\|?*\x00-\x1f\x7f]{1,180}', path.name))
+        if not image:
+            ensure(re.fullmatch(r"\.(xlsx?|xlsm|xlsb|docx?|docm|pptx?|pptm|ppsx?|pdf|csv|tsv|txt|md|rtf|"
+                                r"odt|ods|odp|wps|et|dps|json|xml|html?|srt|vtt|zip|7z|rar|tar|gz)",
+                                path.suffix, re.I))
+        before = path.stat()
+        ensure(before.st_nlink == 1 and 0 < before.st_size <= limit)
+        with path.open("rb") as f:
+            ensure(os.path.samestat(os.fstat(f.fileno()), before))
+            raw = f.read(limit + 1)
+        after = attachment_path(c, ref).stat()
+        ensure(len(raw) == before.st_size and os.path.samestat(before, after)
+               and after.st_mtime_ns == before.st_mtime_ns)
+        mime = "application/octet-stream"
+        if image:
+            if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                ensure(path.suffix.lower() == ".png")
+                mime = "image/png"
+            else:
+                ensure(raw.startswith(b"\xff\xd8\xff") and path.suffix.lower() in (".jpg", ".jpeg"))
+                mime = "image/jpeg"
+        marker = secrets.token_hex(24)
+        fields = {"image_type": "message"} if image else {"file_type": "stream", "file_name": path.name}
+        head = "".join(f'--{marker}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'
+                       for k, v in fields.items())
+        head += (f'--{marker}\r\nContent-Disposition: form-data; name="{kind}"; filename="{path.name}"\r\n'
+                 f'Content-Type: {mime}\r\n\r\n')
+        body = head.encode() + raw + f"\r\n--{marker}--\r\n".encode()
+        data = self.api("im/v1/" + kind + "s", body=body,
+                        content_type="multipart/form-data; boundary=" + marker)
+        field = kind + "_key"
+        ensure(isinstance(data[field], str) and data[field])
+        return {field: data[field]}
+
+    def peer_id(self, name):
+        binding = self.bridge._peer_binding(self.mid, self.target, name)
+        ensure(binding)
+        peer = self.bridge._verified_peer(self.mid, self.target, name, binding)
+        ensure(peer)
+        mention = self.ident(peer["openId"], "ou")
+        bots = self.bots()
+        if mention not in bots:
+            # Feishu can assign different open IDs to the same bot per app.
+            # Resolve only a unique pair in the sender's own view of a known message.
+            anchor = self.ident(binding[4], "om")
+            mentions = []
+            for query in ("?user_id_type=open_id", ""):
+                row, = self.api("im/v1/messages/" + anchor + query)["items"]
+                ensure(row["message_id"] == anchor and row["chat_id"] == self.target
+                       and row.get("deleted") is False and row.get("updated") is False)
+                mentions.append(row["mentions"])
+            typed, plain = mentions
+            matches = set()
+            for item in typed:
+                if item.get("id_type") == "app_id" and item.get("id") == binding[2]:
+                    token = item["key"]
+                    ensure(re.fullmatch(r"@_user_\d+", token) and sum(m["key"] == token for m in typed) == 1)
+                    pair, = [m for m in plain if m["key"] == token]
+                    ensure(pair.get("id_type", "open_id") == "open_id")
+                    matches.add(self.ident(pair["id"], "ou"))
+            mention, = matches
+        ensure(mention in bots and self.bridge._peer_binding(self.mid, self.target, name) == binding)
+        self.peer = (name, binding)
+        return mention
+
+    def send(self, r):
+        from messages import private_reply
+        kind, = (k for k in ("text", "image", "file") if k in r)
+        ensure(sum(k in r for k in ("user", "bot")) <= int(kind == "text"))
+        path = "im/v1/messages"
+        body = dict(msg_type=kind, uuid=key("send", self.space, self.tag)[:32])
+        if "reply" in r:
+            path += "/" + self.ident(r["reply"], "om")
+            message, = self.api(path + "?user_id_type=open_id")["items"]
+            ensure(message.get("message_id") == r["reply"] and message.get("chat_id") == self.target
+                   and not message.get("deleted"))
+            path += "/reply"
+        else:
+            path += "?receive_id_type=chat_id"
+            body["receive_id"] = self.target
+        if kind == "text":
+            text = r["text"]
+            ensure(isinstance(text, str) and text.strip() and len(text.encode()) <= 30000
+                   and not private_reply({"uid": "guest"}, text)
+                   and not re.search(r"<\s*/?\s*at\b|@_user_|【班内派单】|\.banzi-help|returnTo=", text, re.I))
+            mention = None
+            if "user" in r:
+                mention = self.ident(r["user"], "ou")
+                ensure(mention in self.users())
+            if "bot" in r:
+                mention = self.peer_id(r["bot"])
+            if mention:
+                text = f'<at user_id="{mention}"></at> ' + text
+            item = dict(text=text)
+        else:
+            item = self.upload(kind, r[kind])
+        body["content"] = json.dumps(item, ensure_ascii=False)
+        result = self.api(path, body=body)
+        ensure(result.get("chat_id") == self.target)
+        receipt = self.ident(result["message_id"], "om")
+        self.accepted.append(receipt)
+        return dict(receipt=receipt)
+
+    def run(self, tag, request, *, route=None):
+        ensure(re.fullmatch(r"[A-Za-z0-9_-]{12,48}", tag) and isinstance(request, dict))
+        self.tag = tag.lower()
+        op = request.get("action")
+        ensure(isinstance(op, str) and op in self.FIELDS)
+        slot = "room-op:" + key(self.space, self.tag)
+        fingerprint = key(json.dumps(request, sort_keys=True, ensure_ascii=False), self.job["id"],
+                          self.policy["revision"], route)
+        record = dict(action=op, at=time.time(), state="uncertain", task=self.job["id"], id=self.tag,
+                      source=self.space[:12], grant=self.policy["revision"])
+        with self.s.lock:
+            self.valid()
+            audit = "room-log:" + self.policy["binding"] + ":" + slot[8:]
+            if old := self.s.get(slot):
+                ensure(old["fingerprint"] == fingerprint)
+                # Never replay a side effect or disclose a stored result. A successful
+                # read can be reconstructed under current access to the original link.
+                if old["state"] != "done" or op not in self.READS:
+                    self.dirty = old["state"] != "failed" and op not in self.READS
+                    return dict(state=old["state"])
+                self.replay = old
+            if route:
+                ensure(route == self.s.get(self.route) and route["grant"] == self.policy["revision"]
+                       and route["space"] == self.space and request["ref"] == route["ref"]
+                       and (self.s.get(self.links) or {})[route["ref"]]["version"] == route["version"])
+                self.expected = route
+            # Reserve durably before the first RPC. Ambiguous outcomes survive restarts.
+            if not self.replay:
+                pending = dict(record, fingerprint=fingerprint, response=dict(state="uncertain"))
+                self.s.put_many({slot: pending, audit: record})
+        try:
+            self.guard()
+            result = self._perform(request)
+            if op in self.READS:
+                if op == "members" and self.target != self.room:
+                    self.inspect()
+                self.guard()
+            response = dict(state="done", result=result)
+        except Exception:
+            response = dict(state="uncertain" if self.dirty else "failed")
+        if self.accepted:
+            response["accepted"] = self.accepted
+        if self.target and response["state"] != "failed":
+            response["chat"] = self.target
+        if response["state"] == "failed":
+            response["reason"] = "denied" if self.RIGHTS.get(op) and self.RIGHTS[op] not in self.policy["enabled"] else "check_access_or_input"
+        with self.s.lock:
+            response = self.receipt(response)
+            if self.replay:
+                return response
+            record.update({k: response[k] for k in ("state", "chat", "accepted") if k in response})
+            if receipt := response.get("result", {}).get("receipt"):
+                record["receipt"] = receipt
+            # Keep the audit and the durable duplicate guard, not member lists or names.
+            writes = {slot: dict(record, fingerprint=fingerprint, linkVersion=(self.bound or {}).get("version"),
+                                 response=dict(state=response["state"])), audit: record}
+            if self.slot and not self.dirty and self.s.get(self.slot) == self.tag:
+                writes[self.slot] = None
+            self.s.put_many(writes)
+        return response
 
 
 def _room_problem(code, create):

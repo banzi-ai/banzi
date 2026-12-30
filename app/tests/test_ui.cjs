@@ -78,6 +78,8 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
         case '/api/conversations':return typeof conversations==='function'?conversations(args,signal):{items:conversations||[{key:'',mine:true,name:'班长',state:''}]};
         case '/api/view-name':conversations.find(x=>x.key===args.conversation).alias=args.name;return {};
         case '/api/history':return historyPage?historyPage(args,signal):{items:history?history(args):[{mine:true,text:'保存',state:'排队',files:[]}]};
+        case '/api/room-settings':case '/api/room-grants':case '/api/room-check':
+          return {bound:true,enabled:args.enabled||[],revision:'v',logs:[],scopes:url.endsWith('check')?{send:true}:null};
         case '/api/auto-update':return autoUpdate(args);
         case '/api/activity':return activity(args,signal);
         case '/api/summary':return summary?summary(args):{users:[{name:'班长',key:'owner'}],items:[{date:'2026-01-01',kind:'任务',member:'deputy',text:'保存'}]};
@@ -106,6 +108,24 @@ async function fixture({demo=false,bound=true,guests=false,links={},language='zh
   };
   return {nodes,calls,memory,c,events,rows,tick,timers};
 }
+
+test('group controls are opt-in, scoped to a member, with a read-only grant check',async()=>{
+  const {nodes:n,rows,calls}=await fixture();
+  rows[0].ownerChatKey='original';
+  await n['#sign'].click();await n.nav.children[1].click();
+  const work=n['#work'];
+  await work.button('飞书群协作权限').click();
+  const inputs=()=>work.querySelector('.room-options').all().filter(x=>x.type==='checkbox');
+  assert.deepEqual(inputs().map(i=>i.checked),[false,false,false,false]);
+  await work.button('核对飞书授权').click();
+  assert.equal(work.all().filter(x=>x.textContent==='已授权').length,1);
+  inputs()[2].checked=true;
+  await work.button('保存群权限').click();
+  assert.deepEqual(calls.filter(([url])=>url==='/api/room-grants'),[
+    ['/api/room-grants',{mid:'deputy',ownerChatKey:'original',revision:'v',enabled:['send']}]
+  ]);
+  assert.deepEqual(inputs().map(i=>i.checked),[false,false,true,false]);
+});
 
 test('static headings have translations and template data remains literal',async()=>{
   const {c}=await fixture();
