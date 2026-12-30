@@ -2173,6 +2173,111 @@ class ChannelContinuation(Fixture):
         self.assertEqual(self.client.transport(self.c, "current")["phase"], "running")
         self.assertIsNone(self.client.transport(self.c, "wrong"))
 
+    def media_source(self, failed=False, mutate=None):
+        self.failed_source(guest=True)
+        self.c["group"] = True
+        self.old["projectId"] = self.child["projectId"] = "same-project"
+        self.failed["error"] = dict(codexErrorInfo="other", message=(
+            "stream disconnected before completion: stream closed before response.completed"))
+        self.old["turns"] = [dict(id=str(n), items=[], status="completed", completedAt=n+1)
+                             for n in range(6 if failed else 14)] + [self.old["turns"][-1 if failed else 0]]
+        original = self.writer.call.side_effect
+        self.views = []
+
+        def rpc(method, **kw):
+            result = original(method, **kw)
+            if method == "thread/turns/list":
+                result["itemsRevision"] = None
+                self.views.append(kw["itemsView"])
+                if kw["itemsView"] == "full":
+                    self.assertTrue(failed)
+                    self.assertEqual(kw["limit"], 1)
+                    result["data"][0]["itemsView"] = "full"
+                if mutate:
+                    mutate(result, len(self.views))
+            return result
+
+        self.writer.call.side_effect = rpc
+        history = dict(stamp="stamp", size=int((62.59 if failed else 22.73)*1024**2))
+        if failed:
+            history["failedInput"] = ("original", native.key("Request"))
+        return history
+
+    def media_start(self, history, stamps=None):
+        with patch.object(native, "_history_file", return_value=("file", "stamp"), side_effect=stamps):
+            return self.client.start_fresh(self.member, self.c, "new", self.old["turns"][-1]["id"],
+                                           history=history)
+
+    def test_unversioned_single_page_handoff_pins_all_headers_and_last_input(self):
+        for failed in (False, True):
+            for explicit in (False, True):
+                with self.subTest(failed=failed, explicit=explicit):
+                    history = self.media_source(failed)
+                    self.assertEqual(self.media_start(dict(history, explicit=explicit)), "child")
+                    self.assertEqual(self.calls.count(("thread/start", None)), 1)
+                    self.assertEqual(self.calls.count(("thread/queue/list", "thread")), 2)
+                    self.assertEqual(self.views.count("notLoaded"), 4)
+                    self.assertEqual(self.views.count("full"), 2 if failed else 0)
+                    self.assertIsNone(self.client._writer_headers(self.writer, "thread"))
+
+    def test_unversioned_handoff_refuses_partial_changed_or_queued_history(self):
+        for case in ("cursor", "missing", "empty", "duplicate", "open", "undated", "retry", "malformed",
+                     "last", "during", "earlier", "token", "stamp", "queue", "project", "access"):
+            with self.subTest(case=case):
+                def change(page, read):
+                    rows = page["data"]
+                    if case == "cursor": page["nextCursor"] = "more"
+                    if case == "missing": del page["nextCursor"]
+                    if case == "empty": page["itemsRevision"] = ""
+                    if case == "duplicate": rows[2]["id"] = rows[1]["id"]
+                    if case == "open": rows[4]["status"] = "inProgress"
+                    if case == "undated": rows[5]["completedAt"] = None
+                    if case == "retry": rows[0]["willRetry"] = True
+                    if case == "malformed": rows[1]["items"] = [None]
+                    if case == "last": rows[0]["id"] = "other"
+                    if case == "during" and read == 2: rows.pop()
+                    if case == "earlier" and read >= 3: rows[9]["metadata"] = {"changed": True}
+                    if case == "token" and read >= 3: page["itemsRevision"] = "different"
+
+                history = self.media_source(mutate=change)
+                def after(method, tid, result):
+                    if ("thread/start", None) not in self.calls or tid != "thread":
+                        return
+                    if case == "queue" and method == "thread/queue/list":
+                        result["data"].append(dict(id="new"))
+                    if method == "thread/read":
+                        if case == "project": result["thread"]["projectId"] = "other"
+                        if case == "access": result["thread"]["canAcceptDirectInput"] = False
+                self.step = after
+                stamps = [("file", "stamp"), ("file", "changed")] if case == "stamp" else None
+                with self.assertRaises((native.Unknown, native.Busy)):
+                    self.media_start(history, stamps)
+                late = case in ("earlier", "token", "stamp", "queue", "project", "access")
+                self.assertEqual(self.calls.count(("thread/start", None)), int(late))
+                self.assertFalse(any(op in ("turn/start", "turn/steer", "thread/queue/add") for op, _ in self.calls))
+
+    def test_disconnected_handoff_requires_exact_input_and_no_effects(self):
+        for case in ("tool", "reply", "reasoning", "client", "digest", "unknown", "retry", "extra", "late"):
+            with self.subTest(case=case):
+                history = self.media_source(True)
+                items = self.failed["items"]
+                if case == "tool": items.append(dict(type="commandExecution"))
+                if case == "reply": items.append(dict(type="agentMessage"))
+                if case == "reasoning": items.append(dict(type="reasoning"))
+                if case == "client": items[0]["clientId"] = "different"
+                if case == "digest": items[0]["content"][0]["text"] = "changed"
+                if case == "unknown": self.failed["error"]["message"] = "unknown"
+                if case == "retry": self.failed["error"]["willRetry"] = True
+                if case == "extra": items.append(items[0])
+                if case == "late":
+                    def after(method, tid, result):
+                        if method == "thread/start":
+                            items.append(dict(type="mcpToolCall"))
+                    self.step = after
+                with self.assertRaises((native.Busy, native.Unknown)):
+                    self.media_start(dict(history, explicit=True))
+                self.assertEqual(self.calls.count(("thread/start", None)), int(case == "late"))
+
     def test_explicit_summary_after_failure_rejects_retry_and_tool_effects(self):
         for case in ("safe", "retry", "automatic", "tool"):
             with self.subTest(case=case):

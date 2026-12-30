@@ -535,6 +535,70 @@ class DispatcherTest(TestCase):
             self.assertEqual(self.send_fresh.call_count, index)
             self.assertEqual(fresh.call_count, index)
 
+    def test_stream_failure_allows_only_a_verified_new_instruction(self):
+        from native import key
+        fresh = self.media_api(0)
+        for index, receive in enumerate((self.group_message, self.receive), 1):
+            self.profile["size"] = 0
+            c = receive(1, text="previous request")
+            self.pump(c)
+            original = self.current(c)["items"][0]
+            self.fail_turn(c, {"responseStreamDisconnected": {"httpStatusCode": None}})
+            self.pump(c, 2)
+            self.assertEqual(fresh.call_count, index - 1)
+            self.start_dispatcher()
+            self.profile.update(size=65_630_000, answer="older reply")
+            receive(2, text="continue with new edit")
+            self.pump(c)
+            self.assertEqual(fresh.call_args.kwargs["history"]["failedInput"],
+                             (original["clientId"], key(original["content"][0]["text"])))
+            target = dialogs.execution(self.team, c)
+            self.assertNotEqual(c["thread"], target["thread"])
+            note = self.current(target)["items"][0]["content"][0]["text"]
+            self.assertIn("continue with new edit", note)
+            self.assertIn("previous request", note)
+            self.assertNotIn("older reply", note)
+            self.finish(target, "done-" + str(index))
+            self.start_dispatcher()
+            receive(2, text="continue with new edit")
+            self.pump(c, 2)
+            self.assertEqual(fresh.call_count, index)
+            self.assertEqual(self.send_fresh.call_count, index)
+            self.assertEqual(sum(r["text"] == "done-" + str(index) for r in self.sent()), 1)
+
+    def test_summary_history_and_previous_action_have_distinct_safe_notices(self):
+        import native
+        fresh = self.media_api(0)
+        for i, reason in enumerate(("history", "effect", "receipt", "other-speaker"), 1):
+            self.profile["size"] = 0
+            c = self.group_message(i*2, room=str(i), text="previous")
+            self.pump(c)
+            if reason == "other-speaker":
+                self.fail_turn(c, "responseStreamDisconnected")
+                self.pump(c, 2)
+            else:
+                self.finish(c)
+            self.profile["size"] = 24_000_000
+            if reason == "receipt":
+                def change(*args, **kwargs):
+                    old = next(j for j in self.d.batch(c["cid"]) if j.get("turn"))
+                    self.d.change(old, "回执不明")
+                    return self.team.mockapi.create(args[0], args[1])
+                fresh.side_effect = change
+            else:
+                fresh.side_effect = (native.HistoryUnverified() if reason == "history"
+                                     else native.PreviousActionUnverified())
+            n = fresh.call_count
+            self.group_message(i*2+1, room=str(i), who="B" if reason == "other-speaker" else "A",
+                               text="仅带摘要和文件引用接续 继续")
+            self.pump(c, 2)
+            self.assertEqual(fresh.call_count - n, int(reason != "other-speaker"))
+            self.send_fresh.assert_not_called()
+            notice = self.sent()[-1]["text"]
+            self.assertIn("对话记录" if reason == "history" else "上一项任务", notice)
+            self.assertIn("没有执行", notice)
+            self.assertNotRegex(notice, "Busy|Revision|扣费|回执")
+
     def test_summary_failures_report_no_execution_once_without_internal_instructions(self):
         for i, case in enumerate(("busy", "lost-create", "refused", "uncertain"), 1):
             with self.subTest(case=case):
@@ -583,7 +647,8 @@ class DispatcherTest(TestCase):
         from messages import _failure_text
         for lang in ("zh", "en"):
             with patch.dict(os.environ, BANZI_LANG=lang):
-                for code in ("summary", "summary_pending", "unconfirmed", "withdrawn", "size", "recovery", "failed"):
+                for code in ("summary", "summary_history", "summary_pending", "unconfirmed", "withdrawn",
+                             "size", "recovery", "failed"):
                     text = _failure_text(code)
                     self.assertNotRegex(text.lower(), r"回执|接续|扣费|队列|核对|codex|/summary|receipt|queue|charge")
                 self.assertNotIn("没有执行", _failure_text("unconfirmed"))

@@ -549,9 +549,12 @@ def _uncertain_result(answer):
 
 
 def _failure_text(code):
+    if code == "summary_history":
+        return tr("暂时无法确认对话记录是否完整，这条消息没有执行，请先别重复发送。",
+                  "I couldn’t verify the conversation history. This request didn’t start. Please don’t resend it yet.")
     if code == "summary_pending":
-        return tr("上一项任务的结果还不确定，这条消息没有执行。",
-                  "I couldn’t confirm the previous task’s outcome, so I didn’t act on this message.")
+        return tr("上一项任务的结果还不确定，这条消息没有执行，请先别重复发送。",
+                  "The previous task’s outcome is still uncertain. This request didn’t start. Please don’t resend it yet.")
     if code in ("summary", "withdrawn"):
         return tr("这条消息没有执行，请稍后再试。",
                   "I couldn’t start this request. Please try again later.")
@@ -2573,16 +2576,32 @@ class Dispatcher:
                     break
         latest = prior[0] if prior else None
         if latest:
-            confirmed = (latest["status"] in ("飞书已接受", "完成") and not latest.get("failureCode")
-                         or history.get("explicit") and latest["status"] in ("飞书已接受", "明确失败"))
+            confirmed = latest["status"] in ("飞书已接受", "完成") and not latest.get("failureCode")
+            # A delivered failure notice is not proof that the failed turn was
+            # harmless. Pin the original input for the native full-turn check.
+            if (latest.get("failureCode") == "failed" and latest.get("client") and latest.get("inputDigest")
+                    and latest["via"] == pending[0]["via"] and latest["via"] in ("web", "飞书")
+                    and latest["status"] == ("飞书已接受" if latest["via"] == "飞书" else "明确失败")
+                    and not any(latest.get(k) for k in ("plan", "returnBatch", "recovery", "targetTurn", "guided"))
+                    and same_sender([latest, *pending]) and not _uncertain_result(history.get("answer"))):
+                history["failedInput"] = (latest["client"], latest["inputDigest"])
+                confirmed = True
+            elif (history.get("explicit") and latest.get("failureCode") == "size"
+                  and latest["status"] in ("飞书已接受", "明确失败")):
+                confirmed = True
             if not confirmed or (latest["status"] == "飞书已接受" and not latest.get("receipts")):
                 raise Busy()
+            history["priorJob"] = latest
         rows = [j for j in prior if j["via"] in ("web", "飞书") and not j.get("plan")
                 and not j.get("returnBatch") and j["status"] in ("飞书已接受", "完成")
                 and not j.get("failureCode") and same_sender([j, pending[0]])]
         answer = history.get("answer") if latest and latest in rows else ""
         if _uncertain_result(answer):
             raise Busy()
+        if history.get("failedInput"):
+            # The failed request is context for the new instruction, never a
+            # second submission. Do not attach an older speaker's last reply.
+            rows.insert(0, dict(latest, status="未完成"))
         return (latest or {}).get("turn"), _summary_note(c, rows, answer)
 
     def _summary_failed(self, pending, code="summary"):
@@ -2592,8 +2611,12 @@ class Dispatcher:
         self._failed_delivery(pending[-1], code)
 
     def _switch_summary(self, api, base, c, target, m, pending, client, history, previous):
+        prior = history.pop("priorJob", None)
+
         def verify():
             fresh = self.team.get()
+            if prior and self.s.get(prior["id"]) != prior:
+                raise native.PreviousActionUnverified()
             ensure(self is self._current_task() and fresh["chats"].get(base["cid"]) == base
                    and fresh["members"].get(m["id"]) == m and dialogs.matches(self.team, base, c)
                    and dialogs.execution(self.team, c) == target
@@ -3149,8 +3172,10 @@ class Dispatcher:
             history = inspect(api, target) if inspect else None
             explicit = bool(_SUMMARY.match(pending[0]["text"].strip()))
             if explicit or (history and history["size"] >= MEDIA_LIMIT):
+                if history is None:
+                    self._summary_failed(pending, "summary_history")
+                    return
                 try:
-                    ensure(history is not None)
                     history = dict(history, explicit=explicit)
                     previous, marker = self._summary_context(c, target, pending, history)
                     reason = "summary_requested" if explicit else "media_history"
@@ -3232,7 +3257,11 @@ class Dispatcher:
                 target = self._switch_summary(api, base, c, target, m, pending, client, history, previous)
             except Exception as exc:
                 LOG.warning("Summary handoff not confirmed (%s)", type(exc).__name__)
-                self._summary_failed(pending)
+                cause = exc.__cause__ if isinstance(exc, Unknown) else exc
+                code = ("summary_history" if isinstance(cause, native.HistoryUnverified)
+                        else "summary_pending" if isinstance(cause, native.PreviousActionUnverified)
+                        else "summary")
+                self._summary_failed(pending, code)
                 return
         try:
             if reason or pending[0].get("recovery") == "moved":
@@ -3802,7 +3831,7 @@ class Dispatcher:
             if b.get("handoff"):
                 state = (tr("接续结果待核实，未重复发送", "Checking handoff. No duplicate sent.")
                          if b["handoff"] == "uncertain" else tr("正在接续对话", "Continuing in another chat"))
-            if b.get("failureCode") in ("summary", "summary_pending", "withdrawn", "unconfirmed"):
+            if b.get("failureCode") in ("summary", "summary_history", "summary_pending", "withdrawn", "unconfirmed"):
                 state = _failure_text(b["failureCode"])
             prefix = "【飞书】" if b["via"] == "飞书" else ""
             if b.get("mediaIssue") and state == "附件无法访问":

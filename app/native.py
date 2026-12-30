@@ -31,6 +31,14 @@ class Busy(Rejected):
     pass
 
 
+class HistoryUnverified(Busy):
+    """The complete terminal turn list could not be pinned."""
+
+
+class PreviousActionUnverified(Busy):
+    """The prior turn may have caused an external action."""
+
+
 class OtherWriter(Busy):
     pass
 
@@ -401,6 +409,32 @@ def _history_signature(turns):
              [key(i["type"], i.get("clientId") or i.get("id"), i.get("content"),
                   i.get("text"), i.get("phase")) for i in row["items"]
               if i["type"] in ("userMessage", "agentMessage")]) for row in turns]
+
+
+def _disconnected_input(turn, expected):
+    """Confirm a failed transport with exactly the original input and no work."""
+    error, items = turn.get("error"), turn.get("items")
+    if (turn.get("status") != "failed" or not isinstance(error, dict)
+            or turn.get("willRetry") or error.get("willRetry")
+            or not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict)
+            or items[0].get("type") != "userMessage"):
+        return False
+    info = error.get("codexErrorInfo")
+    if isinstance(info, dict) and len(info) == 1:
+        info = next(iter(info))
+    # Some CLI builds classify a closed response stream as "other".
+    if info not in ("responseStreamDisconnected", "responseStreamConnectionFailed"):
+        message = error.get("message")
+        if (info != "other" or not isinstance(message, str)
+                or not message.startswith("stream disconnected before completion: ")):
+            return False
+    client, digest = expected
+    item = items[0]
+    parts = item.get("content")
+    return bool(client and digest and (item.get("clientId") or item.get("id")) == client
+                and isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
+                and parts[0].get("type") == "text" and isinstance(parts[0].get("text"), str)
+                and key(parts[0]["text"]) == digest)
 
 
 def find_turn(turns, b):
@@ -1368,12 +1402,13 @@ class _Connection:
                 )
             self.resumed = tid
 
-    def _require_idle(self, c, thread):
+    def _require_idle(self, c, thread, *, require_cursor=False):
         if (thread.get("status") or {}).get("type") not in ("idle", "notLoaded"):
             raise Busy()
         # An empty first page with a cursor does not prove the queue is empty.
         page = self.call("thread/queue/list", threadId=c["thread"], limit=1, cursor=None)
         if (not isinstance(page, dict) or page.get("data") != []
+                or (require_cursor and "nextCursor" not in page)
                 or page.get("nextCursor") not in (None, "")):
             raise Busy()
 
@@ -1986,6 +2021,12 @@ class Native:
     @staticmethod
     def _writer_headers(api, tid, *, pages=5):
         """Return all turn headers, newest first, at one persisted revision."""
+        result = Native._turn_headers(api, tid, pages)
+        return result[1] if result else None
+
+    @staticmethod
+    def _turn_headers(api, tid, pages, *, single_unversioned=False):
+        """Only a handoff with an independent rollout stamp may use a null revision."""
         cursor = revision = None
         rows, seen, cursors = [], set(), set()
         for _ in range(pages):
@@ -1998,12 +2039,19 @@ class Native:
                 return None
             data = page.get("data") if isinstance(page, dict) else None
             if (not isinstance(data, list) or not 1 <= len(data) <= 100
-                    or "nextCursor" not in page or not isinstance(page.get("itemsRevision"), str)
-                    or not page["itemsRevision"]):
+                    or "nextCursor" not in page or "itemsRevision" not in page):
                 return None
-            if revision and page["itemsRevision"] != revision:
+            token = page["itemsRevision"]
+            if token is None:
+                if not single_unversioned or cursor is not None or page["nextCursor"] is not None:
+                    return None
+            elif not isinstance(token, str) or not token.strip():
+                return None
+            if revision and token != revision:
+                if single_unversioned:
+                    raise HistoryUnverified()
                 raise Busy()
-            revision = page["itemsRevision"]
+            revision = token
             for row in data:
                 if (not isinstance(row, dict) or not isinstance(row.get("id"), str)
                         or not row["id"] or row["id"] in seen
@@ -2015,7 +2063,7 @@ class Native:
                 rows.append(row)
             cursor = page["nextCursor"]
             if cursor is None:
-                return rows
+                return revision, rows
             if not isinstance(cursor, str) or not cursor or cursor in cursors:
                 return None
             cursors.add(cursor)
@@ -2547,40 +2595,72 @@ class Native:
                 raise Busy()
             return header(turn), turn["error"].get("codexErrorInfo"), turn["items"]
 
+        def media_proof(api, meta):
+            # Compare the entire ordered header list on both sides of creation.
+            # Never load the old media or combine pages without a shared revision.
+            result = self._turn_headers(api, tid, 50, single_unversioned=True)
+            if not result:
+                raise HistoryUnverified()
+            revision, headers = result
+            last = headers[0]
+            if (not _idle_history(headers[::-1]) or (turn_id and last["id"] != turn_id)
+                    or any(t.get("error") is not None and not isinstance(t["error"], dict) for t in headers)):
+                raise HistoryUnverified()
+            if any(t.get("willRetry") or (t.get("error") or {}).get("willRetry") for t in headers):
+                raise PreviousActionUnverified()
+            if revision is None:
+                # Require a known last turn, a complete page with dated ends,
+                # and a second matching read before accepting this snapshot.
+                if (not turn_id or type(meta.get("updatedAt")) is not int
+                        or any(t.get("completedAt") is None for t in headers)
+                        or self._turn_headers(api, tid, 1, single_unversioned=True) != result):
+                    raise HistoryUnverified()
+            if (meta.get("archived") or meta.get("attachedToThreadId") or meta.get("ephemeral")
+                    or meta.get("canAcceptDirectInput") is False
+                    or (settings.desktop() and not self.guest and not desktop_handoff_policy(c, meta, m))):
+                raise Busy()
+            failed_input = history.get("failedInput")
+            detail = None
+            if last["status"] == "completed":
+                if failed_input or last.get("error"):
+                    raise PreviousActionUnverified()
+            else:
+                if last["status"] != "failed" or not turn_id or not (failed_input or history.get("explicit")):
+                    raise PreviousActionUnverified()
+                page = self._history_page(api, tid, None, 1)
+                rows = page and page["data"]
+                if (not rows or len(rows) != 1 or header(rows[0]) != header(last)
+                        or (revision is None and rows[0].get("itemsView") != "full")
+                        or not isinstance(rows[0].get("error"), dict)
+                        or rows[0]["error"] != last.get("error")):
+                    raise HistoryUnverified()
+                turn = rows[0]
+                if failed_input:
+                    if not _disconnected_input(turn, failed_input):
+                        raise PreviousActionUnverified()
+                elif (turn.get("willRetry") or not turn["items"]
+                      or any(not isinstance(i, dict) or i.get("type") not in ("userMessage", "reasoning")
+                             for i in turn["items"])):
+                    raise PreviousActionUnverified()
+                detail = key(json.dumps(turn, sort_keys=True))
+            policy = self._queue_proof(c, meta)
+            api._require_idle(c, meta, require_cursor=revision is None)
+            try:
+                path, stamp = _history_file(api, c, meta)
+            except (OSError, ValueError, KeyError, Rejected) as exc:
+                raise HistoryUnverified() from exc
+            if stamp != history["stamp"]:
+                raise HistoryUnverified()
+            return (path, stamp, meta.get("projectId"), meta.get("updatedAt"), meta["status"]["type"],
+                    policy, revision, key(json.dumps(headers, sort_keys=True)), detail)
+
         def snapshot(api):
             if self._live_writer(tid) or self._collaboration_target(m, c, client) != tid:
                 raise Busy()
             meta = api.read(c, False)
-            # Avoid loading old media from the oversized conversation. Require
-            # every turn header and the entire last turn, never a summary.
-            headers = self._writer_headers(api, tid, pages=50) if history is not None else self._writer_headers(api, tid)
             if history is not None:
-                # Never resume, fork or fetch the original media. Recheck the
-                # entire terminal chain, policy, queue and file on both sides.
-                if (not headers or not _idle_history(headers[::-1]) or headers[0].get("willRetry")
-                        or (turn_id and headers[0]["id"] != turn_id)
-                        or meta.get("archived") or meta.get("attachedToThreadId") or meta.get("ephemeral")
-                        or meta.get("canAcceptDirectInput") is False
-                        or _history_file(api, c, meta)[1] != history["stamp"]
-                        or (settings.desktop() and not self.guest and not desktop_handoff_policy(c, meta, m))):
-                    raise Busy()
-                if headers[0]["status"] != "completed":
-                    # An explicit new instruction may follow a confirmed
-                    # transport failure, never an interrupted external action.
-                    if not history.get("explicit") or not turn_id:
-                        raise Busy()
-                    page = self._history_page(api, tid, None, 1)
-                    rows = page and page["data"]
-                    if (not rows or len(rows) != 1 or header(rows[0]) != header(headers[0])
-                            or rows[0].get("willRetry") or (rows[0].get("error") or {}).get("willRetry")
-                            or not rows[0]["items"] or any(i.get("type") not in ("userMessage", "reasoning")
-                                                         for i in rows[0]["items"])):
-                        raise Busy()
-                elif headers[0].get("error"):
-                    raise Busy()
-                policy = self._queue_proof(c, meta)
-                api._require_idle(c, meta)
-                return meta, (meta.get("projectId"), meta.get("updatedAt"), policy, [header(t) for t in headers])
+                return meta, media_proof(api, meta)
+            headers = self._writer_headers(api, tid)
             if headers is not None:
                 page = self._history_page(api, tid, None, 1)
                 if (not page or len(page["data"]) != 1 or not _idle_history(headers[::-1])
@@ -2614,13 +2694,14 @@ class Native:
                 new = api.create(m, c, fresh_from=source)
                 target = dict(c, thread=new)
                 child = api.read(target)
-                api._require_idle(target, child)
+                api._require_idle(target, child, require_cursor=history is not None)
                 if (child.get("turns") != [] or child.get("forkedFromId")
                         or child.get("attachedToThreadId") or child.get("canAcceptDirectInput") is False
                         or child.get("projectId") != source.get("projectId")
-                        or child.get("name") != continued_name(m["name"], new)
-                        or snapshot(api)[1] != before):
+                        or child.get("name") != continued_name(m["name"], new)):
                     raise Rejected()
+                if snapshot(api)[1] != before:
+                    raise HistoryUnverified()
                 return new
             except Exception as exc:
                 # A lost thread/start receipt or changed original must never
