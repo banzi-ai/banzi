@@ -1623,7 +1623,12 @@ class Dispatcher:
                     B["groupFileSource"] = group_source
                 if group_issue in ("timeout", "unavailable", "tooLarge", "missing", "partial"):
                     B["groupFileIssue"] = group_issue
-            if not c.get("group") and (plan := deputy.intent(c, text, files, team=self.team, via=via, origin=origin)):
+            bridge = getattr(self, "report_bridge", None)
+            if (via == "飞书" and getattr(type(bridge), "room_request", None)
+                    and (pin := bridge.room_request(t, c, B))):
+                # Process in the intake lane, independent of any live Codex turn.
+                B.update(roomRequest=pin, routed=False)
+            elif not c.get("group") and (plan := deputy.intent(c, text, files, team=self.team, via=via, origin=origin)):
                 B["plan"] = plan
             if via == "飞书" and self.ack:
                 B.update(ack="待发送", dm_hint=True)
@@ -2308,6 +2313,9 @@ class Dispatcher:
                 continue
             if b["status"] == "排队" and self.check_access(b):
                 self.acknowledge(b)
+                if b.get("roomRequest") and b["status"] == "排队":
+                    self.report_bridge.room_control(b)
+                    continue
                 if b["status"] == "排队":
                     pending.append(b)
         for b in pending:

@@ -11,12 +11,58 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import dialogs
-from bridge import Bridge, principal
+from bridge import Bridge, principal, room_intent
 from demo import make_demo
 from deputy import review_line
 from messages import DM_HINT, Dispatcher, feishu_delivery, omit_local_links, private_reply
 from native import Busy, Native, Rejected, Unknown, _Connection
 from site_app import App
+
+
+class RoomPhrases(TestCase):
+    def test_direct(self):
+        for text, title, names in [
+            ("建一个协作讨论群，把甲、乙、丙和我拉进去", "协作讨论群", ["甲", "乙", "丙"]),
+            ("建一个叫项目讨论的群，拉上甲、乙和我", "项目讨论", ["甲", "乙"]),
+            ("帮我建个群叫测试，把我和甲拉进去", "测试", ["甲"]),
+            ("帮我建一个叫「项目讨论」的群，拉上甲、乙和我", "项目讨论", ["甲", "乙"]),
+            ("建群「项目」拉甲和乙", "项目", ["甲", "乙"]),
+            ("请创建一个研发群，把我自己、你、甲及甲拉进群！", "研发群", ["甲"]),
+            ("请帮我新建一个“第二季度”群，邀请甲和乙。", "第二季度", ["甲", "乙"]),
+            ('Please create a group called "Release 7" and invite Ada, Max and me.', "Release 7", ["Ada", "Max"]),
+            ("Create a Review group with you, Alice, and Bob", "Review group", ["Alice", "Bob"]),
+            ("start a new group named Project and add Alpha and Beta", "Project", ["Alpha", "Beta"]),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(room_intent(text, group=False), (title, names))
+
+    def test_current(self):
+        for text, names in [
+            ("把甲和乙拉进这个群", ["甲", "乙"]),
+            ("邀请甲入群", ["甲"]),
+            ("帮我拉甲进群", ["甲"]),
+            ("Please add Alice and Bob to this group", ["Alice", "Bob"]),
+            ("invite Alpha to this group chat", ["Alpha"]),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(room_intent(text, group=True), (None, names))
+                self.assertIsNone(room_intent(text, group=False))
+
+    def test_not_commands(self):
+        for text in [
+            "邀请甲入群吗", "邀请甲入群？", "可以邀请甲入群", "不要邀请甲入群", "邀请甲入群，然后通知乙", "拉甲进群并写日报",
+            "邀请甲，别邀请乙入群", "建一个测试群，邀请甲还是乙", "建一个测试群，邀请甲只是例子",
+            "“邀请甲入群”", "「建群甲拉乙」", "别建一个项目群，拉甲", "转发内容：邀请甲入群",
+            "邀请甲进另一个群", "把甲和乙拉到采购群", "把甲拉到其他群", "把甲拉进群\\n把乙拉进群",
+            "拉甲进群，拉乙进群", "建一个群，邀请甲和乙", "邀请我入群", "邀请甲、入群", "邀请甲、cli_test入群",
+            "建群「项目」拉甲，然后发工资", "建群「项目」拉乙到其他群", "建群「项目」把我和你拉进去",
+            "invite Alice to another group", "add Bob to this group?", "Please don't add Eva to the group",
+            "Can you create a group named Hello and invite Ann", "create a group named X and add Bob then Joe",
+            "add cli_example to this group", "add Bob to this group\n", "invite Bob and run docs to this group",
+            "", None, "建" + "字" * 600 + "群，拉甲",
+        ]:
+            with self.subTest(text=text):
+                self.assertIsNone(room_intent(text, group=True))
 
 
 class Writer:
@@ -630,6 +676,188 @@ class DispatcherTest(TestCase):
         lookup = Mock(return_value=dict(appId=app_id, openId="ou_" + mid, chat="oc_room"))
         self.b.pipes[mid] = SimpleNamespace(call=lookup)
         return lookup
+
+    def room_api(self):
+        self.binding["app"]["client_secret"] = "fixture"
+        t = self.team.get()
+        t["apps"]["deputy"] = self.binding
+        self.team.save(t)
+        self.ops = []
+        self.command = "建一个项目群，把我和Helper拉进去"
+
+        def response(path, *, token=None, body=None):
+            if path == "auth/v3/tenant_access_token/internal":
+                self.assertEqual(body, dict(app_id="cli_test", app_secret="fixture"))
+                return {"code": 0, "tenant_access_token": "example"}
+            self.assertEqual(token, "example")
+            if path.startswith("im/v1/messages/"):
+                mid = path.split("?")[0].rsplit("/", 1)[1]
+                return dict(code=0, data=dict(items=[dict(
+                    message_id=mid, chat_id="oc_owner", chat_type="p2p", deleted=False,
+                    msg_type="text", sender=dict(id="ou_owner", sender_type="user", id_type="open_id"),
+                    body=dict(content=json.dumps(dict(text=self.command))))]))
+            if body is None:
+                return dict(code=0, data=dict(chat_mode="group", add_member_permission="all_members"))
+            self.ops.append((path, body))
+            return dict(code=0, data=dict(chat_id="oc_room"))
+
+        self.transport = self.enterContext(patch("bridge._room_api", side_effect=response))
+        self.response = response
+        return self.bind_peer()
+
+    def test_room_command_create_pins_owner_targets_and_deduplicates(self):
+        lookup = self.room_api()
+        c = self.receive(text=self.command, who="owner")
+        self.pump(c, 2)
+        self.receive(text=self.command, who="owner")
+        self.pump(c)
+        self.assertEqual(len(self.ops), 1)
+        path, data = self.ops[0]
+        self.assertIn("user_id_type=open_id", path)
+        self.assertIn("uuid=", path)
+        self.assertEqual(data["owner_id"], "ou_owner")
+        self.assertEqual(data["chat_type"], "private")
+        self.assertEqual(data["name"], "项目群")
+        self.assertEqual(data["bot_id_list"], ["cli_peer"])
+        self.assertEqual(lookup.call_args.kwargs["chat"], "oc_room")
+        self.assertEqual([x["chat"] for x in self.sent()], ["oc_owner", "oc_owner"])
+        self.assertIn("已入群", self.sent()[-1]["text"])
+        self.assertNotIn("cli_", self.sent()[-1]["text"])
+        self.assertEqual(self.team.mockapi.threads[c["thread"]]["turns"], [])
+
+    def test_room_command_current_group_only_rechecks_target(self):
+        self.room_api()
+        c = self.group_message(text="把Helper拉进这个群")
+        self.pump(c)
+        self.assertEqual(self.ops, [("im/v1/chats/oc_room/members?member_id_type=app_id",
+                                     {"id_list": ["cli_peer"]})])
+        self.assertIn("已入群", self.sent()[-1]["text"])
+        self.assertEqual(self.sent()[-1]["chat"], "oc_room")
+        self.group_message(2, text="让我们讨论一下")
+        self.pump(c)
+        self.assertEqual(self.log[-1][0], "turn/start")
+        self.group_message(3, text="邀请Helper入群")
+        self.bind_peer(app_id="cli_new")
+        self.pump(c)
+        self.assertEqual(len(self.ops), 1)
+
+    def test_room_command_multibatch_outcomes(self):
+        self.room_api()
+        for i in range(6):
+            self.bind_peer(f"test{i}", f"Peer{i}", f"cli_{i}")
+        self.command = "建一个合作群，拉上" + "、".join(f"Peer{i}" for i in range(6))
+        def partial(path, **kw):
+            result = self.response(path, **kw)
+            if "/members?" in path:
+                return dict(code=0, data=dict(pending_approval_id_list=["cli_5"]))
+            return result
+        self.transport.side_effect = partial
+        c = self.receive(text=self.command, who="owner")
+        self.pump(c)
+        self.assertEqual(len(self.ops), 2)
+        self.assertEqual(self.ops[0][1]["bot_id_list"], [f"cli_{i}" for i in range(5)])
+        self.assertEqual(self.ops[1][1]["id_list"], ["cli_5"])
+        self.assertIn("待审批", self.sent()[-1]["text"])
+        self.assertIn("Peer5", self.sent()[-1]["text"])
+
+    def test_room_command_formatted_line_and_no_link_substitution(self):
+        self.room_api()
+        def rich(path, **kw):
+            result = self.response(path, **kw)
+            if path.startswith("im/v1/messages/"):
+                msg = result["data"]["items"][0]
+                tag = "text" if msg["message_id"] == "om_1" else "a"
+                data = {"zh_cn": {"content": [[dict(tag=tag, text=self.command)]]}}
+                msg.update(msg_type="post", body=dict(content=json.dumps(data)))
+            return result
+        self.transport.side_effect = rich
+        self.pump(self.receive(1, text=self.command + "\n", who="owner"))
+        self.assertEqual(len(self.ops), 1)
+        self.pump(self.receive(2, text=self.command + "\n", who="owner"))
+        self.assertEqual(len(self.ops), 1)
+
+    def test_room_command_scopes_by_operation(self):
+        self.room_api()
+        def denied(path, **kw):
+            result = self.response(path, **kw)
+            if path.startswith("im/v1/chats") and kw.get("body"):
+                return dict(code=99991672, msg="internal secret")
+            return result
+        self.transport.side_effect = denied
+        self.pump(self.receive(text=self.command, who="owner"))
+        self.assertIn("im:chat:create", self.sent()[-1]["text"])
+        self.pump(self.group_message(text="邀请Helper入群"))
+        self.assertIn("im:chat.members:write_only", self.sent()[-1]["text"])
+        self.assertNotIn("secret", repr(self.sent()))
+
+    def test_room_command_does_not_follow_quotes_web_or_bots(self):
+        self.room_api()
+        group = self.group_message(text="看看引用内容")
+        b = self.d.batch(group["cid"])[0]
+        b["directQuote"] = "邀请Helper入群"
+        self.assertIsNone(self.b.room_request(self.team.get(), group, b))
+        for field in ("senderApp", "botMention", "mentionOnly"):
+            bot = dict(b, text="邀请Helper入群", origin={**b["origin"], field: True})
+            self.assertIsNone(self.b.room_request(self.team.get(), group, bot))
+        self.assertIsNone(self.b.room_request(self.team.get(), group, dict(b, text=self.command, via="web")))
+        self.assertFalse(self.transport.called)
+
+    def test_room_command_collision_or_changed_dm_no_writes(self):
+        self.room_api()
+        c = self.receive(text=self.command, who="owner")
+        self.command = "不要建群"
+        self.pump(c)
+        self.assertIn("未建群", self.sent()[-1]["text"])
+        self.bind_peer("second", "Helper", "cli_second")
+        self.pump(self.group_message(text="邀请Helper入群"))
+        self.assertIn("名称", self.sent()[-1]["text"])
+        self.assertEqual(self.ops, [])
+
+    def test_room_command_original_sender_cannot_borrow_bot_admin_rights(self):
+        self.room_api()
+        def limited(path, **kw):
+            if path.startswith("im/v1/chats/") and not kw.get("body"):
+                return dict(code=0, data=dict(chat_mode="group", add_member_permission="only_owner",
+                                             owner_id="ou_other", user_manager_id_list=["ou_B"]))
+            return self.response(path, **kw)
+        self.transport.side_effect = limited
+        self.pump(self.group_message(text="邀请Helper入群"))
+        self.assertEqual(self.ops, [])
+        self.assertIn("邀请权限", self.sent()[-1]["text"])
+        self.pump(self.group_message(2, text="邀请Helper入群", who="B"))
+        self.assertEqual(len(self.ops), 1)
+
+    def test_room_command_partial_or_unverified_membership(self):
+        peer = self.room_api()
+        peer.return_value = dict(chat="oc_wrong", appId="cli_peer", openId="ou_helper")
+        self.bind_peer("second", "Second", "cli_second")
+        def partial(path, **kw):
+            if "/members?" in path:
+                return dict(code=0, data=dict(invalid_id_list=["cli_second"]))
+            return self.response(path, **kw)
+        self.transport.side_effect = partial
+        self.pump(self.group_message(text="邀请Helper和Second入群"))
+        result = self.sent()[-1]["text"]
+        self.assertNotIn("已入群", result)
+        self.assertIn("Helper · 入群待核实", result)
+        self.assertIn("Second · 未入群", result)
+
+    def test_room_command_uncertain_never_replayed(self):
+        self.room_api()
+        def lost(path, **kw):
+            result = self.response(path, **kw)
+            if self.ops:
+                raise TimeoutError("secret")
+            return result
+        self.transport.side_effect = lost
+        c = self.receive(text=self.command, who="owner")
+        self.pump(c, 2)
+        self.assertNotIn("secret", self.sent()[-1]["text"])
+        self.assertIn("待核实", self.sent()[-1]["text"])
+        self.start_dispatcher()
+        self.receive(text=self.command, who="owner")
+        self.pump(c, 2)
+        self.assertEqual(len(self.ops), 1)
 
     def test_outbound_peer_human_reply_targets_only_the_original_group_and_message(self):
         lookup = self.bind_peer()

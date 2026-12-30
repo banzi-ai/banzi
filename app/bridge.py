@@ -1,3 +1,4 @@
+import http.client
 import ipaddress
 import logging
 import json
@@ -33,6 +34,136 @@ def permitted_sender(binding, sender):
         and re.fullmatch(r"ou_[a-zA-Z0-9_-]+", sender)
         and (sender == scanner or is_guest_enabled())
     )
+
+
+def room_intent(text, *, group):
+    """Parse one explicit human request. The caller must resolve every name or do nothing."""
+    if (not isinstance(text, str) or len(text) > 512
+            or re.search(r"[\x00-\x1f\u2028\u2029?？;；]|(?:cli|oc|ou|on|om|od)_", text, re.I)):
+        return None
+    s = re.sub(r"^(?:请\s*(?:帮我\s*)?|帮我\s*|please +)", "", text.strip(), flags=re.I)
+    s = re.sub(r"[。！!.]$", "", s).rstrip()
+    if re.search(r"不(?:要|用|会|能|必|含|拉|邀请)|别(?:拉|加|邀请)|先别|暂缓|取消|能否|是否|还是|为什么|怎么|如何|"
+                 r"比如|例如|示例|例子|然后|转发|转述|[吗呢么]|"
+                 r"\b(?:not|never|don't|can|could|would|should|how|if|example|then|unless|without)\b", s, re.I):
+        return None
+    title = None
+    # Only a group title may be quoted. The rest must be a complete invitation.
+    quoted = r'(?:「[^「」]+」|“[^“”]+”|"[^"]+")'
+    create = re.fullmatch(
+        rf"(?:新建|创建|建|开|组)\s*(?:一?个)?\s*(?:(?:群聊?)?(?:叫做?|名为)?\s*({quoted})(?:的?群聊?)?|"
+        r"(?:叫做?|名为)([^\s，,、]+?)的群聊?|群聊?(?:叫做?|名为)([^，,、\s]+)(?=[，,])|"
+        r"([^\s，,、群]+群))\s*[，,]?\s*(.*)", s)
+    english = re.fullmatch(
+        rf"(?:create|start|make) +(?:a +)?(?:new +)?(?:group(?: +chat)? +(?:(?:called|named) +)?"
+        rf"({quoted}|[A-Za-z0-9 -]+?)|([A-Za-z0-9 -]+? +group)) *,? +(?:and +)?(with|invite|add) +(.+)", s, re.I)
+    if create:
+        title = create[1][1:-1] if create[1] else create[2] or create[3] or create[4]
+        s = create[5]
+        if create[4] and title.startswith(("叫", "名为")):
+            return None
+    elif english:
+        title = english[1] or english[2]
+        if title[0] in '"「“':
+            title = title[1:-1]
+        s = english[4]
+    elif not group:
+        return None
+    if title is not None:
+        title = title.strip()
+        if title in ("个群", "一个群") or not re.fullmatch(r"[一-鿿A-Za-z0-9][一-鿿A-Za-z0-9 ·-]{0,59}", title):
+            return None
+    if not english:
+        invite = re.fullmatch(
+            r"(?:把|将)\s*(.+?)\s*(?:拉|加|邀请)(?:(?:进|入|到)(?:这个|本|该)?群(?:聊)?里?|进来|进去)"
+            r"|(?:邀请|拉上?|加上)\s*(.+?)\s*(?:(?:加|进|入|到|加入)(?:这个|本|该)?群(?:聊)?里?|进来|进去)"
+            r"|(?:add|invite) +(.+?) +(?:to|into) +(?:this|the) +group(?: +chat)?", s, re.I)
+        if invite:
+            s = next(value for value in invite.groups() if value)
+        elif create and (short := re.fullmatch(r"(?:邀请|拉上?|加上)\s*(.+)", s)):
+            s = short[1]
+        else:
+            return None
+    names = []
+    for part in re.split(r"[,，、](?:\s*and\s+)?|和|以及|与|及|\s+and\s+|\s*&\s*", s, flags=re.I):
+        name = part.strip()
+        if name.casefold() in ("我", "我自己", "你", "me", "you"):
+            continue
+        if (not re.fullmatch(r"[一-鿿A-Za-z0-9][一-鿿A-Za-z0-9·-]{0,63}", name)
+                or re.search(r"群|拉进|拉到|接着|并且|顺便|再把|转告|通知|别加", name)):
+            return None
+        if name not in names:
+            names.append(name)
+    return (title, names) if names else None
+
+
+def _room_dm_text(msg):
+    """Read the original DM. Accept a single formatted line but never follow links or forwards."""
+    data = json.loads(msg["body"]["content"])
+    if msg.get("msg_type") == "text":
+        return data.get("text", "").strip()
+    if msg.get("msg_type") == "post":
+        body = next((item for item in [data, data.get("zh_cn"), data.get("en_us"), *data.values()]
+                     if isinstance(item, dict) and (item.get("content_v2") or item.get("content"))), {})
+        lines = body.get("content_v2") or body.get("content") or []
+        if (len(lines) == 1 and not body.get("title") and not body.get("files") and not data.get("files")
+                and all(cell.get("tag") in ("text", "md") for cell in lines[0])):
+            return "".join(cell["text"] for cell in lines[0]).strip()
+
+
+def _room_api(path, *, token=None, body=None):
+    """Only fixed Feishu endpoints. No redirects, retries or raw errors in replies."""
+    conn = http.client.HTTPSConnection("open.feishu.cn", timeout=12)
+    try:
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        data = None if body is None else json.dumps(body).encode()
+        conn.request("GET" if body is None else "POST", "/open-apis/" + path, data, headers)
+        response = conn.getresponse()
+        if not 200 <= response.status < 500 or 300 <= response.status < 400:
+            raise Unknown()
+        item = json.loads(response.read(1024 * 1024))
+        if (not isinstance(item, dict) or type(item.get("code")) is not int
+                or response.status >= 400 and not item["code"]):
+            raise Unknown()
+        return item
+    finally:
+        conn.close()
+
+
+def _room_targets(t, mid, names, room=None):
+    """Resolve all names or none. Pin the app and binding version, never an alias or raw ID."""
+    targets = []
+    for name in names:
+        hits = [k for k, m in t["members"].items() if not m.get("retired") and m.get("name") == name]
+        if len(hits) != 1:
+            return None
+        peer = hits[0]
+        if peer == mid:
+            continue
+        a = t["apps"].get(peer) or {}
+        aid = a.get("app", {}).get("client_id")
+        version = a.get("version")
+        if (not version or not t["members"][peer].get("ready")
+                or group_peer(t, mid, aid) != t["members"][peer]
+                or room and group_uid(peer, version, room) + ":" + peer in t["revoked"]):
+            return None
+        targets.append((name, peer, aid, version))
+    return targets
+
+
+def _room_problem(code, create):
+    if code in (99991672, 99991679):
+        grant = "im:chat:create" if create else "im:chat.members:write_only"
+        return tr(f"请给发起操作的飞书应用开通并发布 {grant} 权限。",
+                  f"Enable and publish {grant} for the initiating app.")
+    if code == 232017:
+        return tr("请检查群主或群管理员的邀请权限。", "Check who can invite members in this group.")
+    if code in (232024, 232025, 232033, 232034, 232043):
+        return tr("请检查应用可用范围、机器人状态和跨组织限制。",
+                  "Check app availability, bot status and organization boundaries.")
+    return tr(f"飞书拒绝请求（{code}）。", f"Feishu rejected this request ({code}).")
 
 
 def public_avatar_host(host):
@@ -1516,6 +1647,164 @@ class Bridge:
             **({"at": o["at"]} if "at" in o else {}),
         )
 
+    def room_request(self, t, c, b):
+        """Pin each explicit human request to the bindings present on arrival."""
+        o = b.get("origin") or {}
+        if (b.get("via") != "飞书" or b.get("files") or b.get("returnBatch")
+                or any(k in o for k in ("botMention", "senderApp", "mentionOnly"))
+                or not all(re.fullmatch(prefix + r"_[a-zA-Z0-9_-]{1,128}", o.get(field) or "")
+                           for field, prefix in (("from", "ou"), ("message", "om"), ("chat", "oc")))
+                or b.get("request") != o["message"]
+                or b.get("id") != "msg:" + key(c["cid"], "飞书", o["message"])):
+            return
+        # The Feishu renderer terminates each rich-text paragraph with a newline.
+        parsed = room_intent(b["text"].removesuffix("\n"), group=bool(c.get("group")))
+        if parsed:
+            title, names = parsed
+            mid = c["member"]
+            targets = _room_targets(t, mid, names, None if title else o["chat"])
+            return key(mid, o["version"], t["apps"][mid]["app"]["client_id"],
+                       o["from"], o["chat"], b["id"], b["text"], targets)
+
+    def room_control(self, b):
+        # Claim once before any write. An interrupted delivery is never replayed.
+        with self.s.lock:
+            target = self.destination(b)
+            if not target or b["status"] != "排队" or self.s.get(b["id"]) != b:
+                return
+            self.d.change(b, "交付中", control=True)
+        try:
+            text = self._manage_room(b, target)
+        except Exception:
+            text = tr("操作结果待核实，请先查看飞书群，未重复提交。",
+                      "Result unconfirmed. Check Feishu before retrying.")
+        try:
+            state, receipts = self.send(b, text, [])
+            self.d.change(b, state, receipts=receipts, roomResult=text)
+        except Exception:
+            self.d.change(b, "回执不明", roomResult=text)
+
+    def _manage_room(self, b, target):
+        mid, _ = target
+        o = b["origin"]
+        title, names = room_intent(b["text"].removesuffix("\n"), group=bool(o.get("group")))
+        room = None if title else o["chat"]
+        changed = tr("消息或牛马绑定已变化，本次未继续，请重新确认。", "Message or binding changed. Stopped.")
+
+        def current():
+            with self.s.lock:
+                t = self.team.get()
+                if (self.s.get(b["id"]) == b and b["status"] == "交付中"
+                        and self.destination(b) == target
+                        and self.room_request(t, t["chats"][b["cid"]], b) == b["roomRequest"]):
+                    return t
+
+        t = current()
+        if not t:
+            return changed
+        targets = _room_targets(t, mid, names, room)
+        if not targets:
+            return tr("请核对被邀请牛马的完整名称和飞书绑定。未找到唯一可邀请的牛马，本次没有操作。",
+                      "Check the exact teammate names and Feishu bindings. No changes made.")
+        if len(targets) > 14:
+            return tr("飞书每群最多 15 个机器人，已包含发起方。请减少邀请数量，未操作。",
+                      "Feishu allows 15 bots per group including the initiating bot. No changes made.")
+        app = t["apps"][mid]["app"]
+        auth = _room_api("auth/v3/tenant_access_token/internal",
+                         body=dict(app_id=app["client_id"], app_secret=app["client_secret"]))
+        token = auth.get("tenant_access_token")
+        if auth["code"] or not token:
+            return tr("发起应用的飞书身份核验失败，未操作。", "App verification failed. No changes made.")
+        if not o.get("group"):
+            # For DMs the usual delivery check proves the sender, not the message body.
+            record = _room_api(f'im/v1/messages/{o["message"]}?user_id_type=open_id', token=token)
+            items = (record.get("data") or {}).get("items") or []
+            msg = items[0] if len(items) == 1 else {}
+            sender = msg.get("sender") or {}
+            if (record["code"] or msg.get("chat_type", "p2p") != "p2p" or msg.get("chat_id") != o["chat"]
+                    or msg.get("message_id") != o["message"] or msg.get("deleted") is not False
+                    or sender.get("sender_type") != "user" or sender.get("id_type") != "open_id"
+                    or sender.get("id") != o["from"] or _room_dm_text(msg) != b["text"].strip()):
+                return tr("无法核对私聊原文，请用一条文字消息发送建群要求。未建群。",
+                          "Could not verify the original DM. Use a single text message. No group created.")
+        if room:
+            info = _room_api(f"im/v1/chats/{room}?user_id_type=open_id", token=token)
+            data = info.get("data") or {}
+            access = data.get("add_member_permission")
+            if (info["code"] or data.get("chat_mode") not in ("group", "topic")
+                    or not (access == "all_members" or access == "only_owner"
+                            and (data.get("owner_id") == o["from"]
+                                 or o["from"] in (data.get("user_manager_id_list") or [])))):
+                return tr("无法确认你在这个群的邀请权限，未邀请。请检查群设置和应用群信息读取权限。",
+                          "Cannot verify your invite rights. Check group settings and app chat-read access.")
+        lines = []
+        for start in range(0, len(targets), 5):
+            batch = targets[start:start + 5]
+            ids = [item[2] for item in batch]
+            creating = not room
+            if creating:
+                uuid = key(app["client_id"], o["from"], o["message"])[:32]
+                path = "im/v1/chats?user_id_type=open_id&uuid=" + uuid
+                body = dict(name=title, owner_id=o["from"], chat_type="private", bot_id_list=ids)
+            else:
+                path = f"im/v1/chats/{room}/members?member_id_type=app_id"
+                body = dict(id_list=ids)
+            if not self.access(b) or not current():
+                lines.append(changed)
+                break
+            try:
+                result = _room_api(path, token=token, body=body)
+                if result["code"]:
+                    outstanding = "、".join(row[0] for row in targets[start:])
+                    lines.append(tr(f"未完成邀请 {outstanding}。", f"Invitation incomplete for {outstanding}. ")
+                                 + _room_problem(result["code"], creating))
+                    break
+                data = result["data"]
+                if creating:
+                    room = data["chat_id"]
+                    if not re.fullmatch(r"oc_[a-zA-Z0-9_-]{1,128}", room):
+                        raise Unknown()
+                    lines.append(tr(f"已创建私有群「{title}」，你是群主。", f'Created private group "{title}". You are the owner.'))
+                pending = set(data.get("pending_approval_id_list") or [])
+                failed = set(data.get("invalid_id_list") or []) | set(data.get("not_existed_id_list") or [])
+            except Exception:
+                lines.append(tr("本批结果待核实，请先查看飞书群，未重复提交。",
+                                "Batch unconfirmed. Check Feishu before retrying."))
+                break
+            for name, peer, aid, version in batch:
+                if aid in failed:
+                    status = tr("未入群", "Not added")
+                elif aid in pending:
+                    status = tr("待审批", "Pending approval")
+                elif self._room_member(mid, room, name, peer, aid, version):
+                    status = tr("已入群", "In group")
+                else:
+                    status = tr("入群待核实", "Membership unconfirmed")
+                lines.append(f"{name} · {status}")
+        return "\n".join(lines)
+
+    def _room_member(self, mid, room, name, peer, aid, version):
+        try:
+            with self.s.lock:
+                binding = self._peer_binding(mid, room, name)
+            if not binding or binding[:3] != (peer, version, aid):
+                return False
+            return bool(self._verified_peer(mid, room, name, binding))
+        except (Unknown, Rejected, OSError, AttributeError, TypeError):
+            return False
+
+    def _verified_peer(self, mid, room, name, binding):
+        peer, version, app_id, other, _ = binding
+        info = other.call("peerIdentity", timeout=10, chat=room, appId=app_id)
+        if (not isinstance(info, dict) or info.get("appId") != app_id or info.get("chat") != room
+                or not isinstance(info.get("openId"), str)
+                or not re.fullmatch(r"ou_[\w-]{1,128}", info["openId"])):
+            return
+        with self.s.lock:
+            live = self._peer_binding(mid, room, name)
+            if live and live[:3] == (peer, version, app_id) and live[3] is other:
+                return info
+
     def _peer_binding(self, mid, room, name):
         t = self.team.get()
         matches = [(k, m) for k, m in t["members"].items()
@@ -1568,19 +1857,13 @@ class Bridge:
             binding = self._peer_binding(mid, origin["chat"], name)
         if not binding:
             return fallback
-        peer, version, app_id, other, anchor = binding
+        _, _, app_id, _, anchor = binding
         try:
-            info = other.call("peerIdentity", timeout=10, chat=origin["chat"], appId=app_id)
+            info = self._verified_peer(mid, origin["chat"], name, binding)
         except (Unknown, Rejected, OSError):
             return fallback
-        if (not isinstance(info, dict) or info.get("appId") != app_id or info.get("chat") != origin["chat"]
-                or not isinstance(info.get("openId"), str)
-                or not re.fullmatch(r"ou_[\w-]{1,128}", info["openId"])):
+        if not info:
             return fallback
-        with self.s.lock:
-            live = self._peer_binding(mid, origin["chat"], name)
-            if not live or live[:3] != (peer, version, app_id) or live[3] is not other:
-                return fallback
         target = dict(name=name, appId=app_id, openId=info["openId"])
         if anchor:
             target["anchor"] = anchor
