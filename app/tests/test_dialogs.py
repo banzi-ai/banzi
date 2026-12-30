@@ -93,7 +93,12 @@ class Dialogs(TestCase):
         (public,) = self.children(c)
         rid = "msg:" + key("example")
         child = dialogs.create_help(self.team, c, rid)
-        self.assertEqual(child, dict(c, dialog=child["dialog"], thread=child["thread"]))
+        expected = dict(c, dialog=child["dialog"], thread=child["thread"])
+        if dialogs.sys.platform == "darwin":
+            expected["internalHelp"] = True
+        self.assertEqual(child, expected)
+        self.assertNotIn("internalHelp", public)
+        self.assertNotIn("internalHelp", self.team.s.get(dialogs._help_slot(c))[child["dialog"]])
         with self.assertRaises(Rejected):
             dialogs.select(self.team, c, child["dialog"])
         other = self.receive(2, who="B")

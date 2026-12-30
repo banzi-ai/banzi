@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.103](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.103) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.103.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.103/Banzi-Community-0.2.0-alpha.103.zip) |
-| SHA-256 | `e4e2dfe3e331c611197cb8ee85b20a5358540fb879a1955e7ce7368def744973` |
+| 发布版 · Release | [v0.2.0-alpha.104](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.104) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.104.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.104/Banzi-Community-0.2.0-alpha.104.zip) |
+| SHA-256 | `3506331ed43d506c047d9948f127508df2887a1f415c1eb4df63b30146187596` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -141,6 +141,6 @@ Content-Length: 2
 {}
 ```
 
-本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.103`，`demo` 和 `desktop` 均为 `false`。`desktop` 表示班子的安装类型，共享连接请另看启动提示。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.104`，`demo` 和 `desktop` 均为 `false`。`desktop` 表示班子的安装类型，共享连接请另看启动提示。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.103`, and both `demo` and `desktop` set to `false`. The `desktop` field identifies the installation type. Check launcher output separately for shared execution. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.104`, and both `demo` and `desktop` set to `false`. The `desktop` field identifies the installation type. Check launcher output separately for shared execution. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

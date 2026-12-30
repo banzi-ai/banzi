@@ -4,7 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
-| 班子 Banzi 0.2.0-alpha.103 | 离线模拟跨目录升级，检查 29 个群聊和访客工作区。启动时先核对新版技能路径，再同步本地配置。另测手改保留和撤权。以下实机检查需在目标版本单独完成。 |
+| 班子 Banzi 0.2.0-alpha.104 | 离线模拟跨目录升级，检查 29 个群聊和访客工作区。启动时先核对新版技能路径，再同步本地配置。另测手改保留和撤权。以下实机检查需在目标版本单独完成。 |
 | 班子 Banzi 0.2.0-alpha.62 | 用模拟群消息验证直接引用、重复引用、富文本、跨群拒绝和撤回。核对排队和重启后引用正文仍能送入原会话。 |
 | 班子 Banzi 0.2.0-alpha.61 | 验证群聊里的浏览器工具在没有第二条飞书长连接时也能核实机器人身份。覆盖身份不符、被撤回的消息、应用不可见和私聊。 |
 | 班子 Banzi 0.2.0-alpha.60 | 用隔离的临时安装和模拟传输验证连续换版、旧任务补充、协作并行、同群下一条消息使用新版、回执丢失和回退。验证桌面占用原会话时，群消息保留渠道标识和发言人并进入原队列。 |
@@ -87,7 +87,7 @@
 
 ### What has been verified
 
-**Banzi 0.2.0-alpha.103** uses an offline upgrade fixture with 29 group and guest workspaces. It checks that startup revalidates skill paths before syncing project settings. Other fixtures cover user edits and revocation. Record results for the release ZIP on actual hardware separately from any pilot.
+**Banzi 0.2.0-alpha.104** uses an offline upgrade fixture with 29 group and guest workspaces. It checks that startup revalidates skill paths before syncing project settings. Other fixtures cover user edits and revocation. Record results for the release ZIP on actual hardware separately from any pilot.
 
 **Banzi 0.2.0-alpha.62** tests direct and repeated quotes, rich text, cross-group rejection and recalled messages with simulated Feishu events. It checks that queueing and restarting preserve the quote for the original conversation.
 
