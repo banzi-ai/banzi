@@ -148,7 +148,12 @@ class Protocol(DataRoot):
             self.assertEqual(self.local._home(), self.home)
             self.assertEqual(native._Connection(self.cwd, True)._home(), self.home)
 
-    def test_child_uses_separate_credential_store(self):
+    def test_child_uses_verified_local_login_and_filters_ambient_credentials(self):
+        import provider_config
+
+        parent = Path(self.enterContext(TemporaryDirectory())).resolve()
+        source = parent / ".codex"
+        source.mkdir()
         with (
             patch.dict(
                 os.environ,
@@ -157,18 +162,26 @@ class Protocol(DataRoot):
                 BANZI_PRIVATE="test",
                 OPENAI_API_KEY="example",
             ),
+            provider_config.session(source, self.home, "auto", probe=lambda path: path == source),
             patch("native.subprocess.Popen") as proc,
             patch("native.threading.Thread"),
             patch("native.codex_executable", return_value="codex"),
-            patch.object(self.local, "call") as call,
+            patch.object(self.local, "call", side_effect=[
+                {}, {"config": {"features": {"hooks": False}, "notify": False}}
+            ]) as call,
         ):
             self.local.start()
-            call.assert_called_once()
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["initialize", "config/read"])
             env = proc.call_args.kwargs["env"]
-            self.assertEqual(env["CODEX_HOME"], str(self.home))
-            for key in ("CODEX_THREAD_ID", "BANZI_PRIVATE", "OPENAI_API_KEY"):
+            self.assertEqual(env["CODEX_HOME"], str(source))
+            for key in ("CODEX_THREAD_ID", "BANZI_PRIVATE", "OPENAI_API_KEY", "BANZI_PROVIDER_API_KEY"):
                 self.assertNotIn(key, env)
-            self.assertIn('cli_auth_credentials_store="file"', proc.call_args.args[0])
+            argv = proc.call_args.args[0]
+            self.assertIn('model_provider="openai"', argv)
+            self.assertIn("features.hooks=false", argv)
+            self.assertIn("notify=[]", argv)
+            self.assertFalse(any("cli_auth_credentials_store" in arg for arg in argv))
+            self.assertFalse((self.home / "auth.json").exists())
             self.assertEqual(proc.call_args.kwargs["cwd"], self.root)
 
     def test_visible_models_and_defaults(self):

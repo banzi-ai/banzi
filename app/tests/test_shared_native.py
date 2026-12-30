@@ -40,7 +40,9 @@ class SharedWriter(unittest.TestCase):
     def setUp(self):
         self.ctx = ExitStack()
         self.addCleanup(self.ctx.close)
-        root = Path(self.ctx.enter_context(tempfile.TemporaryDirectory()))
+        # Windows may return an 8.3 alias for TEMP. Fixtures must use the same
+        # canonical root as launch.prepare and the live binding checks.
+        root = Path(self.ctx.enter_context(tempfile.TemporaryDirectory())).resolve(strict=True)
         self.ctx.enter_context(patch.dict(os.environ, LOCALAPPDATA=str(root), USERPROFILE=str(root)))
         self.root = root
         self.host = h = load(HOST)
