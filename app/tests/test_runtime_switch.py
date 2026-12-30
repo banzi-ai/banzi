@@ -157,19 +157,21 @@ class RuntimeSwitch(unittest.TestCase):
         self.assertNotIn("private path", str(raised.exception))
         self.spawn.assert_not_called()
 
-    def test_login_uses_new_command_and_child_path(self):
+    def test_login_probe_uses_new_command_and_child_path(self):
         calls = []
 
         def fake(argv, **params):
             calls.append((argv[0], params["env"]["PATH"]))
             self.current = self.new
-            return Mock(returncode=1 if argv[-1] == "status" else 0)
+            self.assertEqual(argv[1:], ["login", "status"])
+            return Mock(returncode=0, stdout=b"Logged in using ChatGPT", stderr=b"")
 
         with (
             patch.object(launch.subprocess, "run", side_effect=fake),
             patch("builtins.print"),
         ):
-            launch.login(self.root)
+            self.assertTrue(launch.signed_in(self.root))
+            self.assertTrue(launch.signed_in(self.root))
         self.assertEqual(
             calls, [(v, str(Path(v).parent)) for v in (self.old, self.new)]
         )

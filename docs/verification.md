@@ -57,7 +57,9 @@
 3. 修改岗位并刷新页面，核对原对话仍可用。试着粘贴附件、切换语言和筛选工作摘要。用合成材料检查多个成员的工作区互不混用。
 4. 等任务结束后停止服务，备份数据目录，重新启动，核对原成员、消息、文件与技能。用专门的测试数据演练恢复和回退。macOS 还需在实体 Mac 上另行核对钥匙串、目录权限和重启。
 
-另用全新测试环境分别检查兼容 API 自动识别、`--auth api`、`--auth login` 和没有可用登录或 API 时的提示。验证沿用本机登录后，切换 `CODEX_HOME` 不会新建会话，退出后需在原 Codex 恢复登录。检查班子备份不含本机 Codex 目录里的原生历史或凭据。用已有独立安装升级，核对登录和原会话未自动迁移。
+另用隔离环境验证两种本机 Codex 配置。新装时核对 ChatGPT 与兼容的流式 Responses API 都使用本机 Codex 会话目录。检查 `--auth login` 只核对现有 ChatGPT 登录，`--auth api` 只使用 API，两者都不可用时提示在本机配置，不发起单独登录。切换 `CODEX_HOME` 不得重建会话，退出后应在原 Codex 恢复登录。确认班子备份不含本机 Codex 目录的原生历史和凭据。
+
+用合成的旧版 API 团队升级。检查共享窗口沿用 `BanziCommunity/.codex-community` 中原有的会话，原桌面历史留在原目录，成员、飞书绑定和回执不变。用临时环境变量和模拟端点验证密钥只对获授权的启动进程可用，未写进日志、启动参数或明文文件。检查缺少变量、配置不匹配和现有任务在途时的处理。班友和群聊不得接入班长的共享会话。
 
 ## 原桌面安装升级前
 
@@ -162,7 +164,9 @@ Start from a clean extraction. Run the demo in both languages and check that the
 3. Edit a role and refresh the page. Confirm that the original chat still works. Try pasting an attachment, switching languages and filtering the work log. Use synthetic data to check that agents keep their workspaces separate.
 4. Once tasks finish, stop the service, back up the data directory and restart. Verify agents, messages, files and skills. Practice restoration and rollback with test data. On macOS, Keychain, filesystem permissions and restart behavior still need testing on a physical Mac.
 
-In fresh test environments, check compatible API detection, `--auth api`, `--auth login` and the prompt when no sign-in or API is available. After local sign-in, verify that changing `CODEX_HOME` does not create replacement chats and that signing out requires signing back in through the original Codex installation. Check that Banzi backups exclude native history and credentials from the local Codex directory. Upgrade an existing standalone installation and check that its sign-in and chats stay in place.
+In isolated environments, check that fresh ChatGPT and compatible streaming Responses API setups use the local Codex session directory. Verify `--auth login` only checks the existing local ChatGPT sign-in and `--auth api` uses only the configured API. With neither available, check for guidance to configure local Codex without starting a separate login. Changing `CODEX_HOME` must not create replacement conversations. Restore signed-out accounts in the original Codex installation. Confirm that Banzi backups exclude native history and credentials from the local Codex directory.
+
+Upgrade a synthetic legacy API team. Verify that the shared desktop continues loading history from `BanziCommunity/.codex-community` and leaves ordinary desktop history, members, Feishu bindings and receipts intact. Use temporary variables and a mock endpoint to check that only intended processes receive the key and no plaintext keys appear in logs, arguments or files. Test missing variables, mismatched settings and ongoing tasks. Teammate and group conversations must stay separate from the owner’s shared sessions.
 
 ### Upgrade an existing desktop installation
 

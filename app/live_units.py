@@ -51,8 +51,13 @@ _HOST = {
                "": {"_comm_entry", "permitted_sender"}},
     "messages": {"Dispatcher": {"__init__", "service", "_dispatch", "_current_task",
                                 "check_access", "_pump_thread", "_index_jobs", "next_arrival"}},
-    "native": {"_Connection": {"_start_turn", "__init__"}, "Native": {"__init__", "_gate"},
-               "": {"key", "task_writer"}},
+    # A connection may outlive a compatible update. The host and all generations
+    # must agree on which user, workspace and desktop transport it can use.
+    "native": {"_Connection": {"_start_turn", "__init__", "_prepare_writer",
+                               "_can_share", "_verify_shared_project"},
+               "Native": {"__init__", "_gate"},
+               "": {"key", "task_writer", "_adapter_acl", "_private_adapter_path",
+                    "_shared_adapter", "_shared_binding", "_verified_route"}},
 }
 # Generation methods called by the host keep their calling conventions.
 _PORTS = {"bridge": {"Bridge": {"receive", "send", "ack", "info", "_dispatch"}},

@@ -7,6 +7,7 @@ This source archive does not bundle clients, runtimes, third-party dependency tr
 | Component | Where to check |
 | --- | --- |
 | @larksuite/channel, @larksuiteoapi/node-sdk, qrcode and transitive modules | [npm lockfile](package-lock.json) and the respective installed LICENSE files |
+| Windows shared launch, psutil 7.1.3, pywin32 311, websockets 15.0.1 | [Pinned wheel hashes](shared_install.py) and installed package metadata |
 | macOS keyring and cryptography | [Python dependencies](requirements-macos.txt) and their package metadata |
 | Codex, Feishu, Ego | Installed independently and subject to each provider’s terms |
 

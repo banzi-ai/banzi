@@ -13,7 +13,7 @@ Run an AI team on your computer. As the **owner**, you lead the team, and **Old 
 >
 > We plan to support more AI agents, browsers and messaging apps in future releases.
 
-## Install with one prompt
+## Install or update with one prompt
 
 Open **Codex** on your computer and send this message. (Rumor has it the install goes more smoothly if you give Banzi a ⭐ first.)
 
@@ -21,7 +21,17 @@ Open **Codex** on your computer and send this message. (Rumor has it the install
 Install and open Banzi for me from https://github.com/banzi-ai/banzi
 ```
 
-On first setup, Banzi prefers your existing ChatGPT sign-in in local Codex. It also recognizes compatible API settings. The six digits on the web page only confirm that you’re opening Banzi on this computer.
+Already installed? Tell Codex “Update Banzi for me”. Keep the original team and Feishu connections. Wait for active work to finish before switching. See the [installation and upgrade guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md).
+
+Banzi automatically uses your local Codex ChatGPT sign-in or a compatible Responses API configuration. No additional Banzi sign-in is needed. The six digits on the web page only confirm that you’re opening Banzi on this computer.
+
+### Continue in ChatGPT on Windows
+
+On supported x64 Windows installations, both ChatGPT and API users get automatic shared connection setup on install and update. The owner can add a follow-up from a Feishu private chat or the web while a turn runs on the desktop, or continue a Banzi turn on the desktop. Teammates and groups keep separate sessions.
+
+Keep working in your open window. On first activation, Banzi waits until ChatGPT exits and Banzi is idle before opening it once. Keep Banzi running during the switch. Use the **ChatGPT（班子共享）** shortcut for later launches. You can pin it yourself. A cold launch from the original Store pin may use an independent connection.
+
+If your API key is available only in a particular terminal, start Banzi from that terminal. A desktop shortcut might not inherit those variables. You can continue working in Banzi if desktop sharing is unavailable. Set `BANZI_SHARED_DESKTOP=0` before launch to disable automatic connection. See [Security](docs/SECURITY.md).
 
 ## Give Old Ox a first task
 
@@ -133,7 +143,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.92/Banzi-Community-0.2.0-alpha.92.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.101/Banzi-Community-0.2.0-alpha.101.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -158,9 +168,9 @@ We recommend Windows for this preview. Scripts are provided for Apple silicon Ma
 
 1. Install Python 3.12, Node.js 22 with npm and a Codex CLI that supports app-server. Run the standalone setup command above in a fresh extraction. The Mac script installs keyring and cryptography inside a local `.venv`.
 2. Setup checks for Ego. If its CLI is missing, finish the installer from the [official download page](https://lite.ego.app/download), complete onboarding, reopen the terminal and run setup again.
-3. Setup installs the locked Node dependencies, including the Feishu SDK and QR code library. If no usable sign-in or API configuration is available, follow the Codex prompt to sign in separately. You can use the same account and any supported browser. Banzi creates a workspace, a conversation and an Ego space for Old Ox. When you first open the local web page, check that the six digits in the system prompt match the ones on the page before approving.
+3. Setup installs the locked Node dependencies, including the Feishu SDK and QR code library. If Codex is not ready, sign in to ChatGPT or configure a compatible API in local Codex first, then start Banzi again. Banzi creates a workspace, a conversation and an Ego space for Old Ox. When you first open the local web page, check that the six digits in the system prompt match the ones on the page before approving.
 
-For a separate sign-in, add `--auth login` to the first `setup` command. To select an API, add `--auth api`. Upgrades preserve existing standalone and desktop sign-ins and chats without migrating them.
+The default is automatic. To choose explicitly, `--auth login` uses only your existing local Codex ChatGPT sign-in and `--auth api` selects your local API configuration.
 4. Open **Chats**, select **Old Ox** and send a first task. Try “Prioritize these tasks and explain your choices. Reply to a customer today, submit a report tomorrow and organize files next week.” Add a follow-up in the same chat or hire another agent. You can do all of this in your browser.
 
 ### CLI
@@ -227,11 +237,11 @@ Banzi does not download Codex or replay requests whose delivery is uncertain. If
 
 ## Standalone data and controls
 
-The standalone installer creates a SQLite database in the current OS user’s local `BanziCommunity` application data directory. When using your local Codex sign-in, Banzi keeps work files separate and creates new chats that may appear in Codex. It shares your local Codex settings and account quota without copying credentials.
+The standalone installer creates a SQLite database in the current OS user’s local `BanziCommunity` application data directory. New installations use the local Codex session directory for ChatGPT and API access. Agents have their own work files. Their new chats may appear in Codex. ChatGPT uses the account’s quota and API use can incur provider charges. Banzi does not copy sign-in credentials or write plaintext API keys to disk.
 
-With local sign-in, Banzi keeps using the original `CODEX_HOME` directory and follows the account currently signed in there. Avoid switching directories or accounts. If signed out, sign back in through the original local Codex installation and restart Banzi.
+Upgrades leave history in place. If an earlier API installation stored conversations in `BanziCommunity/.codex-community`, the shared desktop continues to load them from there. Ordinary desktop history stays in the original Codex directory. The two histories remain separate.
 
-Separate sign-in and API setups use `.codex-community`. Existing desktop chats stay intact. Tool permissions and browser availability depend on local settings.
+Keep the original `CODEX_HOME`. Older separate sign-in data stays in place. Banzi now checks only local Codex sign-in or API settings. If Banzi cannot verify the original environment, check local Codex before changing accounts, moving data or recreating the team. Banzi leaves unrelated chats alone and does not automatically grant system permissions. Running tasks can receive follow-ups through app-server. Tool permissions and browser access depend on local settings.
 
 Banzi includes brief, operations, content-planning and data-analysis. It discovers skills under `.codex-community/skills` and copies chosen skills to `imported-skills`. Import only reviewed, trusted folders without secrets.
 

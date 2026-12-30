@@ -30,6 +30,7 @@ installed_skills.py
 forecast.py horse_plans.py launch.py login.py manager.mjs messages.py native.py operations.py package-lock.json package.json plan_reports.py protect.py
 register.cjs reviews.py settings.py sidebar.py site_app.py style.css team.py template.md ui.js 启动.ps1
 provider_config.py updater.py update_source.py space_guard.py space_guard.mjs space_service.py
+shared_desktop.py shared_gateway.py shared_install.py shared_scope.py shared_transport.py
 """.split()
 APP_FILES.extend(["dialogs.py", "referral.py", "banzi_inference.py", "help_updates.py", "local_sidebar.py"])
 APP_FILES.extend(["live_units.py", "local_units.py"])
@@ -50,6 +51,7 @@ test_recovery_parity.py test_installed_skills.py test_connector_parity.py
 test_continuation_audit.py test_archive_duplicate.py test_idle_delivery.py
 test_referral_install.py test_portable.py
 test_space_guard.py test_space_service.py test_provider_config.py test_history_page.py test_updater.py test_update_source.py
+test_shared_native.py test_shared_scope.py test_shared_gateway.py test_shared_install.py
 test_channel.py test_codex_runtime.py test_community.py test_deputy.py test_dispatcher2.py test_ego.cjs
 test_incoming.cjs test_markdown.cjs test_media.cjs test_native2.py test_os.py test_outgoing.cjs test_pair_window.py
 test_permissions.cjs test_runtime_switch.py test_ui.cjs test_unified_bridge.cjs test_unified_bridge.py

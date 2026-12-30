@@ -308,6 +308,45 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(spawn.call_args.args[0], self.app)
             latest.assert_not_called()
 
+    def test_cold_update_preserves_bindings_history_receipts_and_account_home(self):
+        # The updater must treat DPAPI records as opaque bytes, even if the
+        # selected account cannot participate in desktop sharing.
+        sessions = self.root / ".codex-community" / "sessions"
+        sessions.mkdir(parents=True)
+        (sessions / "history.jsonl").write_bytes(b'{"fixture":"history"}\n')
+        rows = [(key, bytes([i, 0, 255])) for i, key in enumerate((
+            "team", "dialogs:chat", "help-dialogs:chat", "writer-lineage:current",
+            "archived-writers:current", "msg:job", "receipt:job", "token:owner",
+        ))]
+        db = sqlite3.connect(self.store / "state.sqlite")
+        try:
+            db.execute("create table kv (k text primary key,v blob)")
+            db.executemany("insert into kv values (?,?)", rows)
+            db.commit()
+        finally:
+            db.close()
+
+        def files(root):
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
+                    if p.is_file() and p.name != "instance.lock"}
+
+        original = files(self.root)
+
+        def trial(child, home, control, version, *args):
+            self.assertEqual(files(self.root), original)
+            self.assertEqual(files(home / ("backup-" + SLOT["id"])), original)
+            with patch.object(u.settings, "BASE", self.app), patch.object(
+                u.settings, "VERSION", NEXT
+            ), patch.object(u.threading, "Thread"):
+                u.ready(NS(app=application()), control.name[4:])
+            return 0, None
+
+        launches = self.run_controller([(u.SWITCH, SLOT), trial])
+        self.assertEqual(launches, [(self.base, ["setup"]), (self.app, ["run"])])
+        self.assertEqual(u.state(self.home)["active"]["version"], NEXT)
+        self.assertEqual(files(self.root), original)
+        self.assertEqual(files(self.home / ("backup-" + SLOT["id"])), original)
+
     def test_on_by_default_persist_opt_out_then_resume(self):
         pref = u.Preference(self.home)
         self.assertEqual(pref.info(), dict(enabled=True, locked=False))

@@ -566,6 +566,103 @@ class DispatcherTest(TestCase):
             self.assertEqual(self.send_fresh.call_count, index)
             self.assertEqual(sum(r["text"] == "done-" + str(index) for r in self.sent()), 1)
 
+    def test_checked_steer_handoff(self):
+        fresh = self.media_api(0)
+        for index, receive in enumerate((self.group_message, self.receive), 1):
+            self.profile["size"] = 0
+            c = receive(1, text="earlier request")
+            self.pump(c)
+            self.finish(c)
+            delivered = self.current(c)["id"]
+            receive(2, text="old input")
+            self.pump(c)
+            self.fail_turn(c, "responseStreamDisconnected")
+            self.pump(c, 2)
+            old = self.d.batch(c["cid"])[-1]
+            self.d.change(old, old["status"], targetTurn=delivered, guided=False)
+            self.profile.update(size=65_630_000, answer="previous answer")
+            self.start_dispatcher()
+            create = fresh.side_effect
+
+            def verified(m, target, client, turn, *, history):
+                self.assertEqual(history["confirmedTurns"], [delivered])
+                self.assertEqual(history["steer"]["target"], delivered)
+                self.assertEqual(history["failedInput"], (old["client"], old["inputDigest"]))
+                history["steer"].update(number=6, actual=7)
+                return create(m, target, client, turn, history=history)
+
+            fresh.side_effect = verified
+            text = "核对后轻量接续 仅保存最新修改" if index == 1 else "仅保存最新修改"
+            receive(3, text=text)
+            self.pump(c)
+            fresh.side_effect = create
+            target = dialogs.execution(self.team, c)
+            self.assertNotEqual(c["thread"], target["thread"])
+            self.assertEqual(c["cwd"], target["cwd"])
+            self.assertEqual(self.current(target)["items"][0]["content"][0]["text"].count("仅保存最新修改"), 1)
+            self.finish(target, "saved")
+            self.start_dispatcher()
+            receive(3, text=text)
+            self.pump(c, 2)
+            self.assertEqual(self.send_fresh.call_count, index)
+            reply = self.sent()[-1]
+            self.assertEqual(reply["message"], "om_group3" if index == 1 else "om_3")
+            self.assertIn("第 6 轮", reply["text"])
+            self.assertIn("实际记录在第 7 轮", reply["text"])
+            self.assertIn("未见执行", reply["text"])
+            self.assertTrue(reply["text"].endswith("saved"))
+            self.assertNotRegex(reply["text"], "targetTurn|old input|turn-|summary|Busy")
+
+    def test_checked_steer_refusal(self):
+        import native
+        fresh = self.media_api(0)
+        for n, case in enumerate(("receipt", "late", "action", "sender", "empty", "contradiction", "size"), 1):
+            self.profile["size"] = 0
+            room = str(n)
+            c = self.group_message(n*3, room=room, text="prior")
+            self.pump(c)
+            self.finish(c)
+            linked = self.d.batch(c["cid"])[-1]
+            self.group_message(n*3+1, room=room, text="private input")
+            self.pump(c)
+            self.fail_turn(c, "responseStreamDisconnected")
+            self.pump(c, 2)
+            old = self.d.batch(c["cid"])[-1]
+            self.d.change(old, old["status"], targetTurn=linked["turn"], guided=case == "contradiction")
+            if case == "size":
+                self.d.change(old, old["status"], failureCode="size")
+            self.profile.update(size=65_630_000)
+            if case == "receipt":
+                self.d.change(linked, "回执不明")
+
+            def unverified(m, target, client, turn, *, history):
+                history["steer"]["number"] = 6
+                if case == "late":
+                    self.d.change(linked, "回执不明")
+                    return self.team.mockapi.create(m, target)
+                history["steer"]["issue"] = "action"
+                raise native.PreviousActionUnverified()
+
+            fresh.side_effect = unverified
+            count = fresh.call_count
+            self.group_message(n*3+2, room=room, who="B" if case == "sender" else "A",
+                               text="核对后轻量接续" + ("" if case == "empty" else " 继续"))
+            self.pump(c, 2)
+            self.assertEqual(fresh.call_count - count, int(case in ("late", "action")))
+            self.assertEqual(dialogs.execution(self.team, c), c)
+            self.send_fresh.assert_not_called()
+            msg = self.sent()[-1]["text"]
+            self.assertNotRegex(msg, "private input|targetTurn|summary_pending|turn-|Busy")
+            if case == "sender":
+                self.assertNotIn("插话", msg)
+            elif case == "empty":
+                self.assertIn("本次要求", msg)
+            elif case == "action":
+                self.assertIn("第 6 轮", msg)
+                self.assertIn("工具操作", msg)
+            else:
+                self.assertIn("交付回执", msg)
+
     def test_summary_history_and_previous_action_have_distinct_safe_notices(self):
         import native
         fresh = self.media_api(0)

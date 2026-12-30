@@ -231,6 +231,8 @@ class Fixture(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve() / "My team's 示例"
+        # Never discover a real shared launcher from the account running these offline tests.
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=str(self.root.parent)))
         self.uid = "1" * 64
         self.cwd = self.root / "项目" / self.uid / "helper"
         self.shared = self.root / "skills" / "brief"
@@ -2203,10 +2205,79 @@ class ChannelContinuation(Fixture):
             history["failedInput"] = ("original", native.key("Request"))
         return history
 
-    def media_start(self, history, stamps=None):
-        with patch.object(native, "_history_file", return_value=("file", "stamp"), side_effect=stamps):
+    def media_start(self, history, stamps=None, path="file"):
+        with patch.object(native, "_history_file", return_value=(path, "stamp"), side_effect=stamps):
             return self.client.start_fresh(self.member, self.c, "new", self.old["turns"][-1]["id"],
                                            history=history)
+
+    def test_interrupted_history_receipts(self):
+        for case in ("dm", "absent", "before", "missing", "latest", "error", "change"):
+            with self.subTest(case=case):
+                history = self.media_source()
+                self.c["group"] = False
+                history["size"] = round(20.1 * 1024**2)
+                turns = self.old["turns"]
+                turns[4].update(status="interrupted", completedAt=None)
+                history["confirmedTurns"] = [turns[-1]["id"]]
+                if case == "absent": history["confirmedTurns"] = []
+                if case == "before": history["confirmedTurns"] = [turns[2]["id"]]
+                if case == "missing": del turns[4]["completedAt"]
+                if case == "latest": turns[-1].update(status="interrupted", completedAt=None)
+                if case == "error": turns[-1]["error"] = dict(message="uncertain")
+                if case == "change":
+                    def after(method, tid, result):
+                        if method == "thread/start":
+                            turns[4]["completedAt"] = 12
+                    self.step = after
+                if case == "dm":
+                    self.assertEqual(self.media_start(history), "child")
+                    self.assertEqual(self.views, ["notLoaded"] * 4)
+                else:
+                    with self.assertRaises((native.Busy, native.Unknown)):
+                        self.media_start(history)
+                self.assertEqual(self.calls.count(("thread/start", None)), int(case in ("dm", "change")))
+
+    def test_steer_input_proof(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        path = folder / "synthetic.jsonl"
+        for case in ("queued", "same", "unknown", "no-target-receipt", "other", "duplicate", "absent",
+                     "changed", "action", "retry", "wrong-text", "incomplete"):
+            with self.subTest(case=case):
+                history = self.media_source(True)
+                turns = self.old["turns"]
+                turns[1].update(status="interrupted", completedAt=None)
+                history.update(confirmedTurns=["5"], steer=dict(target="5"))
+                if case == "same": history["steer"]["target"] = "failed"
+                if case == "unknown": history["steer"]["target"] = "unrelated"
+                if case == "no-target-receipt": history["confirmedTurns"] = ["4"]
+                if case == "action": self.failed["items"].append(dict(type="mcpToolCall"))
+                if case == "retry": self.failed["willRetry"] = True
+                item = dict(type="UserMessage", client_id="original",
+                            content=[dict(type="text", text="changed" if case == "wrong-text" else "Request")])
+                def event(turn):
+                    return json.dumps(dict(type="event_msg", payload=dict(type="item_completed", item=item,
+                                      turn_id=turn, thread_id="thread"))).encode() + b"\n"
+                data = event("failed")
+                if case == "other": data = event("5")
+                if case == "duplicate": data += event("5")
+                if case == "absent": data = b""
+                if case == "incomplete": data = data[:-1]
+                if case == "changed":
+                    def after(method, tid, result):
+                        if method == "thread/start":
+                            path.write_bytes(data + event("5"))
+                    self.step = after
+                path.write_bytes(b"x" * 300000 + b"\n" + data)
+                if case in ("queued", "same"):
+                    self.assertEqual(self.media_start(history, path=path), "child")
+                    self.assertEqual(history["steer"]["number"], 7 if case == "same" else 6)
+                    self.assertEqual(self.views.count("full"), 2)
+                else:
+                    with self.assertRaises((native.Busy, native.Unknown)):
+                        self.media_start(history, path=path)
+                    if case == "action":
+                        self.assertEqual(history["steer"]["issue"], "action")
+                self.assertEqual(self.calls.count(("thread/start", None)), int(case in ("queued", "same", "changed")))
 
     def test_unversioned_single_page_handoff_pins_all_headers_and_last_input(self):
         for failed in (False, True):

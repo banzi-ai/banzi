@@ -167,29 +167,6 @@ def signed_in(home):
     )
 
 
-def login(root):
-    from codex_runtime import child_environment
-    from native import codex_executable
-
-    cli = codex_executable()
-    args = [cli, "-c", 'cli_auth_credentials_store="file"', "login"]
-    env = _login_env(root / ".codex-community")
-    if subprocess.run(
-        [*args, "status"],
-        cwd=root,
-        env=child_environment(cli, env),
-        capture_output=True,
-    ).returncode:
-        print(
-            tr(
-                "登录社区版专用 Codex 环境。",
-                "Sign in to the separate Codex environment for Banzi.",
-            )
-        )
-        args[0] = codex_executable()
-        subprocess.run(args, cwd=root, env=child_environment(args[0], env), check=True)
-
-
 def serve(team, port, launch_browser):
     from reviews import service as review_service
     from site_app import listen
@@ -206,6 +183,13 @@ def serve(team, port, launch_browser):
             import space_service
             from space_guard import startup
 
+            if (sys.platform == "win32" and not settings.desktop()
+                    and getattr(team, "mockapi", None) is None and getattr(team, "root", None) == data_root()):
+                # Same admission point on setup, run and first boot after an idle upgrade.
+                # Never touch a shortcut or start a desktop from check, demo or staging.
+                from shared_install import on_start
+
+                jobs.append(lambda: on_start(team.root, stopping=stopping, app=app))
             jobs.append(app.f.listener)
             jobs.append(lambda: review_service(team, stopping))
             jobs.append(lambda: startup(team, stopping, gate))
@@ -272,7 +256,8 @@ def main(argv=None):
     )
     p.add_argument("--lang", choices=("en", "zh"), default=language())
     p.add_argument("--no-open", action="store_true")
-    p.add_argument("--auth", choices=("auto", "api", "login"), default="auto")
+    p.add_argument("--auth", choices=("auto", "api", "login"), default="auto",
+                   help="Use local Codex authentication. The legacy login option only checks ChatGPT status.")
     a = p.parse_args(argv)
     if settings.desktop() and a.mode in ("setup", "run"):
         print(
@@ -321,19 +306,17 @@ def main(argv=None):
         if not check(a.mode == "setup"):
             print(tr("补齐依赖后运行 setup。", "Install missing prerequisites, then run setup."))
             return 1
-        if provider_config.local_home(dedicated):
-            provider_config.pin_local_home(dedicated)
+        provider_config.pin_local_home(dedicated)
+        if api:
+            print(tr(
+                "已选用本机 Codex API 配置，沿用已核验的会话目录。请通过首次对话核对连接。",
+                "Using your local Codex API configuration and verified history. Check the connection in your first chat.",
+            ))
+        else:
             print(tr(
                 "已沿用本机 Codex 的 ChatGPT 登录。班子工作文件保存在独立目录。",
                 "Using your local Codex ChatGPT sign-in. Banzi keeps work files in its own folder.",
             ))
-        elif api:
-            print(tr(
-                "已选用本机 Codex API 配置。请通过首次对话核对连接。",
-                "Using your local Codex API configuration. Check the connection in your first chat.",
-            ))
-        elif a.mode == "setup":
-            login(root)
         from team import Team
 
         team = Team(root)

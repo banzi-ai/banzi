@@ -500,7 +500,7 @@ def _recovery_marker(turns):
 
 
 MEDIA_LIMIT = 16 * 1024 * 1024  # decoded history estimate, not a gateway limit
-_SUMMARY = re.compile(r"^(?:仅带摘要和文件引用接续|/summary-continue)(?:[\s，,：:]|$)")
+_SUMMARY = re.compile(r"^(?:核对后轻量接续|仅带摘要和文件引用接续|/summary-continue)(?:[\s，,：:]|$)")
 
 
 def _excerpt(value):
@@ -548,7 +548,45 @@ def _uncertain_result(answer):
     return False
 
 
+def _steer_status(job):
+    check = job.get("steerCheck")
+    if not check:
+        return ""
+    number = check.get("number")
+    actual = check.get("actual")
+    if type(number) is not int or number <= 0:
+        label = tr("上次插话的关联轮次还无法确认。", "I couldn’t verify the target of the previous follow-up. ")
+    elif type(actual) is int and actual > number:
+        label = tr(f"上次插话关联第 {number} 轮，实际记录在第 {actual} 轮。",
+                   f"The previous follow-up targeted turn {number} and was recorded in turn {actual}. ")
+    else:
+        label = tr(f"上次插话关联第 {number} 轮。", f"The previous follow-up targeted turn {number}. ")
+    issue = check.get("issue")
+    if issue == "input":
+        return label + tr("只查到输入，未见执行。旧消息未重发。",
+                          "Only the input was recorded. The earlier message wasn’t resent.")
+    if issue == "action":
+        return label + tr("插话所在轮次有工具操作，请先核实外部提交、扣费和交付回执。",
+                          "Tool activity was recorded. Check submissions, charges and delivery receipts first.")
+    if issue == "receipt":
+        return label + tr("插话是否执行还不确定，需先确认原任务的交付回执。",
+                          "Execution is uncertain. Check the original delivery receipt first.")
+    return label + tr("插话是否执行还不确定，请先确认外部任务和交付回执。",
+                      "Execution is uncertain. Check external tasks and delivery receipts first.")
+
+
+def _failure_notice(job, code):
+    detail = _steer_status(job)
+    if detail and code == "summary_pending":
+        return detail + tr("这条新消息没有执行，请先别重复发送。",
+                           " This new request didn’t start. Please don’t resend it yet.")
+    return "\n".join(filter(None, (detail, _failure_text(code))))
+
+
 def _failure_text(code):
+    if code == "summary_instruction":
+        return tr("请在“核对后轻量接续”后写上本次要求，单独发一条文字消息。旧消息不会自动重发。",
+                  "Send /summary-continue followed by your new request in one text message. Earlier messages won’t be resent.")
     if code == "summary_history":
         return tr("暂时无法确认对话记录是否完整，这条消息没有执行，请先别重复发送。",
                   "I couldn’t verify the conversation history. This request didn’t start. Please don’t resend it yet.")
@@ -2556,42 +2594,69 @@ class Dispatcher:
         pin_target.on_conflict = stop
         return api.send_channel(m, next_chat, payload, client, pin_target)
 
-    def _summary_context(self, c, target, pending, history):
+    def _summary_jobs(self, c, target, pending):
         # Only jobs from this logical conversation and its current writer.
         # Do not import another speaker's files, management or helper inputs.
+        exclude = {j["id"] for j in pending}
         with self.s.lock:
             prior = []
             for rid, row in reversed(self._index_jobs().items()):
-                if row[:2] != (c["cid"], c["thread"]) or row[4] == "排队":
+                if rid in exclude or row[:2] != (c["cid"], c["thread"]) or row[4] == "排队":
+                    continue
+                unresolved = row[4] in self.IN_FLIGHT or row[4] in ("回执不明", "等待协作")
+                if len(prior) >= 24 and not unresolved:
                     continue
                 job = self.s.get(rid)
                 if job.get("executionThread", job["thread"]) != target["thread"]:
                     continue
-                if job["status"] in self.IN_FLIGHT or job["status"] in ("回执不明", "等待协作"):
-                    raise Busy()
-                if not job.get("turn"):
+                if not job.get("turn") and not unresolved and job.get("failureCode") != "unconfirmed":
                     continue
                 prior.append(job)
-                if len(prior) == 24:
-                    break
+        # Reconciliation can update an older receipt after the last failure.
+        # The newest actual turn is still checked independently by Codex.
+        return sorted(prior, key=lambda j: (j.get("created", 0), j.get("arrival", 0)), reverse=True)
+
+    def _summary_context(self, c, target, pending, history):
+        prior = self._summary_jobs(c, target, pending)
         latest = prior[0] if prior else None
         if latest:
+            same_channel = (latest["via"] in ("web", "飞书") and all(
+                j["via"] == latest["via"] and (latest["via"] != "飞书" or j.get("origin"))
+                for j in [latest, *pending]) and same_sender([latest, *pending]))
+            if latest.get("targetTurn") and latest.get("failureCode") and same_channel:
+                history["steer"] = dict(target=latest["targetTurn"])
+            if any(j["status"] in self.IN_FLIGHT or j["status"] in ("回执不明", "等待协作")
+                   or j.get("failureCode") == "unconfirmed" for j in prior):
+                if "steer" in history:
+                    history["steer"]["issue"] = "receipt"
+                raise Busy()
             confirmed = latest["status"] in ("飞书已接受", "完成") and not latest.get("failureCode")
             # A delivered failure notice is not proof that the failed turn was
             # harmless. Pin the original input for the native full-turn check.
             if (latest.get("failureCode") == "failed" and latest.get("client") and latest.get("inputDigest")
-                    and latest["via"] == pending[0]["via"] and latest["via"] in ("web", "飞书")
+                    and same_channel
                     and latest["status"] == ("飞书已接受" if latest["via"] == "飞书" else "明确失败")
-                    and not any(latest.get(k) for k in ("plan", "returnBatch", "recovery", "targetTurn", "guided"))
-                    and same_sender([latest, *pending]) and not _uncertain_result(history.get("answer"))):
+                    and not any(latest.get(k) for k in ("plan", "returnBatch", "recovery"))
+                    and (not latest.get("guided") or latest.get("targetTurn") == latest["turn"])
+                    and not _uncertain_result(history.get("answer"))):
+                if "steer" in history and any(
+                        j.get("client") == latest["client"] or j.get("turn") == latest["turn"] for j in prior[1:]):
+                    raise Busy()
                 history["failedInput"] = (latest["client"], latest["inputDigest"])
                 confirmed = True
             elif (history.get("explicit") and latest.get("failureCode") == "size"
+                  and not latest.get("targetTurn") and not latest.get("guided")
                   and latest["status"] in ("飞书已接受", "明确失败")):
                 confirmed = True
             if not confirmed or (latest["status"] == "飞书已接受" and not latest.get("receipts")):
                 raise Busy()
-            history["priorJob"] = latest
+        history["priorJobs"] = prior
+        # Only turn IDs leave the dispatcher. A failure notification or a
+        # coalesced Feishu input without its own receipt is not a delivery.
+        history["confirmedTurns"] = sorted({j["turn"] for j in prior
+            if not any(j.get(k) for k in ("failureCode", "plan", "returnBatch", "recovery"))
+            and ((j["via"] == "飞书" and j["status"] == "飞书已接受" and j.get("receipts"))
+                 or (j["via"] == "web" and j["status"] == "完成"))})
         rows = [j for j in prior if j["via"] in ("web", "飞书") and not j.get("plan")
                 and not j.get("returnBatch") and j["status"] in ("飞书已接受", "完成")
                 and not j.get("failureCode") and same_sender([j, pending[0]])]
@@ -2604,18 +2669,28 @@ class Dispatcher:
             rows.insert(0, dict(latest, status="未完成"))
         return (latest or {}).get("turn"), _summary_note(c, rows, answer)
 
-    def _summary_failed(self, pending, code="summary"):
+    def _summary_failed(self, pending, code="summary", history=None):
         # Only the last input in a coalesced batch receives a status.
+        steer = (history or {}).get("steer")
+        if steer:
+            job = pending[-1]
+            with self.s.lock:
+                if self.s.get(job["id"]) != job:
+                    return
+                self.change(job, job["status"], steerCheck=dict(number=steer.get("number"),
+                            actual=steer.get("actual"), issue=steer.get("issue")))
         for b in pending[:-1]:
             self.change(b, "明确失败", failureCode=code)
         self._failed_delivery(pending[-1], code)
 
     def _switch_summary(self, api, base, c, target, m, pending, client, history, previous):
-        prior = history.pop("priorJob", None)
+        prior = history.pop("priorJobs")
 
         def verify():
             fresh = self.team.get()
-            if prior and self.s.get(prior["id"]) != prior:
+            if self._summary_jobs(c, target, pending) != prior:
+                if "steer" in history:
+                    history["steer"]["issue"] = "receipt"
                 raise native.PreviousActionUnverified()
             ensure(self is self._current_task() and fresh["chats"].get(base["cid"]) == base
                    and fresh["members"].get(m["id"]) == m and dialogs.matches(self.team, base, c)
@@ -2631,6 +2706,10 @@ class Dispatcher:
             raise Rejected()
         with self.s.lock:
             verify()
+            if "steer" in history:
+                job = pending[-1]
+                self.change(job, job["status"], steerCheck=dict(number=history["steer"]["number"],
+                            actual=history["steer"]["actual"], issue="input"))
             return dialogs.continue_idle(self.team, c, target, tid, pending, reason=pending[0]["summaryReason"])
 
     def _track_progress(self, api, target, b, turn, todo):
@@ -2732,7 +2811,7 @@ class Dispatcher:
                 job.pop("pendingFailure", None)
                 self.change(job, "交付中", failureCode=code)
             try:
-                state, receipts = self.sender(job, _failure_text(code), [])
+                state, receipts = self.sender(job, _failure_notice(job, code), [])
                 self.change(job, state, receipts=receipts)
                 self.dialogs.remember(job, receipts)
             except Exception:
@@ -3031,7 +3110,7 @@ class Dispatcher:
             if answer and any(j["via"] == horse_plans.VIA and find_turn([turn], j) for j in todo):
                 answer = horse_plans.display(answer)
             body, files, notice = feishu_delivery(c, answer) if answer else ("", [], False)
-            body = "\n\n".join(filter(None, (body, review)))
+            body = "\n\n".join(filter(None, (_steer_status(b), body, review)))
             with self.s.lock:
                 if not self.valid(self.team.get(), b):
                     self.change(b, "已停止")
@@ -3142,6 +3221,9 @@ class Dispatcher:
             if not requested and ongoing:
                 return
             pending = pending[:requested or 1]
+            if not requested and (pending[0].get("files") or not _SUMMARY.sub("", pending[0]["text"].strip()).strip()):
+                self._summary_failed(pending, "summary_instruction")
+                return
         payload, accepted = [], []
         for b in pending:
             try:
@@ -3180,7 +3262,7 @@ class Dispatcher:
                     previous, marker = self._summary_context(c, target, pending, history)
                     reason = "summary_requested" if explicit else "media_history"
                 except Busy:
-                    self._summary_failed(pending, "summary_pending")
+                    self._summary_failed(pending, "summary_pending", history)
                     return
                 except (Rejected, OSError, ValueError):
                     self._summary_failed(pending)
@@ -3261,7 +3343,7 @@ class Dispatcher:
                 code = ("summary_history" if isinstance(cause, native.HistoryUnverified)
                         else "summary_pending" if isinstance(cause, native.PreviousActionUnverified)
                         else "summary")
-                self._summary_failed(pending, code)
+                self._summary_failed(pending, code, history)
                 return
         try:
             if reason or pending[0].get("recovery") == "moved":
@@ -3712,6 +3794,11 @@ class Dispatcher:
                             out[-1]["state"] = {"waiting": "等待连接或响应", "retrying": "正在重试",
                                                 "running": "工作中"}[event["phase"]]
                             break
+                if mine:
+                    status = next((_steer_status(jobs[n]) for n in candidates
+                                   if jobs[n].get("client") == client and jobs[n].get("steerCheck")), "")
+                    if status:
+                        out[-1]["state"] = " · ".join(filter(None, (status, out[-1].get("state"))))
                 if avatar:
                     out[-1]["referralAvatar"] = avatar
                 identity = (i["type"], i.get("id") or i.get("clientId"))
@@ -3831,8 +3918,9 @@ class Dispatcher:
             if b.get("handoff"):
                 state = (tr("接续结果待核实，未重复发送", "Checking handoff. No duplicate sent.")
                          if b["handoff"] == "uncertain" else tr("正在接续对话", "Continuing in another chat"))
-            if b.get("failureCode") in ("summary", "summary_history", "summary_pending", "withdrawn", "unconfirmed"):
-                state = _failure_text(b["failureCode"])
+            if b.get("failureCode") in ("summary", "summary_history", "summary_pending", "summary_instruction",
+                                       "withdrawn", "unconfirmed"):
+                state = _failure_notice(b, b["failureCode"])
             prefix = "【飞书】" if b["via"] == "飞书" else ""
             if b.get("mediaIssue") and state == "附件无法访问":
                 state = {

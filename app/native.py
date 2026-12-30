@@ -372,6 +372,167 @@ def same(a, b):
     return Path(str(a).removeprefix("\\\\?\\")).resolve() == Path(b).resolve()
 
 
+def _adapter_acl(path):
+    """Verify the launcher ACL with Windows' native API, even outside its venv."""
+    import ctypes as ct
+    from ctypes import wintypes as w
+
+    adv = ct.WinDLL("advapi32", winmode=0x800)
+    kernel = ct.WinDLL("kernel32", winmode=0x800)
+    ptr, dword = ct.c_void_p, w.DWORD
+    token, sd, owner, acl = ptr(), ptr(), ptr(), ptr()
+    adv.GetNamedSecurityInfoW.restype = dword
+    adv.GetNamedSecurityInfoW.argtypes = [
+        w.LPCWSTR, dword, dword, ct.POINTER(ptr), ptr, ct.POINTER(ptr), ptr, ct.POINTER(ptr)
+    ]
+    adv.OpenProcessToken.argtypes = [w.HANDLE, dword, ct.POINTER(ptr)]
+    adv.GetTokenInformation.argtypes = [w.HANDLE, ct.c_int, ptr, dword, ct.POINTER(dword)]
+    adv.ConvertSidToStringSidW.argtypes = [ptr, ct.POINTER(w.LPWSTR)]
+    adv.GetAce.argtypes = [ptr, dword, ct.POINTER(ptr)]
+    kernel.LocalFree.argtypes = [ptr]
+    kernel.LocalFree.restype = ptr
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+
+    def sid_text(sid):
+        text = w.LPWSTR()
+        if not sid or not adv.ConvertSidToStringSidW(sid, ct.byref(text)):
+            raise ValueError()
+        try:
+            return text.value
+        finally:
+            kernel.LocalFree(text)
+
+    def token_sid(kind):
+        size = dword()
+        adv.GetTokenInformation(token, kind, None, 0, ct.byref(size))
+        if not size.value:
+            raise ValueError()
+        data = ct.create_string_buffer(size.value)
+        if not adv.GetTokenInformation(token, kind, data, size, ct.byref(size)):
+            raise ValueError()
+        return sid_text(ptr.from_buffer(data).value)
+
+    try:
+        # SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION.
+        if (adv.GetNamedSecurityInfoW(str(path), 1, 5, ct.byref(owner), None, ct.byref(acl),
+                                      None, ct.byref(sd)) or not acl
+                or not adv.OpenProcessToken(w.HANDLE(-1), 8, ct.byref(token))):
+            raise ValueError()
+        allowed = {token_sid(1), "S-1-5-18"}
+        who = sid_text(owner)
+        if who not in allowed and not (who == "S-1-5-32-544" and who == token_sid(4)):
+            raise ValueError()
+        # ACL.AceCount and ACCESS_ALLOWED_ACE.SidStart. Reject other ACE
+        # layouts rather than treating a more complex grant as user-only.
+        count = w.WORD.from_address(acl.value + 4).value
+        if not count:
+            raise ValueError()
+        for index in range(count):
+            ace = ptr()
+            if (not adv.GetAce(acl, index, ct.byref(ace)) or not ace
+                    or ct.c_ubyte.from_address(ace.value).value != 0
+                    or sid_text(ace.value + 8) not in allowed):
+                raise ValueError()
+    finally:
+        if sd:
+            kernel.LocalFree(sd)
+        if token:
+            kernel.CloseHandle(token)
+
+
+def _private_adapter_path(path, *, directory=False):
+    import stat
+
+    info = path.lstat()
+    if (path.resolve(strict=True) != path or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not (stat.S_ISDIR(info.st_mode) if directory else
+                    stat.S_ISREG(info.st_mode) and info.st_nlink == 1)):
+        raise ValueError()
+    _adapter_acl(path)
+
+
+def _verified_route(home, provider):
+    """Match the installed shared backend to the active configuration before sending any input."""
+    from shared_install import route_id
+    folder = Path(os.environ["LOCALAPPDATA"]) / "BanziCommunityShared" / "current"
+    path = folder / "desktop.json"
+    try:
+        _private_adapter_path(path)
+        if path.stat().st_size > 16384:
+            return False
+        metadata = json.loads(path.read_bytes())
+        if Path(metadata["home"]) != home or Path(metadata["host"]) != folder.parent.parent / "BanziCommunity":
+            return False
+        # A still running .100 server is always a ChatGPT server.
+        if metadata.get("version") == "0.2.0-alpha.100" and "provider" not in metadata:
+            return provider is None
+        return (metadata["provider"] == ("banzi_api" if provider else "openai")
+                and metadata["route"] == route_id(provider, home))
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return False
+
+
+def _shared_adapter():
+    """No active desktop means native stdio. A broken active install must fail closed."""
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        return None
+    base = Path(local) / ("BanziSharedDesktop" if settings.desktop() else "BanziCommunityShared")
+    folder = base / "current"
+    descriptor, active = folder / "descriptor.json", folder / "active.dpapi"
+    script = folder / "transport.py"
+    try:
+        if not folder.is_absolute() or not re.fullmatch("[a-zA-Z]:", folder.drive):
+            raise ValueError()
+        try:
+            active.lstat()
+        except FileNotFoundError:
+            return None
+        for path in (base, folder):
+            _private_adapter_path(path, directory=True)
+        for path in (descriptor, active, script):
+            _private_adapter_path(path)
+        if descriptor.stat().st_size > 16384:
+            raise ValueError()
+        cfg = json.loads(descriptor.read_text("utf-8"))
+        if (type(cfg.get("version")) is not int or cfg["version"] != 1
+                or set(cfg) != {"version", "python", "transport_sha256", "python_sha256"}
+                or hashlib.sha256(script.read_bytes()).hexdigest() != cfg["transport_sha256"]):
+            raise ValueError()
+        exe = Path(cfg["python"])
+        if (not exe.is_absolute() or not re.fullmatch("[a-zA-Z]:", exe.drive)
+                or exe.name.lower() != "python.exe" or exe.resolve(strict=True) != exe
+                or not exe.is_file() or exe.is_symlink()
+                or hashlib.sha256(exe.read_bytes()).hexdigest() != cfg["python_sha256"]):
+            raise ValueError()
+        return (str(exe), "-I", "-B", "-X", "utf8", str(script))
+    except Exception as exc:
+        raise Rejected("Unverified desktop transport") from exc
+
+
+def _shared_binding(root, c):
+    # The dispatcher resolves base, dialog, delegation and continuation IDs.
+    # Bind its exact verified target, never a name, prefix or latest thread.
+    mid, tid = c.get("member"), c.get("thread")
+    dialog, original = c.get("dialog", ""), c.get("continuedFrom")
+    project, cwd = c.get("project"), c.get("cwd")
+    valid_id = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+    if (c.get("uid") != "owner" or c.get("group") or c.get("verifiedProfile") is not None
+            or c.get("archived") or not isinstance(mid, str) or not re.fullmatch("[A-Za-z0-9_-]{1,128}", mid)
+            or c.get("cid") != "owner:" + mid
+            or not isinstance(tid, str) or not re.fullmatch(valid_id, tid)
+            or not isinstance(project, str) or not project.strip()
+            or not isinstance(dialog, str) or (dialog and not re.fullmatch("[a-f0-9]{32}", dialog))
+            or (original is not None and (not isinstance(original, str) or original == tid
+                                        or not re.fullmatch(valid_id, original)))
+            or not isinstance(cwd, str) or not root.is_absolute()
+            or Path(cwd) != root / "项目" / "班长" / mid
+            or (not settings.desktop() and project != "local-" + key(str(Path(cwd).parent)))
+            or not Path(cwd).is_dir() or Path(cwd).resolve() != Path(cwd)):
+        raise Rejected("Unverified desktop writer binding")
+    return tid, mid, project, cwd, dialog, original
+
+
 def in_progress(turn):
     # A reader in another process projects a running Desktop turn as an
     # interruption with no completion timestamp until its writer commits.
@@ -435,6 +596,38 @@ def _disconnected_input(turn, expected):
                 and isinstance(parts, list) and len(parts) == 1 and isinstance(parts[0], dict)
                 and parts[0].get("type") == "text" and isinstance(parts[0].get("text"), str)
                 and key(parts[0]["text"]) == digest)
+
+
+def _unique_queued_input(path, tid, turn_id, expected):
+    """Prove the queued input occurs on the disconnected turn only, even after a steer attempt."""
+    client, digest = expected
+    if not isinstance(client, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", client):
+        return False
+    # The app server persists UserMessage.client_id on the item_completed
+    # event. Avoid loading earlier full turns (which may include huge data URIs).
+    needle = b'"' + client.encode("ascii") + b'"'
+    seen = False
+    with path.open("rb") as stream:
+        tail = b""
+        while chunk := stream.readline(256 * 1024):
+            line = tail + chunk
+            if needle in line:
+                if seen or tail or not chunk.endswith(b"\n"):
+                    return False
+                row = json.loads(chunk)
+                event = row.get("payload")
+                if (row.get("type") != "event_msg" or event.get("type") != "item_completed"
+                        or event.get("thread_id") != tid or event.get("turn_id") != turn_id):
+                    return False
+                item = event.get("item")
+                parts = item.get("content")
+                if (item.get("type") != "UserMessage" or item.get("client_id") != client
+                        or not isinstance(parts, list) or len(parts) != 1 or parts[0].get("type") != "text"
+                        or not isinstance(parts[0].get("text"), str) or key(parts[0]["text"]) != digest):
+                    return False
+                seen = True
+            tail = b"" if chunk.endswith(b"\n") else chunk[1-len(needle):]
+    return seen and not tail
 
 
 def find_turn(turns, b):
@@ -714,6 +907,57 @@ class _WriterApprovals:
 
 
 class _Connection:
+    # Kept off __init__ so a hot-loaded writer can also run on an older host.
+    _shared = None
+    _shared_argv = None
+    _shared_started = False
+    _shared_project = None
+
+    def _can_share(self):
+        if settings.desktop():
+            return True
+        from shared_install import eligible
+
+        return eligible(self.root) is not None
+
+    def _verify_shared_project(self, thread, *, reading=False):
+        # The local-* grouping key is not a Codex project ID. Pin the
+        # server's own project (including no project) on the first verified
+        # read; never assign, create, or silently switch it during resume.
+        project = thread.get("projectId")
+        if settings.desktop():
+            if project != self._shared[2]:
+                raise Rejected("Desktop project mismatch")
+            return
+        if project is not None and (not isinstance(project, str) or not project.strip()
+                                    or project == self._shared[2]):
+            raise Rejected("Invalid conversation project")
+        if self._shared_project is None and reading:
+            self._shared_project = (project,)
+        if self._shared_project != (project,):
+            raise Rejected("Conversation project changed")
+
+    def _prepare_writer(self, m, c):
+        # A live process, including a pre-upgrade independent one, owns its
+        # transport until the normal completion/receipt watcher releases it.
+        if self._shared is None:
+            if (self.proc is not None or self.resumed or self.executable or self.shared_reader
+                    or os.name != "nt" or self.guest or self.profile
+                    or c.get("uid") != "owner" or c.get("group") or not self._can_share()):
+                return
+            argv = _shared_adapter()
+            if not argv:
+                return
+            if not settings.desktop():
+                from provider_config import active, execution_home
+                if not _verified_route(execution_home(self._home()), active()):
+                    raise Rejected(tr("共享服务配置与当前 Codex 不一致，未发送。", "Shared provider mismatch. Nothing sent."))
+            self._shared = _shared_binding(self.root, c)
+            self._shared_argv = (*argv, "--thread", self._shared[0])
+        if (self._shared != _shared_binding(self.root, c) or m.get("id") != self._shared[1]
+                or m.get("ready") is not True or m.get("retired")):
+            raise Rejected("Desktop writer identity mismatch")
+
     def __init__(self, root, guest=False, profile=None):
         self.root = Path(root)
         self.guest = guest
@@ -784,6 +1028,9 @@ class _Connection:
             feedback.add(tid, turn, code, question, client)
 
     def _respond(self, p, request):
+        if self._shared:
+            # The desktop owns its server requests, including approvals.
+            return None
         method, rid = request["method"], request["id"]
         params = request.get("params")
         if not isinstance(params, dict):
@@ -821,6 +1068,9 @@ class _Connection:
     def _notice(self, p, o):
         method = o.get("method")
         params = o.get("params")
+        if self._shared and (self.proc is not p or self.closing is p
+                             or not isinstance(params, dict) or params.get("threadId") != self._shared[0]):
+            return
         if method in ("error", "item/started", "item/completed", "item/agentMessage/delta",
                       "item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta") and isinstance(params, dict):
             with self.lock:
@@ -977,19 +1227,27 @@ class _Connection:
             ):
                 return
             desktop = settings.desktop()
+            if self._shared:
+                if self._shared_started:
+                    raise Unknown("Desktop transport disconnected")
+                if self.guest or self.shared_reader or not self._shared_argv or not self._can_share():
+                    raise Rejected("Desktop writer unavailable")
+                self._shared_started = True
             home = None if desktop else self._home()
-            exe = codex_executable()
+            exe = self._shared_argv[0] if self._shared else codex_executable()
             if running:
                 self.close()
             self.resumed = None
             self.started = None
             self.completed = None
-            args = [exe, "app-server", "--listen", "stdio://"]
+            args = list(self._shared_argv) if self._shared else [exe, "app-server", "--listen", "stdio://"]
             local = None
+            provider = None
             if not desktop:
-                from provider_config import active, local_home
+                from provider_config import active, execution_home
 
-                local = local_home(home)
+                local = execution_home(home)
+                provider = active()
             if self.guest and not desktop and self.profile:
                 from isolation import runtime
 
@@ -997,7 +1255,15 @@ class _Connection:
             if self.guest and (not self.profile or self.profile.get("cwd") != str(self.root)
                                or self.profile.get("name") != settings.profile_name(self.root)):
                 raise Rejected(tr("工作环境尚未核验", "Unverified workspace."))
-            if desktop:
+            if self._shared:
+                # The adapter needs only Windows/process startup variables,
+                # never an API key or flags meant for a local Codex CLI.
+                env = {k: v for k, v in os.environ.items() if k.upper() in {
+                    "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PATH",
+                    "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PROGRAMFILES",
+                    "PROGRAMDATA", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
+                }}
+            elif desktop:
                 env = {
                     k: v
                     for k, v in os.environ.items()
@@ -1006,11 +1272,10 @@ class _Connection:
             else:
                 # Only the Codex child uses the selected session. Keep the
                 # installation, conversation roots and permission checks intact.
-                if local is None:
-                    args.extend(["-c", 'cli_auth_credentials_store="file"'])
-                else:
-                    args.extend(["-c", 'model_provider="openai"', "-c", "features.hooks=false",
-                                 "-c", "notify=[]"])
+                if local is not None or provider:
+                    args.extend(["-c", "features.hooks=false", "-c", "notify=[]"])
+                    if not provider:
+                        args.extend(["-c", 'model_provider="openai"'])
                 env = {
                     k: v
                     for k, v in os.environ.items()
@@ -1019,7 +1284,7 @@ class _Connection:
                 env = {k: v for k, v in env.items()
                        if not k.upper().endswith(("_TOKEN", "_SECRET", "_PASSWORD", "_API_KEY"))}
                 env["CODEX_HOME"] = str(local or home)
-                if provider := active():
+                if provider:
                     provider.apply(args, env)
 
             # An update can finish between discovery and CreateProcess. Only
@@ -1038,13 +1303,15 @@ class _Connection:
             try:
                 p = spawn()
             except FileNotFoundError:
+                if self._shared:
+                    raise Rejected("Desktop transport unavailable")
                 updated = codex_executable()
                 if updated == exe:
                     raise
                 args[0] = exe = updated
                 p = spawn()
             self.proc = p
-            self.executable = exe
+            self.executable = None if self._shared else exe
             threading.Thread(target=self._read, args=(p,), daemon=True).start()
             try:
                 self.call(
@@ -1058,6 +1325,9 @@ class _Connection:
                 if local:
                     # Reusing the user's sign-in must not start unrelated hooks.
                     cfg = self.call("config/read", includeLayers=False)["config"]
+                    if self._shared and (cfg.get("features", {}).get("hooks") is not False
+                                         or cfg.get("notify") is not False):
+                        raise Rejected("Desktop hooks unavailable")
                     if (cfg.get("features") or {}).get("hooks") or cfg.get("notify"):
                         raise Rejected(tr(
                             "无法关闭本机 Codex 自动脚本。", "Could not disable local Codex hooks."
@@ -1068,7 +1338,7 @@ class _Connection:
 
     def _capabilities(self):
         caps = dict(experimentalApi=True)
-        if not self.shared_reader and getattr(self, "_approvals", None):
+        if not self._shared and not self.shared_reader and getattr(self, "_approvals", None):
             caps["requiredHumanApproval"] = True
         return caps
 
@@ -1108,6 +1378,17 @@ class _Connection:
             del self._history.process
 
     def call(self, method, **params):
+        if self._shared and method != "initialize":
+            if method == "config/read":
+                # The gateway exposes only the two hook-state booleans once,
+                # before the first standalone thread read.
+                if (settings.desktop() or self._shared_project is not None
+                        or set(params) != {"includeLayers"} or params["includeLayers"] is not False):
+                    raise Rejected("Desktop configuration unavailable")
+            elif params.get("threadId") != self._shared[0] or method not in (
+                    "thread/read", "thread/turns/list", "thread/queue/list",
+                    "thread/resume", "turn/start", "turn/steer"):
+                raise Rejected("Desktop RPC outside bound conversation")
         # Reserve the connection before another caller can rotate it.
         # Never hold either lock while waiting for a protocol response.
         with self.start_lock:
@@ -1141,6 +1422,10 @@ class _Connection:
             if not o:
                 raise Unknown(method + tr(" 回执未知", " response unknown."))
             if "error" in o:
+                if self._shared:
+                    # OtherWriter and Busy trigger queue/fork or steer retries
+                    # on the ordinary stdio path. Never replay on this path.
+                    raise Rejected(method + " rejected by desktop")
                 s = o["error"].get("message", "").lower()
                 if self.guest and (hint := guest_diagnostic(s)):
                     raise Rejected(method + " " + hint)
@@ -1168,7 +1453,15 @@ class _Connection:
                 ):
                     raise Busy(method)
                 raise Rejected(method + tr(" 被 Codex 拒绝", " rejected by Codex."))
-            return o["result"]
+            result = o["result"]
+            if self._shared and method == "turn/start":
+                turn = result.get("turn") if isinstance(result, dict) else None
+                tid = turn.get("id") if isinstance(turn, dict) else None
+                if (not isinstance(tid, str) or not tid.strip() or self.started not in (None, tid)
+                        or any(k in row and row[k] != params[k] for row in (result, turn)
+                               for k in ("threadId", "clientUserMessageId"))):
+                    raise Unknown("Unconfirmed desktop turn")
+            return result
         finally:
             with self.lock:
                 if self._watch_waiter is q:
@@ -1258,6 +1551,8 @@ class _Connection:
         return "local-" + key(str(p))
 
     def _scope(self, c):
+        if self._shared and self._shared != _shared_binding(self.root, c):
+            raise Rejected("Desktop conversation changed")
         if settings.desktop():
             # Project membership is checked by thread/read. A desktop
             # read-only connection may also inspect a verified guest history.
@@ -1283,6 +1578,12 @@ class _Connection:
         self._scope(c)
         m = session_member(m)
         cfg = {"model_reasoning_effort": m["effort"]} if m["effort"] else {}
+        if self._shared and not settings.desktop():
+            # Match the isolated CLI's local-session overrides on this
+            # conversation without changing global desktop preferences.
+            from provider_config import active
+            cfg.update({"model_provider": "banzi_api" if active() else "openai",
+                        "features.hooks": False, "notify": []})
         if self.guest:
             if c.get("uid") in (None, "owner") or not c.get("verifiedProfile"):
                 raise Rejected(tr("班友工作环境尚未核验", "Unverified teammate workspace."))
@@ -1354,6 +1655,36 @@ class _Connection:
         want = thread_permissions(c, self.guest)
         sandbox = r.get("sandbox") or {}
         roots = r.get("runtimeWorkspaceRoots") or []
+        if self._shared:
+            self._scope(c)
+            thread = r.get("thread") or {}
+            if (thread.get("id") != self._shared[0]
+                    or not same(thread.get("cwd"), c["cwd"]) or thread.get("archived")
+                    or thread.get("attachedToThreadId") or thread.get("parentThreadId") or thread.get("ephemeral")
+                    or thread.get("canAcceptDirectInput") is False):
+                raise Rejected("Unverified desktop conversation")
+            self._verify_shared_project(thread)
+            if isinstance(roots, list) and len(roots) == 2:
+                # Only Desktop's own visualizations/<date>/<thread> is a
+                # permissible second root. Pin the saved policy as well.
+                try:
+                    pv, rel = _codex_child(Path(roots[1].removeprefix("\\\\?\\")), "visualizations")
+                    session, _ = _codex_child(Path(thread["path"].removeprefix("\\\\?\\")), "sessions")
+                    if (not session.name.endswith(c["thread"] + ".jsonl") or not session.is_file()
+                            or not same(roots[0], c["cwd"]) or not pv.is_dir()
+                            or len(rel.parts) != 4 or rel.name != c["thread"]
+                            or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", rel.parent.as_posix())):
+                        raise ValueError()
+                    saved = latest_desktop_settings(session)
+                    expected = saved["runtime_workspace_roots"]
+                    if (len(expected) != 2 or not same(expected[0], c["cwd"]) or not same(expected[1], pv)
+                            or saved["model"] != r["model"] or not _workspace_matches(c, saved)):
+                        raise ValueError()
+                    roots = roots[:1]
+                    sandbox = dict(sandbox, writableRoots=[
+                        p for p in sandbox.get("writableRoots", []) if not same(p, pv)])
+                except (KeyError, TypeError, ValueError, AttributeError, OSError, RuntimeError) as exc:
+                    raise Rejected("Unverified desktop workspace") from exc
         if (
             (r.get("activePermissionProfile") or {}).get("id") != want["permissions"]
             or r.get("approvalPolicy") != want["approvalPolicy"]
@@ -1374,8 +1705,13 @@ class _Connection:
             t["id"] != c["thread"]
             or not same(t["cwd"], c["cwd"])
             or (settings.desktop() and t.get("projectId") != c["project"])
+            or (self._shared and (t.get("archived") or t.get("attachedToThreadId") or t.get("ephemeral")
+                                  or t.get("parentThreadId")
+                                  or t.get("canAcceptDirectInput") is False))
         ):
             raise Rejected(tr("原对话归属不符", "Conversation ownership mismatch."))
+        if self._shared:
+            self._verify_shared_project(t, reading=True)
         return t
 
     def update(self, m, c):
@@ -1388,6 +1724,10 @@ class _Connection:
         self.call("thread/name/set", threadId=c["thread"], name=m["name"])
 
     def resume(self, m, c, *, only_idle=False):
+        # Idle-only fresh and delegated sends may enter from an older
+        # host's unbound send_fresh. Archive readers are already connected.
+        if only_idle and not getattr(self._history, "process", None):
+            self._prepare_writer(m, c)
         tid = c["thread"]
         args = self.config(m, c)
         meta = self.read(c, False)
@@ -1421,6 +1761,8 @@ class _Connection:
                 thread = self.read(c)
                 self._require_idle(c, thread)
             except (Unknown, OSError) as error:
+                if self._shared:
+                    raise Rejected("Unable to verify desktop collaboration") from error
                 # Read checks may be retried. No turn/start has been issued yet.
                 raise Busy() from error
             turns = thread["turns"]
@@ -1515,6 +1857,10 @@ class _Connection:
             return turn_id, "插话"
 
     def send(self, m, c, payload, client_id):
+        # The dispatcher also reuses the turn decision with a transportless
+        # writer. Only native connections own a desktop/stdio transport.
+        if isinstance(self, _Connection):
+            self._prepare_writer(m, c)
         self.resume(m, c)
         opts = dict(input=payload, threadId=c["thread"], clientUserMessageId=client_id)
         previous = None
@@ -2608,13 +2954,31 @@ class Native:
                 raise HistoryUnverified()
             if any(t.get("willRetry") or (t.get("error") or {}).get("willRetry") for t in headers):
                 raise PreviousActionUnverified()
+            steer = history.get("steer")
+            delivered = history.get("confirmedTurns", ())
+            if steer is not None:
+                linked = next((t for t in headers if t["id"] == steer["target"]), None)
+                if not linked or not history.get("failedInput"):
+                    raise PreviousActionUnverified()
+                steer.update(number=len(headers) - headers.index(linked), actual=len(headers))
+                if linked is not last and (linked["status"] != "completed" or linked.get("error")
+                                           or linked["id"] not in delivered):
+                    steer["issue"] = "receipt"
+                    raise PreviousActionUnverified()
             if revision is None:
-                # Require a known last turn, a complete page with dated ends,
-                # and a second matching read before accepting this snapshot.
+                # Headers are newest first. Only a later, dated success with
+                # an independent delivery record can close an old interruption.
                 if (not turn_id or type(meta.get("updatedAt")) is not int
-                        or any(t.get("completedAt") is None for t in headers)
                         or self._turn_headers(api, tid, 1, single_unversioned=True) != result):
                     raise HistoryUnverified()
+            if revision is None or steer is not None:
+                settled = False
+                for row in headers:
+                    if row.get("completedAt") is None:
+                        if "completedAt" not in row or row["status"] != "interrupted" or not settled:
+                            raise HistoryUnverified()
+                    elif row["status"] == "completed" and not row.get("error") and row["id"] in delivered:
+                        settled = True
             if (meta.get("archived") or meta.get("attachedToThreadId") or meta.get("ephemeral")
                     or meta.get("canAcceptDirectInput") is False
                     or (settings.desktop() and not self.guest and not desktop_handoff_policy(c, meta, m))):
@@ -2637,6 +3001,10 @@ class Native:
                 turn = rows[0]
                 if failed_input:
                     if not _disconnected_input(turn, failed_input):
+                        if steer is not None and any(isinstance(i, dict) and i.get("type") in (
+                                "commandExecution", "mcpToolCall", "dynamicToolCall", "fileChange", "imageGeneration"
+                        ) for i in turn["items"]):
+                            steer["issue"] = "action"
                         raise PreviousActionUnverified()
                 elif (turn.get("willRetry") or not turn["items"]
                       or any(not isinstance(i, dict) or i.get("type") not in ("userMessage", "reasoning")
@@ -2644,12 +3012,25 @@ class Native:
                     raise PreviousActionUnverified()
                 detail = key(json.dumps(turn, sort_keys=True))
             policy = self._queue_proof(c, meta)
-            api._require_idle(c, meta, require_cursor=revision is None)
-            try:
-                path, stamp = _history_file(api, c, meta)
-            except (OSError, ValueError, KeyError, Rejected) as exc:
-                raise HistoryUnverified() from exc
-            if stamp != history["stamp"]:
+            def checked_file():
+                try:
+                    path, stamp = _history_file(api, c, meta)
+                except (OSError, ValueError, KeyError, Rejected) as exc:
+                    raise HistoryUnverified() from exc
+                if stamp != history["stamp"]:
+                    raise HistoryUnverified()
+                return path, stamp
+
+            if steer is not None:
+                original = checked_file()
+                try:
+                    if not _unique_queued_input(original[0], tid, turn_id, failed_input):
+                        raise PreviousActionUnverified()
+                except (OSError, ValueError, TypeError, AttributeError, RecursionError) as exc:
+                    raise HistoryUnverified() from exc
+            api._require_idle(c, meta, require_cursor=revision is None or steer is not None)
+            path, stamp = checked_file()
+            if steer is not None and original != (path, stamp):
                 raise HistoryUnverified()
             return (path, stamp, meta.get("projectId"), meta.get("updatedAt"), meta["status"]["type"],
                     policy, revision, key(json.dumps(headers, sort_keys=True)), detail)

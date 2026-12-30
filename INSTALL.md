@@ -1,8 +1,8 @@
 # 班子安装说明 · Install Banzi with Codex
 
-如果你正在用 Codex，把「帮我安装并打开班子 https://github.com/banzi-ai/banzi」发给它就可以了。下面是 Codex 执行安装时用的步骤。
+如果你正在用 Codex，把「帮我安装并打开班子 https://github.com/banzi-ai/banzi」发给它就可以了。装过的用户直接说「帮我更新班子」。以下步骤由 Codex 执行，无需逐项让用户操作。
 
-In Codex, send “Install and open Banzi for me from https://github.com/banzi-ai/banzi”. The steps below are for the agent doing the installation.
+In Codex, send “Install and open Banzi for me from https://github.com/banzi-ai/banzi”. Existing users can say “Update Banzi for me”. The agent performs these steps.
 
 ## 安装目标 · Target
 
@@ -12,24 +12,31 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.92](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.92) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.92.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.92/Banzi-Community-0.2.0-alpha.92.zip) |
-| SHA-256 | `2f1c9607ad21c4d2da0f96d2f588272734f6d177b6acf4af033a76753f4e472c` |
+| 发布版 · Release | [v0.2.0-alpha.101](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.101) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.101.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.101/Banzi-Community-0.2.0-alpha.101.zip) |
+| SHA-256 | `2eadca04d7a326963f5148db59639244f6447c3bb1964262f0072df517ae6b2c` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
 
 ## 中文
 
-1. **先检查是否装过。** 按下方方法检查本机网页。只要求安装或打开时，优先打开已运行的班子或使用原启动入口。不要另起重复服务、覆盖旧目录或结束占用端口的其他进程。用户要求升级旧独立版时，按下面的「一次性升级」操作。
+1. **先检查是否装过。** 按下方方法检查本机网页。只要求安装或打开时，优先打开已运行的班子或使用原启动入口。不要另起重复服务、覆盖旧目录或结束占用端口的其他进程。用户要求更新时先核对现有更新器，无法自动更新的旧独立版才按「一次性升级」操作。
 2. **准备程序。** 新装时下载上表的 ZIP 并核对 SHA-256。校验失败就停止。解压到用户有写入权限的独立空目录，进入包含 `launch.py` 的文件夹。保留这个目录供下次启动。不要把真实工作区、密钥或数据库复制进去。
 3. **补齐环境。** 检查 Python 3.12 或 3.13、Node.js 22 或更高版本、npm、支持 app-server 的 Codex 和 `ego-browser`。优先复用已安装的版本。缺项时通过系统包管理器或官方安装包补齐，保留其他项目的环境。缺少 Ego 时使用 [Ego 官方下载页](https://lite.ego.app/download)。需要本人操作时说明当前一步，完成后重新检测并继续。首次安装前 `launch.py check` 可能只缺飞书 SDK 和二维码组件，继续执行 setup 即可自动安装。
-4. **按下方命令启动。** 选择对应系统的一条命令，保持服务进程运行。沿用可用的本机 Codex 登录或 API。只有需要单独登录时，才让用户按 Codex 提示操作，无需指定 Ego 浏览器。系统授权、Ego 初始化和网页六位数字核对由用户本人完成。六位数字只用于确认本机网页访问。不要代为确认或复制登录凭据。
-5. **验收再交付。** 按下方方法检查服务，确认成功后打开本机网页，告诉用户下次如何启动。若只到登录页，说明还需要本人登录。安装过程无需代发消息、创建额外成员或绑定飞书。
+4. **按下方命令启动。** 选择对应系统的一条命令，保持服务进程运行。班子自动沿用本机 Codex 的 ChatGPT 登录或兼容的 API。若两者都不可用，请用户在本机 Codex 中完成配置后再继续，无需为班子另外登录。系统授权、Ego 初始化和网页六位数字核对由用户本人完成。六位数字只用于确认本机网页访问。不要代为确认或复制登录凭据。
+5. **验收再交付。** 按下方方法检查服务，确认成功后打开本机网页，告诉用户下次如何启动。如果还在等待网页六位数字核对，请说明当前状态。安装过程无需代发消息、创建额外成员或绑定飞书。
+
+### 安装与更新都要核对共享连接
+
+- 支持 Windows x64、Python 3.12 或 3.13、完整的商店版 ChatGPT 和运行中的 Codex 沙箱服务。安装与更新都会核对本机 Codex 的 ChatGPT 登录或兼容的 API，并自动为班长本人准备共享连接。首次使用会从 PyPI 下载经过摘要校验的依赖，安装到当前用户的私有目录 `%LOCALAPPDATA%\BanziCommunityShared`，不改全局 Python。不要另行启动执行服务、改全局环境或手动复制凭据。
+- 看到「共享执行服务已连接」才报告连接成功。「共享入口已就绪」表示等待原窗口完全退出。保持班子运行，用户自然退出 ChatGPT 且班子空闲时会打开一次。不要为验证强退窗口或抢占任务。若已在使用，保持原实例。用户授权并提供测试消息时，再验证双向插话。
+- 以后可通过桌面的「ChatGPT（班子共享）」进入。任务栏固定由用户自行确认，原商店固定项不会被替换。若当前版本不兼容或共享准备失败，保留原服务，核对 Windows 应用、Python、依赖网络、同名快捷方式及启动环境。班友和群聊仍在各自的隔离会话工作。不要为接入共享服务切换账号或重建历史。
+- 旧用户说「帮我更新班子」时，核对原安装、版本和更新设置。优先用已有更新器并等它确认生效。没有可用的更新器时，按下节操作。若已是目标版本，检查当前连接和保留情况即可。不要为了接入而覆盖已有数据。
 
 ### 独立版一次性升级
 
-已经安装的用户可以直接对 Codex 说「请按 https://github.com/banzi-ai/banzi/blob/main/INSTALL.md 的一次性升级步骤，把我现有的班子升级到最新版，保留团队、技能和飞书绑定，并核对运行版本。」
+已安装用户只需说「帮我更新班子」。
 
 从 alpha.68 升级时请用下面的步骤。旧启动器会检查新版已移除的工具文件，无法自动安装本版。更早的独立版如果无法自动更新，也可以按下面的步骤升级。升级后请使用新目录的启动文件，包括原先设置了开机启动的快捷方式。
 
@@ -51,15 +58,23 @@ Install the standalone web app for the current user, start it and open it in the
 
 ## English
 
-1. **Check for an existing installation.** Probe the local app as described below. For an install or open request, open a running instance or reuse the existing launcher. Avoid duplicate services and keep existing folders intact. Leave unrelated processes alone. For an explicit upgrade request, follow the one-time upgrade steps below.
+1. **Check for an existing installation.** Probe the local app as described below. For an install or open request, open a running instance or reuse the existing launcher. Avoid duplicate services and keep existing folders intact. Leave unrelated processes alone. For updates, check the existing updater first. Use the one-time upgrade procedure for older standalone installations that cannot update automatically.
 2. **Get the app.** For a new installation, download the ZIP linked above and verify its SHA-256 before extraction. Stop on a mismatch. Extract into a new, empty folder writable by the user. Work in the folder containing `launch.py` and keep it for future launches. Keep workspaces, databases and credentials out of the code folder.
 3. **Prepare dependencies.** Check for Python 3.12 or 3.13, Node.js 22 or newer, npm, Codex with app-server and `ego-browser`. Reuse compatible versions. Install missing tools from the system package manager or official installers without replacing another project's setup. Get Ego from its [official download page](https://lite.ego.app/download). Recheck after any required interaction. If the initial `launch.py check` only reports missing Feishu SDK or QR packages, continue with setup. It installs those dependencies automatically.
-4. **Start the service.** Run the appropriate command below and keep the service running. Reuse local Codex sign-in or API access when available. Ask the user to follow Codex prompts only if a separate sign-in is needed. Codex sign-in does not require Ego. Let the user handle system permissions, Ego onboarding and the six-digit check, which only confirms access to the local web app. Never copy credentials or approve an identity prompt on the user's behalf.
-5. **Verify and open.** Check the service as described below, open the local app and tell the user how to launch it again. If sign-in is pending, say so. Installation does not require sending a message, hiring extra agents or connecting Feishu.
+4. **Start the service.** Run the appropriate command below and keep the service running. Banzi automatically uses the ChatGPT sign-in or compatible API configuration from local Codex. If neither is available, have the user configure local Codex before continuing. No additional Banzi sign-in is needed. Let the user handle system permissions, Ego onboarding and the six-digit check for local browser access. Never copy credentials or approve an identity prompt on the user's behalf.
+5. **Verify and open.** Check the service as described below, open the local app and tell the user how to launch it again. If the six-digit browser check is pending, say so. Installation does not require sending a message, hiring extra agents or connecting Feishu.
+
+### Verify shared execution on setup and update
+
+On x64 Windows with Python 3.12 or 3.13, a compatible Store ChatGPT installation and the running Codex sandbox service, both setup and updates verify the local Codex ChatGPT sign-in or compatible API configuration and prepare the owner's shared connection. Banzi installs hash-checked wheels from PyPI into the private `%LOCALAPPDATA%\BanziCommunityShared` folder. Leave the global Python environment, existing shortcuts, credentials and taskbar alone.
+
+Report a connection only after it succeeds. The launcher may still be waiting for the existing desktop to exit naturally and Banzi to become idle. Leave work running. The first switch opens ChatGPT once. For later starts use **ChatGPT（班子共享）**. Pinning is optional and up to the user. Teammates and groups keep isolated sessions. If setup fails, preserve existing services and check the Windows app, Python, dependency downloads, shortcut conflicts and launch environment. Never copy credentials, switch accounts or recreate chats to enable sharing.
+
+For updates, inspect the original installation and prefer its own updater. Wait for version confirmation. If no compatible updater exists, follow the steps below. If already current, verify the connection and preserved data.
 
 ### One-time upgrade for standalone installations
 
-Ask Codex to “Follow the one-time upgrade steps in https://github.com/banzi-ai/banzi/blob/main/INSTALL.md to update my existing Banzi installation. Keep my team, skills and Feishu connections, then verify the running version.”
+Ask Codex to “Update Banzi for me”.
 
 Use the steps below when upgrading from alpha.68. Its launcher requires tools removed from this release, so it cannot install this version automatically. These steps also work for earlier standalone versions that cannot update automatically. Use the new launcher going forward, including for any existing startup shortcuts.
 
@@ -85,13 +100,13 @@ If the new version fails startup checks, Banzi rolls back automatically. Once it
 
 Launch a separate, long-running process in the extracted folder. A healthy server keeps running. For English, replace `zh` with `en`.
 
-- **全新安装。** 首次 `setup` 优先沿用本机 Codex 的 ChatGPT 登录，也会识别兼容的 API 配置。用户明确要单独登录时追加 `--auth login`，指定使用 API 时追加 `--auth api`。已有独立安装和原桌面安装保留原登录和会话，不自动迁移。
-- **沿用本机登录。** 班子固定使用原 `CODEX_HOME` 目录，跟随其中当前登录的账号，共用配置和额度。请勿擅自更换目录或账号。若已退出，请用户在原来的本机 Codex 中恢复登录，再启动班子。班子单独保存工作文件，新会话可能出现在 Codex 里。本机 Codex 目录里的原生会话历史不在班子备份中。
-- **使用 API。** 从配置了密钥的同一终端启动，不要让用户把密钥发到聊天或贴入命令。自定义网关需支持 Responses 接口。网页启动只说明服务可用，第一条对话可验证模型和额度。不要自动发送付费测试消息。
+- **启动方式。** 新装和更新默认自动识别本机 Codex 配置。只有用户指定时才追加参数。保留的 `--auth login` 只选用本机 Codex 已登录的 ChatGPT，`--auth api` 只选用本机 API。原来为班子单独登录的流程已停用，保留旧数据。无法核实对应配置时请在原本机 Codex 中处理，不跨账号接续。
+- **会话位置。** 新装使用本机 Codex 会话目录（`CODEX_HOME`，默认 `~/.codex`），班子单独保存工作文件。升级旧 API 安装时，如果历史在 `BanziCommunity/.codex-community`，共享窗口会从原处加载。普通桌面的历史留在原目录，不复制、不合并。班子备份不含本机 Codex 目录内的原生历史。核对原团队、会话与飞书绑定时不要为测试另建对话。
+- **使用 API。** 自定义网关须支持流式 Responses。临时密钥变量只传给继承该环境的进程，请从已配置变量的终端启动班子。若桌面快捷方式读不到变量，回到原终端启动，勿把密钥写进快捷方式、命令参数、聊天或日志。班子不将 API 密钥明文写入磁盘。网页启动不能证明模型和额度可用，不要自动发送付费测试消息。
 
-- **New installation.** The first `setup` prefers an existing ChatGPT sign-in in local Codex and also recognizes compatible API settings. Append `--auth login` for a separate sign-in or `--auth api` for API access only when the user chooses that mode. Existing standalone and desktop installations keep their sign-ins and chats without automatic migration.
-- **Local sign-in.** Banzi stays with the original `CODEX_HOME` directory and uses its current account, settings and quota. Do not change directories or accounts on the user's behalf. If signed out, have the user sign back in through the original local Codex installation and restart Banzi. Work files stay separate. New chats can appear in Codex. Banzi backups exclude native history in the local Codex directory.
-- **API access.** Start from the same terminal if keys are supplied by environment variables. Never ask for keys in chat or command arguments. Custom gateways must support Responses. The local page confirms startup. The first chat tests model access, so avoid automated billable requests.
+- **Startup.** On setup and update, let Banzi detect the local Codex configuration. Use flags only when requested. The legacy `--auth login` flag selects only an existing ChatGPT sign-in in local Codex. `--auth api` selects only the local API configuration. Separate Banzi sign-in has been retired. Preserve older data. Resolve missing access in the original local Codex environment without switching accounts.
+- **History.** New installations use the local Codex session directory (`CODEX_HOME`, default `~/.codex`). Work files stay separate. When an older API installation has chats under `BanziCommunity/.codex-community`, the shared desktop continues loading them there. Ordinary desktop history stays in place. Do not copy or merge histories. Banzi backups exclude native chat history in the local Codex directory. Check the original team, chats and Feishu bindings without creating a test conversation.
+- **API access.** Custom gateways must support streaming Responses. Temporary key variables reach only processes that inherit that launch environment. Start Banzi in the configured terminal. If a desktop shortcut cannot read a variable, use the original terminal. Keep keys out of shortcuts, command arguments, chat and logs. Banzi does not write plaintext API keys to disk. A working web page does not verify the model or billing access. Avoid automatic billable test messages.
 
 **Windows** · 如果需要，把 `python` 换成已核实的解释器路径。Use the verified Python executable if needed.
 
@@ -121,6 +136,6 @@ Content-Length: 2
 {}
 ```
 
-本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.92`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.101`，`demo` 和 `desktop` 均为 `false`。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.92`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.101`, and both `demo` and `desktop` set to `false`. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

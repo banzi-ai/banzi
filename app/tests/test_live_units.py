@@ -158,7 +158,12 @@ class ServiceTests(unittest.TestCase):
         original = self.units.current
         for name, extra in [("team.py", b"\nclass Store: pass\n"), ("feishu.cjs", b"\n// SDK"),
                             ("guides/ego.md", b"\nchanged"), ("template.md", b"\nchanged"),
-                            ("native.py", b"\nraise AssertionError()")]:
+                             ("native.py", b"\nraise AssertionError()"),
+                             ("shared_desktop.py", b"\n# new launcher"),
+                             ("shared_gateway.py", b"\n# new gateway"),
+                             ("shared_install.py", b"\n# new installer"),
+                             ("shared_scope.py", b"\n# new binding scope"),
+                             ("shared_transport.py", b"\n# new transport")]:
             with self.subTest(name):
                 f = self.next / name
                 old = f.read_bytes()
@@ -181,6 +186,9 @@ class ServiceTests(unittest.TestCase):
             ("bridge.py", "access(self, b)"),
             ("messages.py", "_pump_thread(self, cid, tid)"),
             ("native.py", "_start_turn(self, m, opts, *, prior=None)"),
+            ("native.py", "_prepare_writer(self, m, c)"),
+            ("native.py", "_can_share(self)"),
+            ("native.py", "_verify_shared_project(self, thread, *, reading=False)"),
         ]:
             with self.subTest(signature):
                 path = self.next / name

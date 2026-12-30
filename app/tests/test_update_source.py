@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -311,3 +312,15 @@ class UpdateSourceTests(unittest.TestCase):
             files = package()
             files["package-lock.json"] = files["package-lock.json"].replace(old, bad)
             self.reject_bundle(files)
+
+    def test_shared_runtime_is_complete_in_installs_and_updates(self):
+        release = runpy.run_path(str(Path(__file__).resolve().parents[2] / "tools" / "release.py"))
+        runtime = {"shared_" + n + ".py" for n in ("desktop", "gateway", "install", "scope", "transport")}
+        self.assertTrue(runtime <= set(release["APP_FILES"]))
+        self.assertTrue(runtime <= source._REQUIRED)
+        for name in runtime:
+            with self.subTest(name=name):
+                files = package()
+                del files[name]
+                self.reject_bundle(files)
+                self.reject_bundle({**files, name: ""})
