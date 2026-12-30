@@ -11,32 +11,47 @@ from urllib.parse import urlsplit
 
 # ruff: noqa: E402
 # Wheel files live inside a private, versioned installation. Never add them to the user's Python.
-_DEPS = Path(__file__).resolve().parent / "deps"
-if _DEPS.is_dir():
+HERE = Path(__file__).resolve().parent
+_DEPS = HERE / "deps"
+if sys.platform == "win32" and _DEPS.is_dir():
     _DLLS = os.add_dll_directory(str(_DEPS / "pywin32_system32"))
     sys.path[:0] = [str(_DEPS), str(_DEPS / "win32"), str(_DEPS / "win32" / "lib")]
+if sys.platform == "darwin" and __name__ == "__main__":
+    sys.path.insert(0, str(HERE))
+    from mac_dependencies import activate
+
+    if not activate():
+        sys.exit(3)
 
 import psutil
-import win32crypt
 from websockets.sync.client import connect
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+if sys.path[:1] != [str(HERE)]:
+    sys.path.insert(0, str(HERE))
 from shared_gateway import LOCAL, QUIET, pid_for_flow, require
 
 
 def open_worker():
     require(sys.flags.isolated and sys.dont_write_bytecode and sys.flags.utf8_mode)
-    require(HERE == Path(os.environ["LOCALAPPDATA"]) / "BanziCommunityShared" / "current")
     require(
         len(sys.argv) == 3
         and sys.argv[1] == "--thread"
         and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", sys.argv[2])
     )
-    path = HERE / "active.dpapi"
-    require(path.resolve(strict=True) == path and path.stat().st_size < 16384)
-    state = json.loads(win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 1)[1])
-    require(state["v"] == 1 and state["base"] == str(HERE))
+    if sys.platform == "darwin":
+        from shared_mac_route import endpoint
+
+        state = endpoint()
+        executable = Path(state["program"]["actual"])
+    else:
+        import win32crypt
+
+        require(HERE == Path(os.environ["LOCALAPPDATA"]) / "BanziCommunityShared" / "current")
+        path = HERE / "active.dpapi"
+        require(path.resolve(strict=True) == path and path.stat().st_size < 16384)
+        state = json.loads(win32crypt.CryptUnprotectData(path.read_bytes(), None, None, None, 1)[1])
+        require(state["v"] == 1 and state["base"] == str(HERE))
+        executable = Path(sys.executable).with_name("pythonw.exe")
     url = urlsplit(state["url"])
     require(
         url.scheme == "ws"
@@ -48,18 +63,23 @@ def open_worker():
     )
     pid, birth = state["gateway"]
     server = psutil.Process(pid)
+    running = Path(server.exe())
+    if sys.platform == "darwin":
+        running = running.resolve(strict=True)
     require(
         server.create_time() == birth
         and server.username() == psutil.Process().username()
-        and Path(server.exe()) == Path(sys.executable).with_name("pythonw.exe")
+        and running == executable
     )
     with socket.create_connection((LOCAL, url.port), timeout=4) as sock:
-        require(pid_for_flow(sock.getpeername(), sock.getsockname()) == pid and server.is_running())
+        owner = {"pid": pid, "opening": True} if sys.platform == "darwin" else {}
+        require(pid_for_flow(sock.getpeername(), sock.getsockname(), **owner) == pid and server.is_running())
         # A supplied socket retains its connect timeout after the handshake.
         sock.settimeout(None)
         return connect(
             state["url"],
             sock=sock.dup(),
+            additional_headers={"X-Banzi-Process": str(os.getpid())} if sys.platform == "darwin" else None,
             proxy=None,
             compression=None,
             open_timeout=4,

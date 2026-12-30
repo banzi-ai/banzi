@@ -161,6 +161,9 @@ class ServiceTests(unittest.TestCase):
                              ("native.py", b"\nraise AssertionError()"),
                              ("shared_desktop.py", b"\n# new launcher"),
                              ("shared_gateway.py", b"\n# new gateway"),
+                             ("shared_macos.py", b"\n# new Mac launcher"),
+                             ("shared_mac_route.py", b"\n# new Mac endpoint"),
+                             ("mac_dependencies.py", b"\n# new desktop dependencies"),
                              ("shared_install.py", b"\n# new installer"),
                              ("shared_scope.py", b"\n# new binding scope"),
                              ("shared_transport.py", b"\n# new transport")]:

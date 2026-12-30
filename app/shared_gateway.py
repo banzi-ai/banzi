@@ -9,7 +9,11 @@ from pathlib import Path
 import re
 import secrets
 import socket
+import subprocess
+import sys
 import threading
+import time
+import unicodedata
 import uuid
 
 import psutil
@@ -18,6 +22,8 @@ from websockets.sync.server import serve
 from websockets.protocol import State
 
 LOCAL = "127.0.0.1"
+DARWIN = sys.platform == "darwin"
+MAC_REQUIREMENT = 'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"'
 QUIET = logging.Logger("owner-gateway.private", logging.CRITICAL + 1)
 QUIET.addHandler(logging.NullHandler())
 QUIET.propagate = False
@@ -29,12 +35,51 @@ def require(ok):
 
 
 def same_path(a, b):
+    if DARWIN:
+        a, b = str(a), str(b)
+        return a == b or (
+            unicodedata.normalize("NFC", a) == unicodedata.normalize("NFC", b)
+            and os.path.samefile(a, b)
+        )
     return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
-def pid_for_flow(local, remote):
+def _mac_flow(local, remote, candidates, *, opening=False):
+    # The global TCP table requires elevated privileges on macOS. Query only
+    # the exact launched peer(s) associated with this authenticated endpoint.
+    require(local[0] == remote[0] == LOCAL)
+    rows = []
+    for proc in candidates:
+        try:
+            if proc.uids().effective != os.geteuid():
+                continue
+            # connect() may return before the server has accepted this socket.
+            # Wait only on a fresh outbound socket and the same known PID.
+            # Incoming identity checks and revalidation never retry.
+            for attempt in range(4 if opening else 1):
+                if attempt:
+                    time.sleep(0.02)
+                if any(row.status == psutil.CONN_ESTABLISHED
+                       and tuple(row.laddr) == tuple(local) and tuple(row.raddr) == tuple(remote)
+                       for row in proc.net_connections(kind="tcp4")):
+                    require(proc.is_running() and proc.uids().effective == os.geteuid())
+                    rows.append(proc.pid)
+                    # During the WebSocket handshake the transport temporarily
+                    # owns both sock and sock.dup(). Darwin may return one row
+                    # per fd. Count distinct owners, not duplicated handles.
+                    break
+        except psutil.NoSuchProcess:
+            continue
+    require(len(rows) == 1 and rows[0] > 0)
+    return rows[0]
+
+
+def pid_for_flow(local, remote, *, pid=None, opening=False):
     """Resolve the owner of the established reverse TCP tuple, not the listening port."""
     require(local[0] == remote[0] == LOCAL)
+    if DARWIN:
+        require(type(pid) is int and pid > 0)
+        return _mac_flow(local, remote, (psutil.Process(pid),), opening=opening)
     rows = [
         r.pid
         for r in psutil.net_connections(kind="tcp4")
@@ -53,17 +98,63 @@ class Identities:
             len(self.argv) == 6
             and self.argv[1:5] == ["-I", "-B", "-X", "utf8"]
             and Path(self.argv[0]).is_absolute()
-            and Path(self.argv[0]).name.lower() == "python.exe"
             and Path(self.argv[-1]).is_absolute()
-            and Path(self.argv[-1]).name.lower() == "transport.py"
         )
-        self.user = psutil.Process().username()
+        current = psutil.Process()
+        self.user = current.username()
+        self.interpreter = self.argv[0]
+        if DARWIN:
+            require(
+                self.main.is_absolute() and self.cli.is_absolute()
+                and self.main.parent.name == "MacOS" and self.main.parent.parent.name == "Contents"
+                and self.main.parents[2].suffix == ".app"
+                and same_path(self.argv[0], sys.executable)
+                and same_path(self.argv[-1], Path(__file__).resolve().with_name("shared_transport.py"))
+            )
+            # A framework Python may exec Python.app inside the framework. Pin
+            # its actual kernel image independently of the venv launcher path.
+            self.interpreter = current.exe()
+            require(Path(self.interpreter).is_absolute())
+            self.helpers = {
+                self.main.parents[1] / "Frameworks" / (name + ".app") / "Contents" / "MacOS" / name
+                for name in ("Codex Helper", "ChatGPT Helper")
+            }
+        else:
+            require(
+                Path(self.argv[0]).name.lower() == "python.exe"
+                and Path(self.argv[-1]).name.lower() == "transport.py"
+            )
         self.desktop = self.backend = None
         self.started = threading.Event()
 
     def server(self, pid):
         p = self.backend
         return bool(p and p.pid == pid and p.poll() is None and same_path(psutil.Process(pid).exe(), self.cli))
+
+    def desktop_peer(self, local, remote):
+        require(DARWIN and self.started.wait(3) and self.desktop and self.desktop.poll() is None)
+        root = psutil.Process(self.desktop.pid)
+        candidates = [root]
+        for child in root.children(recursive=True):
+            try:
+                if child.username() == self.user and Path(child.exe()) in self.helpers:
+                    candidates.append(child)
+            except psutil.NoSuchProcess:
+                continue
+        return _mac_flow(local, remote, candidates)
+
+    def _signed_helper(self, exe):
+        path = Path(exe)
+        if path not in self.helpers or path.resolve(strict=True) != path:
+            return False
+        return subprocess.run(
+            ["/usr/bin/codesign", "--verify", "--strict", "-R=" + MAC_REQUIREMENT, str(path)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+            check=False,
+        ).returncode == 0
 
     def original_desktop(self, pid):
         if not self.started.wait(3):
@@ -73,10 +164,17 @@ class Identities:
             return False
         p = psutil.Process(pid)
         for _ in range(20):
-            if not p.is_running() or not same_path(p.exe(), self.main):
+            if not p.is_running():
+                return False
+            if DARWIN and p.username() != self.user:
                 return False
             if p.pid == root.pid:
-                return root.poll() is None
+                return same_path(p.exe(), self.main) and root.poll() is None
+            if DARWIN:
+                if not self._signed_helper(p.exe()):
+                    return False
+            elif not same_path(p.exe(), self.main):
+                return False
             parent = p.parent()
             if not parent or parent.create_time() > p.create_time():
                 return False
@@ -86,12 +184,12 @@ class Identities:
     def worker(self, pid):
         """The verified executable and command line, not a client frame, select the thread."""
         p = psutil.Process(pid)
-        if not same_path(p.exe(), self.argv[0]) or p.username() != self.user:
+        if not same_path(p.exe(), self.interpreter) or p.username() != self.user:
             return None
         cmd = p.cmdline()
         if (
             len(cmd) == len(self.argv) + 2
-            and same_path(cmd[0], self.argv[0])
+            and (same_path(cmd[0], self.argv[0]) or (DARWIN and same_path(cmd[0], self.interpreter)))
             and cmd[1:5] == self.argv[1:5]
             and same_path(cmd[5], self.argv[5])
             and cmd[6] == "--thread"
@@ -105,9 +203,10 @@ class Identities:
 class Access:
     """Two distinct ports. A desktop path is consumed by exactly one trusted handshake."""
 
-    def __init__(self, verify, *, once):
+    def __init__(self, verify, *, once, desktop_peer=None):
         self.path = "/" + secrets.token_hex(32)
         self.verify = verify
+        self.desktop_peer = desktop_peer
         self.once = once
         self.lock = threading.Lock()
         self.used = False
@@ -117,10 +216,19 @@ class Access:
             require("Origin" not in req.headers and hmac.compare_digest(req.path, self.path))
             local, remote = conn.local_address, conn.remote_address
             require(local[0] == LOCAL and remote[0] == LOCAL and req.headers["Host"] == f"{LOCAL}:{local[1]}")
-            pid = pid_for_flow(remote, local)
+            if DARWIN and self.once:
+                pid = self.desktop_peer(remote, local)
+            elif DARWIN:
+                # Untrusted hint only. Both the reverse tuple and the worker
+                # executable, uid, argv and binding must independently match.
+                hint = req.headers["X-Banzi-Process"]
+                require(re.fullmatch(r"[1-9][0-9]{0,9}", hint))
+                pid = pid_for_flow(remote, local, pid=int(hint))
+            else:
+                pid = pid_for_flow(remote, local)
             identity = self.verify(pid)
             require(identity)
-            require(pid == pid_for_flow(remote, local))
+            require(pid == pid_for_flow(remote, local, pid=pid))
             with self.lock:
                 require(not (self.once and self.used))
                 self.used = True
@@ -151,9 +259,14 @@ def _uuid(v):
 
 
 def _native_path(value):
-    require(isinstance(value, str))
-    path = Path(value.removeprefix("\\\\?\\"))
+    require(isinstance(value, str) and "\x00" not in value)
+    path = Path(value if DARWIN else value.removeprefix("\\\\?\\"))
     require(path.is_absolute() and ".." not in path.parts)
+    if DARWIN:
+        require(not value.startswith(("//", "\\\\?\\")))
+        normalized = unicodedata.normalize("NFC", str(path))
+        require(same_path(path, normalized))
+        return Path(normalized)
     return path
 
 
@@ -607,6 +720,7 @@ class Gateway:
         s = dict(self.scope(tid))
         require(
             s.get("thread") == tid
+            and (not DARWIN or (s.get("kind") == "dialog" and s.get("standalone") is True))
             and all(isinstance(s.get(k), str) and s[k].strip() for k in ("cwd", "member", "project"))
             and Path(s["cwd"]).name == s["member"]
             and s.get("uid", "owner") == "owner"
@@ -625,7 +739,8 @@ class Gateway:
 
     def upstream(self):
         with socket.create_connection((LOCAL, self.port), timeout=3) as s:
-            require(self.ids.server(pid_for_flow(s.getpeername(), s.getsockname())))
+            pid = self.ids.backend.pid if DARWIN else None
+            require(self.ids.server(pid_for_flow(s.getpeername(), s.getsockname(), pid=pid, opening=DARWIN)))
             # websockets 15 leaves a supplied socket's timeout intact. A duplicate
             # inherits it, so the receiver used to fail after 3 s of normal silence.
             # Keep bounded connect/handshake and WebSocket ping/pong deadlines.
@@ -672,7 +787,11 @@ class Gateway:
 
     def start(self, desktop):
         require(desktop not in self.urls and not self.retiring.is_set())
-        access = Access(self.ids.original_desktop if desktop else self._worker_peer, once=desktop)
+        access = Access(
+            self.ids.original_desktop if desktop else self._worker_peer,
+            once=desktop,
+            desktop_peer=self.ids.desktop_peer if DARWIN and desktop else None,
+        )
         server = serve(
             lambda s: self.link(s, desktop),
             LOCAL,

@@ -92,16 +92,19 @@ class _MacUserCodec:
     _SERVICE = "Banzi Community"
     _FORMAT = b"banzi-mac-v1\x00"
 
-    def __init__(self, root):
+    def __init__(self, root, *, create=True):
         from cryptography.exceptions import InvalidTag
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
         self._invalid_tag = InvalidTag
         chain = _keychain()
         marker = Path(root) / "keychain.id"
-        if marker.exists():
+        # A gateway is a reader of an existing installation. It must never
+        # provision a new Keychain entry, even if the marker just disappeared.
+        if create is not True or marker.exists():
             # This public identifier must travel with the DB during backups.
-            if marker.is_symlink() or not marker.is_file():
+            if (marker.is_symlink() or not marker.is_file()
+                    or marker.stat().st_nlink != 1 or marker.stat().st_size != 32):
                 raise OSError("Unexpected key ID file")
             account = marker.read_text("ascii")
             if not re.fullmatch("[a-f0-9]{32}", account):
@@ -143,14 +146,14 @@ class _MacUserCodec:
             raise ValueError("Cannot authenticate protected record") from None
 
 
-def UserCodec(root):
-    """Construct an OS-backed codec or stop before any sensitive write."""
+def UserCodec(root, *, create=True):
+    """Open the OS-backed codec. Use create=False for existing stores only."""
     english = language() == "en"
     if sys.platform == "win32":
         return _WindowsUserCodec()
     if sys.platform == "darwin":
         try:
-            return _MacUserCodec(root)
+            return _MacUserCodec(root, create=create)
         except Exception:
             raise OSError(
                 "Check the macOS Keychain, keychain.id and Python dependencies."

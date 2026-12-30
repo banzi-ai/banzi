@@ -35,15 +35,14 @@ def new_id():
     return str(uuid.uuid4())
 
 
-@unittest.skipUnless(os.name == "nt", "Windows desktop")
-class SharedWriter(unittest.TestCase):
+class _WriterFixture:
     def setUp(self):
         self.ctx = ExitStack()
         self.addCleanup(self.ctx.close)
         # Windows may return an 8.3 alias for TEMP. Fixtures must use the same
         # canonical root as launch.prepare and the live binding checks.
         root = Path(self.ctx.enter_context(tempfile.TemporaryDirectory())).resolve(strict=True)
-        self.ctx.enter_context(patch.dict(os.environ, LOCALAPPDATA=str(root), USERPROFILE=str(root)))
+        self.ctx.enter_context(patch.dict(os.environ, HOME=str(root), LOCALAPPDATA=str(root), USERPROFILE=str(root)))
         self.root = root
         self.host = h = load(HOST)
         self.n = n = load(HOST)
@@ -153,6 +152,27 @@ class SharedWriter(unittest.TestCase):
         self.c["project"] = "local-" + self.n.key(str(Path(self.cwd).parent))
         self.meta_extra.update(projectId=project)
 
+    def visualizations(self, codex):
+        pv = codex / "visualizations" / "2026" / "01" / "02" / self.tid
+        pv.mkdir(parents=True)
+        session = codex / "sessions" / ("rollout-" + self.tid + ".jsonl")
+        session.parent.mkdir()
+        roots = [self.cwd, str(pv)]
+        saved = dict(model="mock", cwd=self.cwd, runtime_workspace_roots=roots,
+                     permission_profile=dict(network="restricted", file_system=dict(type="restricted",
+                         entries=[dict(access="write", path=dict(type="path", path=p)) for p in roots])),
+                     approval_policy="on-request", approvals_reviewer="auto_review",
+                     active_permission_profile=dict(id=":workspace"))
+        session.write_text(json.dumps(dict(type="event_msg",
+                           payload=dict(type="thread_settings_applied", thread_settings=saved))), "utf8")
+        self.meta_extra.update(path=str(session))
+        self.resume_extra.update(runtimeWorkspaceRoots=roots,
+                                 sandbox=dict(type="workspaceWrite", networkAccess=False, writableRoots=roots))
+        return session
+
+
+@unittest.skipUnless(os.name == "nt", "Windows desktop")
+class SharedWriter(_WriterFixture, unittest.TestCase):
     def test_community_gateway_exchange(self):
         try:
             from shared_gateway import Worker
@@ -405,22 +425,7 @@ class SharedWriter(unittest.TestCase):
         self.assertNotIn("turn/start", self.calls)
 
     def test_visualizations(self):
-        codex = self.root / ".codex"
-        pv = codex / "visualizations" / "2026" / "01" / "02" / self.tid
-        pv.mkdir(parents=True)
-        session = codex / "sessions" / ("rollout-" + self.tid + ".jsonl")
-        session.parent.mkdir()
-        roots = [self.cwd, str(pv)]
-        saved = dict(model="mock", cwd=self.cwd, runtime_workspace_roots=roots,
-                     permission_profile=dict(network="restricted", file_system=dict(type="restricted",
-                         entries=[dict(access="write", path=dict(type="path", path=p)) for p in roots])),
-                     approval_policy="on-request", approvals_reviewer="auto_review",
-                     active_permission_profile=dict(id=":workspace"))
-        session.write_text(json.dumps(dict(type="event_msg",
-                           payload=dict(type="thread_settings_applied", thread_settings=saved))), "utf8")
-        self.meta_extra.update(path=str(session))
-        self.resume_extra.update(runtimeWorkspaceRoots=roots,
-                                 sandbox=dict(type="workspaceWrite", networkAccess=False, writableRoots=roots))
+        session = self.visualizations(self.root / ".codex")
         self.assertEqual(self.send()[1], "已提交")
         w = self.api.writers[self.tid]
         session.write_text("{}", "utf8")
@@ -480,6 +485,228 @@ class SharedWriter(unittest.TestCase):
         os.link(script, self.root / "second.py")
         with self.assertRaises(self.n.Rejected):
             self.n._shared_adapter()
+
+
+class MacSharedWriter(_WriterFixture, unittest.TestCase):
+    def setUp(self):
+        import provider_config
+        import settings
+        import shared_mac_route
+
+        super().setUp()
+        self.standalone()
+        os.environ.pop("BANZI_SHARED_DESKTOP", None)
+        self.ctx.enter_context(patch.object(settings, "data_root", return_value=self.root))
+        self.ctx.enter_context(patch.object(sys, "platform", "darwin"))
+        self.ctx.enter_context(patch.object(provider_config, "_source", self.home))
+        self.ctx.enter_context(patch.object(provider_config, "_legacy", None))
+        self.pin = "a" * 64
+        self.delay = self.ctx.enter_context(patch.object(self.n.time, "sleep"))
+        self.select = self.ctx.enter_context(patch.object(shared_mac_route, "select",
+                                                          return_value=(self.argv, self.pin)))
+        self.api._enqueue = self.api._idle_handoff = Mock(side_effect=AssertionError("unexpected fallback"))
+
+    def test_owner_members_dialogs_and_handoffs(self):
+        from shared_mac_route import PIN
+
+        for mid, kind in (("deputy", "send"), ("deputy", "send_collaboration"),
+                          ("legacy-member", "send_fresh"), (uuid.uuid4().hex, "send")):
+            self.chat_for(mid)
+            self.c["project"] = "local-" + self.n.key(str(Path(self.cwd).parent))
+            if kind != "send":
+                self.c["dialog"] = uuid.uuid4().hex
+            if kind == "send_fresh":
+                self.c["continuedFrom"] = new_id()
+            previous = self.c.copy()
+            self.active = None
+            self.assertEqual(self.send(kind)[1], "已提交")
+            self.assertEqual(self.c, previous)
+            self.assertEqual(self.spawn.call_args.args[0], [*self.argv, "--thread", self.tid])
+            self.assertEqual(self.spawn.call_args.kwargs["env"][PIN], self.pin)
+            self.assertEqual(self.send(), (self.active, "插话"))
+        self.assertEqual(len(self.api.writers), 4)
+        self.assertEqual(self.calls.count("turn/start"), 4)
+        self.assertEqual(self.calls.count("turn/steer"), 4)
+        self.assertEqual(self.spawn.call_count, 4)
+        self.mock_exe.assert_not_called()
+
+    def test_legacy_api_keeps_dedicated_history(self):
+        import provider_config
+
+        os.environ.pop("OPENAI_BASE_URL", None)
+        os.environ["OPENAI_API_KEY"] = "fixture-only-key"
+        dedicated = self.root / ".codex-community"
+        session = self.visualizations(dedicated)
+        auth = self.home / "auth.json"
+        auth.write_text('{"auth_mode":"chatgpt"}', encoding="utf8")
+        original = session.read_bytes(), auth.read_bytes()
+        probe = Mock(return_value=True)
+        with provider_config.session(self.home, dedicated, "auto", probe=probe) as api:
+            probe.assert_not_called()
+            self.assertIsNone(provider_config.local_home(dedicated))
+            self.assertEqual(api.key, "fixture-only-key")
+            self.active = new_id()
+            self.assertEqual(self.send(), (self.active, "插话"))
+            self.select.assert_called_once_with(dedicated, api, optional=True)
+            self.assertEqual(self.n._sessions(self.api.writers[self.tid]), dedicated / "sessions")
+            resume = next(o["params"] for o in self.requests if o["method"] == "thread/resume")
+            self.assertEqual(resume["config"]["model_provider"], "banzi_api")
+            self.assertNotIn(api.key, repr(self.spawn.call_args))
+            self.assertNotIn(api.key, repr(self.requests))
+            self.assertNotIn("turn/start", self.calls)
+            self.mock_exe.assert_not_called()
+        self.assertEqual((session.read_bytes(), auth.read_bytes()), original)
+        self.assertFalse((self.home / "sessions").exists())
+
+    def test_local_sign_in_uses_local_history_even_with_a_shell_api_key(self):
+        import provider_config
+
+        os.environ.pop("OPENAI_BASE_URL", None)
+        dedicated = self.root / ".codex-community"
+        session = self.visualizations(self.home)
+        original = session.read_bytes()
+        with provider_config.session(self.home, dedicated, "auto", probe=lambda home: home == self.home) as api:
+            self.assertIsNone(api)
+            self.assertEqual(self.send()[1], "已提交")
+            self.select.assert_called_once_with(self.home, None, optional=True)
+            resume = next(o["params"] for o in self.requests if o["method"] == "thread/resume")
+            self.assertEqual(resume["config"]["model_provider"], "openai")
+            self.assertEqual(self.n._sessions(self.api.writers[self.tid]), self.home / "sessions")
+        self.assertEqual(session.read_bytes(), original)
+        self.assertFalse((dedicated / "sessions").exists())
+
+    def test_no_access_for_guests_or_groups(self):
+        for extra in ({"group": True}, {"uid": "guest"}):
+            self.n._Connection(self.root)._prepare_writer(self.m, dict(self.c, **extra))
+        self.n._Connection(self.root, True)._prepare_writer(self.m, self.c)
+        self.select.assert_not_called()
+        for extra in ({"cid": "owner:other"}, {"archived": True}, {"project": "wrong"},
+                      {"verifiedProfile": "visitor"}, {"continuedFrom": self.tid}):
+            with self.assertRaises(self.n.Rejected):
+                self.n._Connection(self.root)._prepare_writer(self.m, dict(self.c, **extra))
+        self.spawn.assert_not_called()
+
+    def test_internal_help_and_follow_up_stay_on_their_own_stdio(self):
+        self.c.update(dialog=uuid.uuid4().hex, internalHelp=True)
+        self.assertEqual(self.send("send_collaboration")[1], "已提交")
+        reply = [dict(type="text", text="【协作补充】synthetic", text_elements=[])]
+        self.assertEqual(self.api.steer_collaboration(self.m, self.c.copy(), reply, new_id(), self.active),
+                         (self.active, "插话"))
+        self.assertEqual(self.spawn.call_args.args[0][:4], ["native.exe", "app-server", "--listen", "stdio://"])
+        self.assertIsNone(self.api.writers[self.tid]._shared)
+        self.spawn.assert_called_once()
+        self.select.assert_not_called()
+        self.assertEqual(self.calls.count("turn/start"), 1)
+        self.assertEqual(self.calls.count("turn/steer"), 1)
+        with self.assertRaises(self.n.Rejected):
+            self.n._shared_binding(self.root, self.c)
+
+    def test_wrong_history_cannot_supply_a_second_workspace(self):
+        self.visualizations(self.root / ".codex-community")
+        with self.assertRaises(self.n.Rejected):
+            self.send()
+        self.assertNotIn("turn/start", self.calls)
+
+    def test_publishing_gateway_does_not_move_an_active_stdio_task(self):
+        self.select.return_value = None
+        self.assertEqual(self.send()[1], "已提交")
+        self.select.return_value = (self.argv, self.pin)
+        self.assertEqual(self.send(), (self.active, "插话"))
+        self.select.assert_called_once_with(self.home, None, optional=True)
+        self.spawn.assert_called_once()
+        self.assertEqual(self.spawn.call_args.args[0][:4], ["native.exe", "app-server", "--listen", "stdio://"])
+        self.assertEqual(self.spawn.call_args.kwargs["env"]["CODEX_HOME"], str(self.home))
+        self.assertIsNone(self.api.writers[self.tid]._shared)
+
+    def test_disconnect_during_startup_rechecks_identity_before_input(self):
+        self.errors["initialize"] = None
+
+        def endpoint(home, provider, *, optional=False):
+            if not optional and self.select.call_count == 3:
+                self.errors.clear()
+            return self.argv, self.pin
+
+        self.select.side_effect = endpoint
+        self.assertEqual(self.send()[1], "已提交")
+        self.assertEqual(self.spawn.call_count, 3)
+        self.assertEqual([c.args[0] for c in self.delay.call_args_list], [0.6, 1.5])
+        self.assertEqual(self.calls.count("initialize"), 3)
+        self.assertEqual(self.calls.count("initialized"), 1)
+        self.assertEqual(self.calls.count("config/read"), 1)
+        self.assertEqual(self.calls.count("thread/resume"), 1)
+        self.assertEqual(self.calls.count("turn/start"), 1)
+        self.mock_exe.assert_not_called()
+
+    def test_disconnect_cannot_move_to_a_new_gateway(self):
+        self.errors["initialize"] = None
+        self.select.side_effect = [(self.argv, self.pin), (self.argv, "b" * 64)]
+        with self.assertRaises(self.n.Rejected):
+            self.send()
+        self.assertEqual(self.calls, ["initialize"])
+        self.spawn.assert_called_once()
+        self.mock_exe.assert_not_called()
+
+    def test_initialization_retry_is_bounded(self):
+        self.errors["initialize"] = None
+        with self.assertRaises(self.n.Rejected):
+            self.send()
+        self.assertEqual(self.calls, ["initialize"] * 3)
+        self.assertEqual(self.select.call_count, 3)
+        self.assertEqual([c.args[0] for c in self.delay.call_args_list], [0.6, 1.5])
+        self.mock_exe.assert_not_called()
+
+    def test_initialization_retry_refuses_changed_binding(self):
+        self.errors["initialize"] = None
+        self.delay.side_effect = lambda _: self.c.update(thread=new_id())
+        with self.assertRaises(self.n.Rejected):
+            self.send()
+        self.assertEqual(self.calls, ["initialize"])
+        self.spawn.assert_called_once()
+        self.mock_exe.assert_not_called()
+
+    def test_lost_config_receipt_not_retried(self):
+        self.errors["config/read"] = None
+        with self.assertRaises(self.n.Unknown):
+            self.send()
+        self.assertEqual(self.calls, ["initialize", "initialized", "config/read"])
+        self.spawn.assert_called_once()
+        self.delay.assert_not_called()
+
+    def test_explicit_initialization_rejection_not_retried(self):
+        self.errors["initialize"] = dict(error=dict(code=-32600, message="denied"))
+        with self.assertRaises(self.n.Rejected):
+            self.send()
+        self.assertEqual(self.calls, ["initialize"])
+        self.spawn.assert_called_once()
+        self.delay.assert_not_called()
+
+    def test_rejected_configuration_not_retried(self):
+        self.errors["config/read"] = dict(result=dict(config=dict(features={"hooks": True}, notify=False)))
+        with self.assertRaises(self.n.Rejected):
+            self.send()
+        self.assertEqual(self.calls, ["initialize", "initialized", "config/read"])
+        self.spawn.assert_called_once()
+
+    def test_lost_submission_receipt_never_retried(self):
+        self.active = new_id()
+        self.errors["turn/steer"] = None
+        with self.assertRaises(self.n.Unknown):
+            self.send()
+        self.assertEqual(self.calls.count("turn/steer"), 1)
+        self.assertNotIn("turn/start", self.calls)
+        self.spawn.assert_called_once()
+        self.mock_exe.assert_not_called()
+
+    def test_writer_conflict_keeps_binding_and_never_retries(self):
+        self.errors["thread/resume"] = dict(error=dict(code=-32600, message="already has an active writer"))
+        with self.assertRaises(self.n.Rejected) as rejected:
+            self.send()
+        self.assertIs(type(rejected.exception), self.n.Rejected)
+        self.assertEqual(self.calls.count("thread/resume"), 1)
+        self.assertEqual(self.calls[-1], "thread/resume")
+        self.api._enqueue.assert_not_called()
+        self.spawn.assert_called_once()
+        self.mock_exe.assert_not_called()
 
 
 if __name__ == "__main__":

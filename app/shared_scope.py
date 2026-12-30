@@ -1,4 +1,4 @@
-"""Read current Windows Banzi owner bindings without importing host code.
+"""Read current Banzi owner bindings without importing the running team.
 
 The gateway must also verify the native thread's ID, cwd, project, origin and
 write eligibility. A binding alone never proves the state of a Codex thread.
@@ -11,13 +11,16 @@ import os
 import re
 import sqlite3
 import stat
+import sys
 import threading
+import unicodedata
 from collections import Counter
 from contextlib import closing
 from ctypes import wintypes
 from pathlib import Path
 
 
+_MAC = sys.platform == "darwin"
 _THREAD = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _DIALOG = re.compile(r"[0-9a-f]{32}")
 _REQUEST = re.compile(r"msg:[0-9a-f]{64}")
@@ -75,19 +78,51 @@ class _Reader:
                 self.free(output.data)
 
 
-def _check(path, *, folder=False, optional=False):
+def _local(path):
+    return path.is_absolute() and ".." not in path.parts and (
+        path.anchor == "/" if _MAC else len(path.drive) == 2
+    )
+
+
+def _mac_permissions(info, *, ancestor=False, private=False):
+    uid = os.geteuid()
+    _require(uid > 0 and (info.st_uid == uid or (ancestor and info.st_uid == 0)))
+    if private:
+        _require(not info.st_mode & 0o077)
+    # System ancestors may include a root-owned sticky temp directory.
+    if info.st_mode & 0o022:
+        _require(ancestor and info.st_uid == 0 and info.st_mode & stat.S_ISVTX)
+
+
+def _check(path, *, folder=False, optional=False, ancestor=False, private=False):
     try:
         info = path.lstat()
     except FileNotFoundError:
         if optional:
             return
         raise
-    _require(not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    if _MAC:
+        _mac_permissions(info, ancestor=ancestor, private=private)
+    else:
+        _require(not info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
     _require(stat.S_ISDIR(info.st_mode) if folder else stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
 
 
+def _same_folder(cwd, folder):
+    if cwd == folder:
+        return True
+    # APFS may return different Unicode compositions of a directory name.
+    # Never treat normalization alone as proof of directory identity.
+    if not _MAC or unicodedata.normalize("NFC", str(cwd)) != unicodedata.normalize("NFC", str(folder)):
+        return False
+    try:
+        return cwd.resolve(strict=True) == cwd and cwd.samefile(folder)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _owners(team):
-    # 'team' is one DPAPI record. Only retain projected routing metadata.
+    # 'team' is one protected record. Only retain projected routing metadata.
     members, chats, revoked = team["members"], team["chats"], team["revoked"]
     archived = team.get("archived", [])
     _require(
@@ -146,6 +181,10 @@ def _dialogs(data):
 
 def _help(data):
     _require(isinstance(data, dict))
+    if _MAC:
+        # Retain only the IDs to exclude. An older or incomplete reservation
+        # must never make a helper or its successors eligible for sharing.
+        return {ident: (tid, None, None) for ident, tid in _dialogs(data).items() if ident}
     return {
         ident: (entry["thread"], entry["request"], entry["binding"])
         for ident, entry in data.items()
@@ -199,8 +238,8 @@ class Scope:
 
     def __init__(self, host, *, standalone=False, home=None, provider="openai"):
         self.host = Path(host)
-        _require(self.host.is_absolute() and len(self.host.drive) == 2 and ".." not in self.host.parts)
-        _require(type(standalone) is bool)
+        _require(_local(self.host))
+        _require(type(standalone) is bool and (standalone or not _MAC))
         _require(provider == "openai" or (standalone and provider == "banzi_api"))
         self.provider = provider
         self.standalone = standalone
@@ -208,9 +247,7 @@ class Scope:
         if standalone:
             _require(
                 self.home
-                and self.home.is_absolute()
-                and len(self.home.drive) == 2
-                and ".." not in self.home.parts
+                and _local(self.home)
                 and (
                     not self.home.is_relative_to(self.host)
                     or (provider == "banzi_api" and self.home == self.host / ".codex-community")
@@ -219,24 +256,26 @@ class Scope:
         self.workspace = self.host if standalone else self.host / "工作区"
         self.owners = self.workspace / "项目" / "班长"
         self.db = self.workspace / ".private" / "state.sqlite"
-        self._decode = _Reader()
+        self._decode = None if _MAC else _Reader()
+        self._key_id = None
         self._cache = {}
         self._lock = threading.Lock()
 
     def _check_host(self):
-        for directory in [
-            *reversed(self.workspace.parents),
-            self.workspace,
-            self.db.parent,
-            self.owners.parent,
-            self.owners,
-        ]:
+        for directory in reversed(self.workspace.parents):
+            _check(directory, folder=True, ancestor=True)
+        for directory in (self.workspace, self.db.parent):
+            _check(directory, folder=True, private=True)
+        for directory in (self.owners.parent, self.owners):
             _check(directory, folder=True)
         if self.standalone:
             # Recheck the original history location on every request. The only
             # allowed in-store location is a legacy API team's own directory.
             marker = self.db.parent / "local-codex.sha256"
             _check(marker)
+            if _MAC:
+                for directory in reversed(self.home.parents):
+                    _check(directory, folder=True, ancestor=True)
             _check(self.home, folder=True)
             home = self.home.resolve(strict=True)
             _require(home == self.home and home.is_dir() and marker.stat().st_size == 64)
@@ -247,6 +286,19 @@ class Scope:
         _check(self.db)
         for suffix in ("-wal", "-shm", "-journal"):
             _check(self.db.with_name(self.db.name + suffix), optional=True)
+        if _MAC:
+            from protect import UserCodec
+
+            marker = self.db.parent / "keychain.id"
+            _check(marker)
+            _require(marker.stat().st_size == 32)
+            ident = marker.read_bytes()
+            if self._decode is None:
+                codec = UserCodec(self.db.parent, create=False)
+                _require(ident == marker.read_bytes())
+                self._decode = lambda value: json.loads(codec.unprotect(value))
+                self._key_id = ident
+            _require(ident == self._key_id)
 
     def _snapshot(self, db, wanted):
         # Each metadata key is selected by equality. Never enumerate keys or
@@ -272,9 +324,10 @@ class Scope:
         candidates = []
         for mid, base, cwd, project in owners:
             folder = self.owners / mid
-            if folder.is_reserved() or Path(cwd) != folder:
+            if folder.is_reserved() or not _same_folder(Path(cwd), folder):
                 continue
-            if self.standalone and project != "local-" + _key(str(self.owners)):
+            parent = Path(cwd).parent if _MAC else self.owners
+            if self.standalone and project != "local-" + _key(str(parent)):
                 continue
             slot = "dialogs:" + _key("owner:" + mid, base)
             try:
@@ -289,14 +342,19 @@ class Scope:
                 try:
                     if ident in helpers:
                         logical, request, proof = helpers[ident]
-                        _require(ident not in ordinary and proof == _binding(mid, base, cwd, project))
-                        reservation = get("help-dialog-create:" + _key(request))
-                        _require(reservation == dict(dialog=ident, thread=logical))
+                        if not _MAC:
+                            _require(ident not in ordinary and proof == _binding(mid, base, cwd, project))
+                            reservation = get("help-dialog-create:" + _key(request))
+                            _require(reservation == dict(dialog=ident, thread=logical))
                         kind = "help"
                     else:
                         logical, kind = ordinary[ident], "dialog"
                     tid, parent, lineage = _head(get, _binding(mid, logical, cwd, project), ident, logical)
                     counts.update(lineage)
+                    # Mac exposes only user-facing owner dialogs. Reserve each
+                    # helper ID and its successors against duplicate bindings.
+                    if _MAC and kind == "help":
+                        continue
                     if wanted is None or tid == wanted:
                         row = dict(
                             thread=tid, cwd=cwd, project=project, member=mid, forkedFromId=parent, kind=kind

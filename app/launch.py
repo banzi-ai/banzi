@@ -167,6 +167,25 @@ def signed_in(home):
     )
 
 
+def _mac_start(root, *, stopping, app):
+    # Old updaters run check in the original venv. Bootstrap the optional
+    # desktop libraries only after admission, outside the listener thread.
+    try:
+        from mac_dependencies import prepare
+        if stopping.is_set():
+            return
+        if not prepare():
+            raise RuntimeError("Missing desktop libraries")
+        if stopping.is_set():
+            return
+        from shared_macos import on_start
+        on_start(root, stopping=stopping, app=app)
+    except Exception:
+        print(tr("Mac 桌面共享未就绪，请检查桌面依赖和安装目录。班子继续运行。",
+                 "Mac desktop sharing unavailable. Check dependencies and installation. Banzi is still running."),
+              file=sys.stderr, flush=True)
+
+
 def serve(team, port, launch_browser):
     from reviews import service as review_service
     from site_app import listen
@@ -183,11 +202,16 @@ def serve(team, port, launch_browser):
             import space_service
             from space_guard import startup
 
-            if (sys.platform == "win32" and not settings.desktop()
+            from shared_install import mac_enabled
+
+            if ((sys.platform == "win32" or mac_enabled()) and not settings.desktop()
                     and getattr(team, "mockapi", None) is None and getattr(team, "root", None) == data_root()):
                 # Same admission point on setup, run and first boot after an idle upgrade.
                 # Never touch a shortcut or start a desktop from check, demo or staging.
-                from shared_install import on_start
+                if mac_enabled():
+                    on_start = _mac_start
+                else:
+                    from shared_install import on_start
 
                 jobs.append(lambda: on_start(team.root, stopping=stopping, app=app))
             jobs.append(app.f.listener)

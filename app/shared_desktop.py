@@ -4,7 +4,6 @@ import argparse
 import contextlib
 import hashlib
 import json
-import msvcrt
 import os
 from pathlib import Path
 import re
@@ -18,17 +17,19 @@ import time
 # ruff: noqa: E402
 # Wheel files live inside a private, versioned installation. Never add them to the user's Python.
 _DEPS = Path(__file__).resolve().parent / "deps"
-if _DEPS.is_dir():
+if sys.platform == "win32" and _DEPS.is_dir():
     _DLLS = os.add_dll_directory(str(_DEPS / "pywin32_system32"))
     sys.path[:0] = [str(_DEPS), str(_DEPS / "win32"), str(_DEPS / "win32" / "lib")]
 
 import psutil
-import win32api
-import win32con
-import win32crypt
-import win32gui
-import win32process
-import win32security
+if sys.platform == "win32":
+    import msvcrt
+    import win32api
+    import win32con
+    import win32crypt
+    import win32gui
+    import win32process
+    import win32security
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -386,7 +387,8 @@ def wait_for_backend(ids, port):
         require(ids.backend.poll() is None)
         try:
             with socket.create_connection((LOCAL, port), timeout=0.4) as sock:
-                require(ids.server(pid_for_flow(sock.getpeername(), sock.getsockname())))
+                target = {"pid": ids.backend.pid, "opening": True} if sys.platform == "darwin" else {}
+                require(ids.server(pid_for_flow(sock.getpeername(), sock.getsockname(), **target)))
                 return
         except (ConnectionRefusedError, TimeoutError):
             time.sleep(0.08)

@@ -70,6 +70,24 @@ class Dialogs(TestCase):
                     ))
         self.assertFalse(self.log)
 
+    def test_mac_help_marker_is_derived_on_each_lookup_and_never_stored(self):
+        base = self.app.owner("deputy")
+        rid = "msg:" + key("mac-internal")
+        with patch.object(dialogs, "sys") as runtime:
+            runtime.platform = "darwin"
+            ordinary = dialogs.create(self.team, base, "协作")
+            helper = dialogs.create_help(self.team, base, rid)
+            self.assertNotIn("internalHelp", ordinary)
+            self.assertIs(helper["internalHelp"], True)
+            self.assertEqual(self.children(base), [ordinary, helper])
+            self.assertEqual(dialogs.select_help(self.team, base, helper["dialog"], rid), helper)
+            self.assertEqual(dialogs.create_help(self.team, base, rid), helper)
+            self.assertTrue(dialogs._successor(helper, "other")["internalHelp"])
+            self.assertNotIn("internalHelp", self.team.s.get(dialogs._help_slot(base))[helper["dialog"]])
+            runtime.platform = "win32"
+            self.assertNotIn("internalHelp", dialogs.select_help(self.team, base, helper["dialog"], rid))
+        self.assertEqual(self.app.owner("deputy"), base)
+
     def test_help_preserves_guest_picker_and_ignores_stale_quotes(self):
         c = self.send(1, "新开对话，准备会议")
         (public,) = self.children(c)

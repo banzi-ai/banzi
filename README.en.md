@@ -25,11 +25,14 @@ Already installed? Tell Codex “Update Banzi for me”. Keep the original team 
 
 Banzi automatically uses your local Codex ChatGPT sign-in or a compatible Responses API configuration. No additional Banzi sign-in is needed. The six digits on the web page only confirm that you’re opening Banzi on this computer.
 
-### Continue in ChatGPT on Windows
+### Continue the same task in Feishu and on the desktop
 
-On supported x64 Windows installations, both ChatGPT and API users get automatic shared connection setup on install and update. The owner can add a follow-up from a Feishu private chat or the web while a turn runs on the desktop, or continue a Banzi turn on the desktop. Teammates and groups keep separate sessions.
+Standalone setup and updates prepare a shared connection by default on supported Macs and x64 Windows PCs. Both ChatGPT sign-in and compatible APIs work. Once connected, the owner can add a follow-up from a Feishu DM or the web while a task runs on the desktop, or add instructions in the original desktop conversation while a Feishu task runs. This applies to each agent’s existing owner chats. No special prefix is needed. Teammate DMs and groups keep their own isolated sessions.
 
-Keep working in your open window. On first activation, Banzi waits until ChatGPT exits and Banzi is idle before opening it once. Keep Banzi running during the switch. Use the **ChatGPT（班子共享）** shortcut for later launches. You can pin it yourself. A cold launch from the original Store pin may use an independent connection.
+**Keep working in your open window.** Leave Banzi running. Once you quit the desktop app normally and Banzi is idle, Banzi tries to open the official app once. It reuses an existing verified connection. The web app may be ready while desktop setup is still waiting.
+
+- **macOS** needs one official ChatGPT or Codex app with compatible Codex features in `/Applications` or `~/Applications`. Closing a window can leave the app running. Once connected, use the same app as usual. After a full quit, starting the app directly from the Dock may use an independent connection. To reconnect, wait for work to finish and restart Banzi with its existing launcher.
+- **Windows** users can launch **ChatGPT（班子共享）** for later sessions and optionally pin that shortcut. A cold launch from the original Store pin may use an independent connection.
 
 If your API key is available only in a particular terminal, start Banzi from that terminal. A desktop shortcut might not inherit those variables. You can continue working in Banzi if desktop sharing is unavailable. Set `BANZI_SHARED_DESKTOP=0` before launch to disable automatic connection. See [Security](docs/SECURITY.md).
 
@@ -143,7 +146,7 @@ Send a direct message without sensitive information. Check the acknowledgment, t
 <details>
 <summary>Manual installation and offline demo</summary>
 
-### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.102/Banzi-Community-0.2.0-alpha.102.zip)
+### [Download preview](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.103/Banzi-Community-0.2.0-alpha.103.zip)
 
 Extract the preview ZIP into an empty folder and use the launchers below. Choose **Demo** to explore the interface or **Standalone setup** for real tasks. If you downloaded the GitHub source, open `app/` first.
 
@@ -164,7 +167,7 @@ Demo mode uses simulated replies and disposable local storage. It cannot upload 
 
 ### First standalone setup
 
-We recommend Windows for this preview. Scripts are provided for Apple silicon Macs, but we haven’t tested them on a physical Mac. Review provider permissions, costs and data handling before connecting accounts.
+Shared execution on macOS is a preview feature. Availability depends on the desktop version, code signature and local permissions. Review provider permissions, costs and data handling before connecting accounts.
 
 1. Install Python 3.12, Node.js 22 with npm and a Codex CLI that supports app-server. Run the standalone setup command above in a fresh extraction. The Mac script installs keyring and cryptography inside a local `.venv`.
 2. Setup checks for Ego. If its CLI is missing, finish the installer from the [official download page](https://lite.ego.app/download), complete onboarding, reopen the terminal and run setup again.
@@ -193,7 +196,7 @@ python -B -X utf8 launch.py run --lang en
 
 | Your setup | How to start |
 | --- | --- |
-| Official ZIP | Keep the extracted folder and use its launcher. If your version predates automatic updates, ask Codex to follow the [upgrade guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) once. |
+| Official ZIP | Keep the extracted folder and use its launcher. If automatic updates are enabled and compatible, the new version prepares sharing when it starts. If it cannot update automatically, tell Codex “Update Banzi for me” to follow the [upgrade guide](https://github.com/banzi-ai/banzi/blob/main/INSTALL.md) when idle. |
 | Source checkout or offline demo | Automatic updates are off. |
 | Original desktop installation | Keep your existing launcher, workspace, sign-in, Feishu bindings, Codex projects and Ego spaces. The standalone wizard exits when it detects the original installation marker and database. |
 

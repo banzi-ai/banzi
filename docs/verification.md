@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.103 | 离线模拟跨目录升级，检查 29 个群聊和访客工作区。启动时先核对新版技能路径，再同步本地配置。另测手改保留和撤权。以下实机检查需在目标版本单独完成。 |
 | 班子 Banzi 0.2.0-alpha.62 | 用模拟群消息验证直接引用、重复引用、富文本、跨群拒绝和撤回。核对排队和重启后引用正文仍能送入原会话。 |
 | 班子 Banzi 0.2.0-alpha.61 | 验证群聊里的浏览器工具在没有第二条飞书长连接时也能核实机器人身份。覆盖身份不符、被撤回的消息、应用不可见和私聊。 |
 | 班子 Banzi 0.2.0-alpha.60 | 用隔离的临时安装和模拟传输验证连续换版、旧任务补充、协作并行、同群下一条消息使用新版、回执丢失和回退。验证桌面占用原会话时，群消息保留渠道标识和发言人并进入原队列。 |
@@ -44,7 +45,7 @@
 | 班子 Banzi 0.2.0-alpha.3 | 在中英文离线演示中检查了网页直招和老黄牛代招。桌面模式使用合成数据核验个人指引、固定空间、原对话、协作名单、手动绑定技能和重名保护。未进行真实账号招聘。 |
 | 班子 Banzi 0.2.0-alpha.2 | 在 Windows 原桌面环境等任务空闲后完成备份和升级，核验网页、飞书连接、历史会话和工作摘要。 |
 | 早期独立预览版 | 曾在 Windows 独立环境完成首次登录、Ego 空间创建、飞书扫码及头像核对、真实模型对话和文件回传。这些记录仅适用于当时的版本。 |
-| macOS | 尚未在实体 Mac 上完成安装、登录、钥匙串和飞书验收。 |
+| macOS | 试点结果仅适用于对应环境。正式 ZIP 的新装、旧版升级、登录、钥匙串与真实飞书双向插话需分项记录。 |
 
 ## 先离线验证
 
@@ -60,6 +61,13 @@
 另用隔离环境验证两种本机 Codex 配置。新装时核对 ChatGPT 与兼容的流式 Responses API 都使用本机 Codex 会话目录。检查 `--auth login` 只核对现有 ChatGPT 登录，`--auth api` 只使用 API，两者都不可用时提示在本机配置，不发起单独登录。切换 `CODEX_HOME` 不得重建会话，退出后应在原 Codex 恢复登录。确认班子备份不含本机 Codex 目录的原生历史和凭据。
 
 用合成的旧版 API 团队升级。检查共享窗口沿用 `BanziCommunity/.codex-community` 中原有的会话，原桌面历史留在原目录，成员、飞书绑定和回执不变。用临时环境变量和模拟端点验证密钥只对获授权的启动进程可用，未写进日志、启动参数或明文文件。检查缺少变量、配置不匹配和现有任务在途时的处理。班友和群聊不得接入班长的共享会话。
+
+## macOS 共享执行验收
+
+1. 分别用独立的测试环境检查新装、启用自动更新的旧版和需要手动升级的旧版。记录原版本、启动入口、历史位置、成员和飞书绑定。每个机器人只保留一个接收实例。使用普通用户和兼容的官方桌面应用，不改系统权限。
+2. 在原桌面运行测试任务时启动班子。核对网页版本、队列和原任务仍能正常推进，确认没有另开窗口或切走任务。等任务完成，由用户正常退出应用。核对班子空闲后只打开一次，看到共享服务已连接。单独记录仍在等待、签名或依赖检查失败的情况。
+3. 仅在获得授权的测试私聊中，先从飞书发起任务，在结束前从桌面原对话补充一句。再从桌面发起，运行中从飞书补充。无需前缀。两次分别核对原会话、同一轮的补充和最终回复，检查飞书回执、无重复执行、无新增分支。仅看到聊天文字不足以证明插话成功。
+4. 核对各成员的原会话、项目、权限、历史和飞书绑定，检查另一个成员也可接入。确认班友和群聊仍各自隔离。复查私有依赖目录、手改配置、旧版 API 历史和重启行为。单独测试禁用自动接入，确认不会为接入强行关闭原窗口。
 
 ## 原桌面安装升级前
 
@@ -78,6 +86,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.103** uses an offline upgrade fixture with 29 group and guest workspaces. It checks that startup revalidates skill paths before syncing project settings. Other fixtures cover user edits and revocation. Record results for the release ZIP on actual hardware separately from any pilot.
 
 **Banzi 0.2.0-alpha.62** tests direct and repeated quotes, rich text, cross-group rejection and recalled messages with simulated Feishu events. It checks that queueing and restarting preserve the quote for the original conversation.
 
@@ -167,6 +177,13 @@ Start from a clean extraction. Run the demo in both languages and check that the
 In isolated environments, check that fresh ChatGPT and compatible streaming Responses API setups use the local Codex session directory. Verify `--auth login` only checks the existing local ChatGPT sign-in and `--auth api` uses only the configured API. With neither available, check for guidance to configure local Codex without starting a separate login. Changing `CODEX_HOME` must not create replacement conversations. Restore signed-out accounts in the original Codex installation. Confirm that Banzi backups exclude native history and credentials from the local Codex directory.
 
 Upgrade a synthetic legacy API team. Verify that the shared desktop continues loading history from `BanziCommunity/.codex-community` and leaves ordinary desktop history, members, Feishu bindings and receipts intact. Use temporary variables and a mock endpoint to check that only intended processes receive the key and no plaintext keys appear in logs, arguments or files. Test missing variables, mismatched settings and ongoing tasks. Teammate and group conversations must stay separate from the owner’s shared sessions.
+
+### Verify macOS shared execution
+
+1. Use separate fixtures for a fresh install, an automatic update and a manual upgrade. Record the existing version, launcher, history location, agents and Feishu bindings. Keep one receiver per bot. Use a regular OS account and a compatible official desktop app. Leave system permissions intact.
+2. Start Banzi with a test task running on the desktop. Check the web version, queue and ongoing work. Confirm that no second window opens and the task stays in place. Once work finishes, let the user quit the app normally. Verify that Banzi opens it once when idle and reports a verified connection. Record pending, signature and dependency failures separately.
+3. In an authorized test DM, start a task in Feishu and add instructions in the original desktop conversation while the task runs. Then start a task on the desktop and add instructions from Feishu. Use ordinary messages. For each direction, verify the same conversation and active turn, the final reply and the Feishu receipt. Check for duplicate work or new branches. Seeing a message alone does not prove it reached the running task.
+4. Verify each agent’s original conversations, projects, permissions, history and Feishu bindings. Try a second agent and confirm teammate DMs and group chats stay isolated. Check private dependency folders, user edits, legacy API history and restart behavior. Test opting out separately and verify Banzi leaves the existing window open.
 
 ### Upgrade an existing desktop installation
 

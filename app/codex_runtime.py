@@ -75,6 +75,15 @@ def _registered():
     return None
 
 
+def mac_cli(bundle: Path) -> Path:
+    resources = bundle / "Contents/Resources"
+    embedded = resources / "codex-cli/CodexCLI.app/Contents/MacOS/codex"
+    if embedded.is_file():
+        return embedded
+    target = resources / "codex"
+    return target / "bin/codex" if target.is_dir() else target
+
+
 def _candidates():
     first = shutil.which("codex")
     if first:
@@ -88,7 +97,7 @@ def _candidates():
     elif sys.platform == "darwin":
         for base in (Path("/Applications"), Path.home() / "Applications"):
             for app in ("Codex.app", "ChatGPT.app"):
-                yield str(base / app / "Contents/Resources/codex")
+                yield str(mac_cli(base / app))
 
 
 def resolve_codex():

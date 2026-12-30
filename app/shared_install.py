@@ -137,13 +137,19 @@ def env_for_owner(home):
     return env
 
 
+def mac_enabled():
+    return sys.platform == "darwin" and os.environ.get("BANZI_SHARED_DESKTOP") != "0"
+
+
 def eligible(root):
-    if sys.platform != "win32" or os.environ.get("BANZI_SHARED_DESKTOP") == "0":
+    if not (sys.platform == "win32" or mac_enabled()) or os.environ.get("BANZI_SHARED_DESKTOP") == "0":
         return None
     import provider_config
+    import settings
 
     root = Path(root)
-    if root != Path(os.environ["LOCALAPPDATA"]) / "BanziCommunity":
+    expected = settings.data_root() if mac_enabled() else Path(os.environ["LOCALAPPDATA"]) / "BanziCommunity"
+    if root != expected:
         return None
     api = provider_config.active()
     if api is not None and not isinstance(api, provider_config.Provider):

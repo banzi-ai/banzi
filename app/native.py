@@ -5,6 +5,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -150,9 +151,9 @@ def stable_permission(profile):
     return profile
 
 
-def _codex_child(path, directory):
+def _codex_child(path, directory, *, home=None):
     """Allow a relocated Codex directory, never a redirect inside it."""
-    root = Path.home() / ".codex" / directory
+    root = (home or Path.home() / ".codex") / directory
     target = root.resolve(strict=True)
     if not path.is_absolute() or not target.is_dir():
         raise ValueError("Invalid Codex directory")
@@ -170,9 +171,9 @@ _RECORD = re.compile(rb'"type"\s*:\s*"([^"]+)"')
 def _sessions(api):
     if settings.desktop():
         return Path.home() / ".codex" / "sessions"
-    from provider_config import local_home
+    from provider_config import execution_home
     dedicated = api._home()
-    return (local_home(dedicated) or dedicated) / "sessions"
+    return (execution_home(dedicated) or dedicated) / "sessions"
 
 
 def _history_file(api, c, meta):
@@ -286,7 +287,7 @@ def desktop_handoff_policy(c, thread, m, *, local_project=None):
         return False
 
 
-def _workspace_matches(c, saved):
+def _workspace_matches(c, saved, *, home=None):
     """Validate the saved workspace and the optional per-thread visualization root."""
     expected = thread_permissions(c, c.get("uid") != "owner")
     policy = saved["permission_profile"]
@@ -304,7 +305,7 @@ def _workspace_matches(c, saved):
         return False
     for root in roots:
         if root != cwd:
-            _, rel = _codex_child(root, "visualizations")
+            _, rel = _codex_child(root, "visualizations", home=home)
             if (len(rel.parts) != 4 or rel.name != c["thread"]
                     or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", rel.parent.as_posix())):
                 return False
@@ -518,6 +519,7 @@ def _shared_binding(root, c):
     project, cwd = c.get("project"), c.get("cwd")
     valid_id = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
     if (c.get("uid") != "owner" or c.get("group") or c.get("verifiedProfile") is not None
+            or (sys.platform == "darwin" and c.get("internalHelp"))
             or c.get("archived") or not isinstance(mid, str) or not re.fullmatch("[A-Za-z0-9_-]{1,128}", mid)
             or c.get("cid") != "owner:" + mid
             or not isinstance(tid, str) or not re.fullmatch(valid_id, tid)
@@ -910,6 +912,8 @@ class _Connection:
     # Kept off __init__ so a hot-loaded writer can also run on an older host.
     _shared = None
     _shared_argv = None
+    _mac_pin = None
+    _mac_context = None
     _shared_started = False
     _shared_project = None
 
@@ -942,21 +946,41 @@ class _Connection:
         # transport until the normal completion/receipt watcher releases it.
         if self._shared is None:
             if (self.proc is not None or self.resumed or self.executable or self.shared_reader
-                    or os.name != "nt" or self.guest or self.profile
-                    or c.get("uid") != "owner" or c.get("group") or not self._can_share()):
+                    or self.guest or self.profile
+                    or c.get("uid") != "owner" or c.get("group")):
                 return
-            argv = _shared_adapter()
-            if not argv:
-                return
-            if not settings.desktop():
-                from provider_config import active, execution_home
-                if not _verified_route(execution_home(self._home()), active()):
-                    raise Rejected(tr("共享服务配置与当前 Codex 不一致，未发送。", "Shared provider mismatch. Nothing sent."))
+            if sys.platform == "darwin":
+                if settings.desktop() or c.get("internalHelp") or not self._can_share():
+                    return
+                # Keep stdio while the original desktop is still in use. An
+                # unverified or changing published endpoint must fail closed.
+                try:
+                    from provider_config import active, execution_home
+                    from shared_mac_route import select
+
+                    endpoint = select(execution_home(self._home()), active(), optional=True)
+                    if endpoint is None:
+                        return
+                    argv, self._mac_pin = endpoint
+                except Exception:
+                    raise Rejected(tr("Mac 共享服务尚未核验，未发送。", "Mac desktop unavailable. Nothing sent.")) from None
+            else:
+                if os.name != "nt" or not self._can_share():
+                    return
+                argv = _shared_adapter()
+                if not argv:
+                    return
+                if not settings.desktop():
+                    from provider_config import active, execution_home
+                    if not _verified_route(execution_home(self._home()), active()):
+                        raise Rejected(tr("共享服务配置与当前 Codex 不一致，未发送。", "Shared provider mismatch. Nothing sent."))
             self._shared = _shared_binding(self.root, c)
             self._shared_argv = (*argv, "--thread", self._shared[0])
         if (self._shared != _shared_binding(self.root, c) or m.get("id") != self._shared[1]
                 or m.get("ready") is not True or m.get("retired")):
             raise Rejected("Desktop writer identity mismatch")
+        if self._mac_pin and not self._shared_started:
+            self._mac_context = (m, c)
 
     def __init__(self, root, guest=False, profile=None):
         self.root = Path(root)
@@ -1256,13 +1280,18 @@ class _Connection:
                                or self.profile.get("name") != settings.profile_name(self.root)):
                 raise Rejected(tr("工作环境尚未核验", "Unverified workspace."))
             if self._shared:
-                # The adapter needs only Windows/process startup variables,
+                # The adapter needs only process startup variables,
                 # never an API key or flags meant for a local Codex CLI.
                 env = {k: v for k, v in os.environ.items() if k.upper() in {
                     "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "PATH",
                     "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP", "PROGRAMFILES",
                     "PROGRAMDATA", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS",
                 }}
+                if self._mac_pin:
+                    from shared_mac_route import PIN
+
+                    env.update(HOME=str(Path.home()))
+                    env[PIN] = self._mac_pin
             elif desktop:
                 env = {
                     k: v
@@ -1300,41 +1329,67 @@ class _Connection:
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
 
-            try:
-                p = spawn()
-            except FileNotFoundError:
-                if self._shared:
-                    raise Rejected("Desktop transport unavailable")
-                updated = codex_executable()
-                if updated == exe:
-                    raise
-                args[0] = exe = updated
-                p = spawn()
-            self.proc = p
-            self.executable = None if self._shared else exe
-            threading.Thread(target=self._read, args=(p,), daemon=True).start()
-            try:
-                self.call(
-                    "initialize",
-                    clientInfo=dict(
-                        name="banzi" if desktop else "banzi_community", version=VERSION
-                    ),
-                    capabilities=self._capabilities(),
-                )
-                self._write(p, dict(method="initialized", params={}))
-                if local:
-                    # Reusing the user's sign-in must not start unrelated hooks.
-                    cfg = self.call("config/read", includeLayers=False)["config"]
-                    if self._shared and (cfg.get("features", {}).get("hooks") is not False
-                                         or cfg.get("notify") is not False):
-                        raise Rejected("Desktop hooks unavailable")
-                    if (cfg.get("features") or {}).get("hooks") or cfg.get("notify"):
-                        raise Rejected(tr(
-                            "无法关闭本机 Codex 自动脚本。", "Could not disable local Codex hooks."
-                        ))
-            except Exception:
-                self.close()
-                raise
+            # Only the first initialize RPC may be repeated on a Mac adapter.
+            # Once acknowledged, even config/read must not open a new socket.
+            context, self._mac_context = self._mac_context, None
+            delays = (0.6, 1.5)
+            for attempt in range(len(delays) + 1):
+                try:
+                    p = spawn()
+                except FileNotFoundError:
+                    if self._shared:
+                        raise Rejected("Desktop transport unavailable")
+                    updated = codex_executable()
+                    if updated == exe:
+                        raise
+                    args[0] = exe = updated
+                    p = spawn()
+                self.proc = p
+                self.executable = None if self._shared else exe
+                threading.Thread(target=self._read, args=(p,), daemon=True).start()
+                initializing = True
+                try:
+                    self.call(
+                        "initialize",
+                        clientInfo=dict(
+                            name="banzi" if desktop else "banzi_community", version=VERSION
+                        ),
+                        capabilities=self._capabilities(),
+                    )
+                    initializing = False
+                    self._write(p, dict(method="initialized", params={}))
+                    if local:
+                        # Reusing the user's sign-in must not start unrelated hooks.
+                        cfg = self.call("config/read", includeLayers=False)["config"]
+                        if self._shared and (cfg.get("features", {}).get("hooks") is not False
+                                             or cfg.get("notify") is not False):
+                            raise Rejected("Desktop hooks unavailable")
+                        if (cfg.get("features") or {}).get("hooks") or cfg.get("notify"):
+                            raise Rejected(tr(
+                                "无法关闭本机 Codex 自动脚本。", "Could not disable local Codex hooks."
+                            ))
+                    return
+                except Exception as exc:
+                    self.close()
+                    if not initializing or not self._mac_pin or not isinstance(exc, Unknown):
+                        raise
+                    if attempt == len(delays):
+                        raise Rejected(tr("Mac 共享服务连接中断，未发送。",
+                                          "Mac desktop disconnected. Nothing sent.")) from None
+                    time.sleep(delays[attempt])
+                    try:
+                        from shared_mac_route import select
+
+                        # Revalidate the exact caller's binding here. Each new
+                        # handshake also checks the live store at the gateway.
+                        self._prepare_writer(*context)
+                        if (not self._can_share() or active() != provider
+                                or execution_home(self._home()) != local
+                                or select(local, provider) != (self._shared_argv[:-2], self._mac_pin)):
+                            raise ValueError()
+                    except Exception:
+                        raise Rejected(tr("Mac 共享服务已变更，未发送。",
+                                          "Mac desktop changed. Nothing sent.")) from None
 
     def _capabilities(self):
         caps = dict(experimentalApi=True)
@@ -1668,8 +1723,9 @@ class _Connection:
                 # Only Desktop's own visualizations/<date>/<thread> is a
                 # permissible second root. Pin the saved policy as well.
                 try:
-                    pv, rel = _codex_child(Path(roots[1].removeprefix("\\\\?\\")), "visualizations")
-                    session, _ = _codex_child(Path(thread["path"].removeprefix("\\\\?\\")), "sessions")
+                    home = _sessions(self).parent
+                    pv, rel = _codex_child(Path(roots[1].removeprefix("\\\\?\\")), "visualizations", home=home)
+                    session, _ = _codex_child(Path(thread["path"].removeprefix("\\\\?\\")), "sessions", home=home)
                     if (not session.name.endswith(c["thread"] + ".jsonl") or not session.is_file()
                             or not same(roots[0], c["cwd"]) or not pv.is_dir()
                             or len(rel.parts) != 4 or rel.name != c["thread"]
@@ -1678,7 +1734,7 @@ class _Connection:
                     saved = latest_desktop_settings(session)
                     expected = saved["runtime_workspace_roots"]
                     if (len(expected) != 2 or not same(expected[0], c["cwd"]) or not same(expected[1], pv)
-                            or saved["model"] != r["model"] or not _workspace_matches(c, saved)):
+                            or saved["model"] != r["model"] or not _workspace_matches(c, saved, home=home)):
                         raise ValueError()
                     roots = roots[:1]
                     sandbox = dict(sandbox, writableRoots=[

@@ -7,6 +7,7 @@ never the identity, workspace, granted tools, Feishu destination or Ego space.
 """
 
 import re
+import sys
 import time
 import uuid
 from collections import Counter
@@ -29,8 +30,15 @@ def _data(team, base):
     return team.s.get(_slot(base), default)
 
 
-def _chat(base, ident, entry):
-    return dict(base, dialog=ident, thread=entry["thread"]) if ident else base
+def _chat(base, ident, entry, *, helping=False):
+    if not ident:
+        return base
+    chat = dict(base, dialog=ident, thread=entry["thread"])
+    if helping and sys.platform == "darwin":
+        # An in-memory routing flag derived from the internal store only.
+        # Never persist it in existing bindings or infer it from message text.
+        chat["internalHelp"] = True
+    return chat
 
 
 def _help_slot(base):
@@ -320,8 +328,8 @@ def _reservation(request):
 def all_chats(team, base):
     # Lifecycle operations such as archiving run *after* access was revoked.
     with team.s.lock:
-        records = (_data(team, base), team.s.get(_help_slot(base), {}))
-        chats = [_chat(base, k, e) for data in records for k, e in data.items()]
+        chats = [_chat(base, k, e) for k, e in _data(team, base).items()]
+        chats.extend(_chat(base, k, e, helping=True) for k, e in team.s.get(_help_slot(base), {}).items())
         return chats + [_successor(c, tid) for c in chats for tid in _continuations(team, c)[1]]
 
 
@@ -355,7 +363,7 @@ def select_help(team, base, dialog, request):
             and team.s.get(slot) == dict(dialog=dialog, thread=entry["thread"]),
             "协作对话尚未核实或已变更",
         )
-        return _chat(base, dialog, entry)
+        return _chat(base, dialog, entry, helping=True)
 
 
 def matches(team, base, c, *, include_help=False):
@@ -514,7 +522,7 @@ def _create(team, base, title, request, *, helping):
             )
             team.s.put(_slot(base), normal)
         _wake_sidebar(team)
-    return target
+    return _chat(base, ident, target, helping=helping)
 
 
 NEW = re.compile(

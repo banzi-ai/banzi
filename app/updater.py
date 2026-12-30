@@ -147,6 +147,10 @@ class Gate:
                 return False
             if busy(app) or app.d.last_arrival != arrival:
                 return False
+            if sys.platform == "darwin":
+                from shared_mac_route import busy as desktop_busy
+                if desktop_busy():
+                    return False
             if not app.f.pause_for_update():
                 return False
             done = not busy(app) and app.d.last_arrival == arrival

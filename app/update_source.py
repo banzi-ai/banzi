@@ -31,6 +31,7 @@ launch.py settings.py team.py native.py site_app.py bridge.py codex_runtime.py
 live_units.py local_units.py updater.py update_source.py messages.py template.md
 extensions.py ego_recovery.py ego_recovery.mjs installed_skills.py guest_config.py space_service.py
 shared_desktop.py shared_gateway.py shared_install.py shared_scope.py shared_transport.py
+shared_macos.py shared_mac_route.py mac_dependencies.py
 ui.js index.html package.json package-lock.json Start-Windows.cmd Start-Mac.command
 requirements-macos.txt
 """.split()

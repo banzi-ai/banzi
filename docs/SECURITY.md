@@ -132,7 +132,23 @@ You can use the web interface without a Feishu account or a linked app. Standalo
 
 Teammate access is enabled by default. The owner can review teammates’ chat history and work summaries. Before startup or upgrade, check app visibility and inform participants. Restrict access to trusted users. **Standalone installations only** can set `BANZI_ALLOW_GUESTS=0` before startup for owner-only access. Original desktop installations retain their existing access rules. Revoke unnecessary permissions in Feishu in either case. Never store credentials in skills. This preview is unsuitable for mutually untrusted tenants.
 
-## Windows 共享执行 · Shared desktop
+## macOS 与 Windows 共享执行 · Shared desktop
+
+独立版默认在启动时为班长与各成员已绑定的个人会话准备共享连接。只有通过身份、项目、目录和权限核验的会话才能使用。班友私聊和群聊沿用各自的隔离配置。若桌面正在运行，保持班子在线，待应用自然退出、班子空闲后再接入。程序不会代替用户关闭原应用。共享窗口使用原历史所在目录，不合并或重建对话。
+
+The standalone launcher prepares shared execution by default for the owner's bound conversations with each agent. Each connection requires matching identity, project, workspace and permissions. Teammate DMs and group chats retain their separate policies. Keep Banzi running while an existing desktop is open. Banzi waits for the user to quit the app normally and for work to finish. It uses the original history directory and keeps separate histories intact.
+
+### macOS
+
+使用当前普通用户的官方 ChatGPT 或 Codex 应用。程序核验应用和内置 Codex 的签名、文件身份、共享接口及本机连接进程，执行服务只监听回环地址。每次启动生成临时凭证。班子用钥匙串保护的密钥加密保存连接信息，核对启动进程、会话目录及模型提供商后才允许写入。无法确认现有连接时，先检查任务和回执，避免重发。请勿放宽目录权限、移除锁文件或手动转发连接地址。
+
+新装使用启动目录中的 `.venv`。若旧环境缺少指定版本的共享依赖，启动后仅补充下载 `psutil 7.1.3` 和 `websockets 15.0.1` 的 PyPI 二进制包，核对 SHA-256 后装入 `~/Library/Application Support/BanziCommunityShared` 下按 Python 和架构区分的私有目录。共享服务本轮禁用用户配置的 `hooks` 和 `notify`。如依赖这些设置，请在启动班子前设 `BANZI_SHARED_DESKTOP=0` 并使用原应用入口。
+
+Use the official ChatGPT or Codex app under a regular OS account. Banzi checks the app and embedded Codex signatures, file identities, sharing features and local connection processes. The service listens only on loopback and generates a fresh credential at launch. Banzi encrypts connection details with a Keychain-protected key. It checks the running processes, history directory and provider before writing. If verification fails, check tasks and receipts before retrying. Never loosen directory permissions, remove lock files or forward connection addresses.
+
+Fresh installs use the launcher's `.venv`. Older environments missing the required desktop libraries get only the SHA-256 pinned PyPI wheels for `psutil 7.1.3` and `websockets 15.0.1` in a private folder under `~/Library/Application Support/BanziCommunityShared`, separated by Python version and architecture. The shared server disables user `hooks` and `notify` for the session. If you rely on them, set `BANZI_SHARED_DESKTOP=0` before starting Banzi and open the app directly.
+
+### Windows
 
 共享模式面向班长本人的个人会话，支持本机 Codex 的 ChatGPT 登录和兼容的 API。启动时核对本机配置和历史所在目录。班友和群聊继续使用各自的隔离会话。执行服务只监听本机回环地址，使用每次启动生成的凭证、当前用户 DPAPI 和进程身份核验。班子按当前成员、线程、项目、工作目录及权限核对接入。
 

@@ -8,7 +8,7 @@ This source archive does not bundle clients, runtimes, third-party dependency tr
 | --- | --- |
 | @larksuite/channel, @larksuiteoapi/node-sdk, qrcode and transitive modules | [npm lockfile](package-lock.json) and the respective installed LICENSE files |
 | Windows shared launch, psutil 7.1.3, pywin32 311, websockets 15.0.1 | [Pinned wheel hashes](shared_install.py) and installed package metadata |
-| macOS keyring and cryptography | [Python dependencies](requirements-macos.txt) and their package metadata |
+| macOS keyring, cryptography, psutil 7.1.3 and websockets 15.0.1 | [Python dependencies](requirements-macos.txt), [wheel hashes for older launch environments](mac_dependencies.py) and installed package metadata |
 | Codex, Feishu, Ego | Installed independently and subject to each provider’s terms |
 
 官方服务名称只用于说明兼容性。Banzi is an independent project. Product names describe interoperability.
