@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import sqlite3
@@ -5,6 +6,7 @@ import os
 import subprocess
 import settings
 import re
+import stat
 import threading
 import time
 import tempfile
@@ -28,6 +30,81 @@ from team import (Team as Team, allowed, atomic, connector_member, ensure, group
 
 
 LOG = logging.getLogger(__name__)
+
+
+_SKILL_FILES = frozenset((
+    ".md", ".mdx", ".rst", ".txt", ".csv", ".json", ".yaml", ".yml", ".toml",
+    ".py", ".pyw", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx",
+    ".ps1", ".psm1", ".sh", ".bash", ".zsh", ".cmd", ".bat", ".sql", ".rb", ".lua",
+))
+
+
+def _skill_revision(slug, source, deadline):
+    """Fingerprint the bound package in place. Never execute or embed its files."""
+    entry = Path(source)
+    root = entry.parent
+    if (not re.fullmatch(r"[a-z0-9-]+", slug) or root.name != slug
+            or entry.name != "SKILL.md" or not entry.is_absolute()
+            or entry.resolve(strict=True) != entry):
+        raise ValueError("Invalid skill binding")
+    files = {}
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        if folder.resolve(strict=True) != folder:
+            raise ValueError("Changed skill directory")
+        with os.scandir(folder) as children:
+            for child in children:
+                if time.monotonic() > deadline:
+                    raise TimeoutError()
+                if child.name.startswith(".") or child.name in {
+                    "__pycache__", "node_modules", "venv", "site-packages"
+                }:
+                    continue
+                info = child.stat(follow_symlinks=False)
+                if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                path = Path(child.path)
+                if stat.S_ISDIR(info.st_mode):
+                    stack.append(path)
+                elif stat.S_ISREG(info.st_mode) and path.suffix.lower() in _SKILL_FILES:
+                    # DirEntry.stat() can omit link counts and identity on Windows.
+                    info = path.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError("Changed skill file")
+                    with path.open("rb") as stream:
+                        if not os.path.samestat(info, os.fstat(stream.fileno())):
+                            raise ValueError("Changed skill file")
+                        digest = hashlib.sha256()
+                        remaining = info.st_size
+                        while chunk := stream.read(min(remaining + 1, 131072)):
+                            if time.monotonic() > deadline or len(chunk) > remaining:
+                                raise TimeoutError()
+                            digest.update(chunk)
+                            remaining -= len(chunk)
+                        if remaining or os.fstat(stream.fileno()).st_mtime_ns != info.st_mtime_ns:
+                            raise ValueError("Changed skill file")
+                    files[path.relative_to(root).as_posix()] = digest.hexdigest()
+    if "SKILL.md" not in files:
+        raise ValueError("Missing skill entry")
+    return key(str(entry), sorted(files.items()))
+
+
+def _skill_slot(c, thread):
+    return "skill-revision:" + key(c["member"], c["cid"], c["thread"], thread)
+
+
+def _skill_notice(changed, uncertain):
+    names = ", ".join(sorted(changed))
+    if uncertain:
+        pending = ", ".join(sorted(uncertain))
+        names = " / ".join(filter(None, (names, tr(f"待核实 {pending}", f"Unverified {pending}"))))
+    return tr(
+        f"【技能更新】{names}。请核对工作目录 AGENTS.md 的当前绑定，重新读取这些技能的 SKILL.md，本轮及后续首次使用前重读所需引用文件。按新版执行，停用已解绑技能。不要复述提示或重复已完成的操作。",
+        f"[Skill refresh] {names}. Check current bindings in this workspace's AGENTS.md. "
+        "Reread the affected SKILL.md files now and relevant references before use, including later turns. "
+        "Skip unbound skills. Do not echo this notice or repeat completed actions.",
+    )
 
 
 class _WriterConflict(Exception):
@@ -336,7 +413,7 @@ def delivery(c, text, *, labels_only=False, feishu=False):
     return body if body.strip() else "", out
 
 
-def content(item, *, hide_group_context=False, recovery_markers=()):
+def content(item, *, hide_group_context=False, recovery_markers=(), skill_markers=()):
     if item["type"] == "userMessage":
         # A single Codex submission can contain several independent mentions.
         # Remove each history block before joining the messages for the web.
@@ -350,6 +427,8 @@ def content(item, *, hide_group_context=False, recovery_markers=()):
                 original, sep, marker = text.rpartition("\n")
                 if sep and key(marker) in recovery_markers:
                     text = original
+            if skill_markers and key(text) in skill_markers:
+                text = text.rpartition("\n")[0]
             return without_channel_hint(text) if hide_group_context else text
         return "\n".join(map(visible, texts))
     if item["type"] == "agentMessage" and item.get("phase") != "commentary":
@@ -2534,6 +2613,51 @@ class Dispatcher:
                 (delivered if success else blocked).add(job.get("executionThread", c["thread"]))
         dialogs.archive_one(self.team, c, m, api, delivered - blocked)
 
+    def _skill_update(self, c, target, m, ongoing):
+        # Hash outside the store lock, once per submission, never on a history
+        # read or idle poll. An in-flight steer can already carry the new rules.
+        previous = next((j["skillSnapshot"] for j in reversed(ongoing)
+                         if "skillSnapshot" in j and j.get("turn")), None)
+        if previous is None:
+            previous = self.s.get(_skill_slot(c, target["thread"]))
+        # One shared scan budget, not a delay per file or per binding. A slow
+        # or mid-install package never blocks sending or marks that skill seen.
+        current, uncertain = {}, set()
+        deadline = time.monotonic() + 0.5
+        for slug, path in m.get("business", {}).items():
+            try:
+                if time.monotonic() > deadline:
+                    raise TimeoutError()
+                current[slug] = _skill_revision(slug, path, deadline)
+            except (OSError, ValueError, RuntimeError):
+                uncertain.add(slug if re.fullmatch(r"[a-z0-9-]+", slug) else "Skill")
+                if previous and slug in previous:
+                    current[slug] = previous[slug]
+        if (previous or {}) == current:
+            return None, _skill_notice([], uncertain) if uncertain else ""
+        if previous is None:
+            # New threads have fresh instructions. Older ones predate tracking.
+            with self.s.lock:
+                old = any(row[:2] == (c["cid"], c["thread"]) and row[2]
+                          for row in self._job_rows.values())
+            if not old:
+                return current, _skill_notice([], uncertain) if uncertain else ""
+            previous = {}
+        changed = {slug for slug in previous.keys() | current.keys()
+                   if previous.get(slug) != current.get(slug)}
+        return current, _skill_notice(changed, uncertain)
+
+    def _confirm_skills(self, c, target, b):
+        # A queue receipt alone proves nothing. Commit the revision sent with
+        # this input, never a newer one that appeared while the turn was busy.
+        with self.s.lock:
+            if self.s.get(b["id"]) != b:
+                return
+            updated = dict(b)
+            snapshot = updated.pop("skillSnapshot")
+            self.s.put_many({_skill_slot(c, target["thread"]): snapshot, b["id"]: updated})
+            b.pop("skillSnapshot")
+
     def _run_target(self, cid, tid, t, c, base, m, api, todo, target):
         turns = None
         for b in todo:
@@ -2596,6 +2720,8 @@ class Dispatcher:
                     guided=bool(b.get("targetTurn") == turn["id"]),
                 )
             active = in_progress(turn)
+            if "skillSnapshot" in b and turn["status"] == "completed":
+                self._confirm_skills(c, target, b)
             if b.get("returnBatch") and b["via"] != Collaboration.VIA:
                 # A user can type into the desktop between verification and
                 # drain. Never send a mixed response to the original channel.
@@ -2837,6 +2963,15 @@ class Dispatcher:
         pending = accepted
         if not pending:
             return
+        # Keep exact queue/recovery inputs and administrative requests intact.
+        refresh = all(j["via"] in ("web", "飞书") and not any(
+            j.get(field) for field in ("returnBatch", "plan", "continuedInput", "queue_text", "recovery")
+        ) for j in pending)
+        snapshot, notice = None, ""
+        if refresh:
+            snapshot, notice = self._skill_update(c, target, m, ongoing)
+            if notice:
+                payload[-1]["text"] += "\n" + notice
         client = str(uuid.uuid4())
         with self.s.lock:
             # Access checks and file preparation may have spanned a switch.
@@ -2845,6 +2980,8 @@ class Dispatcher:
                 self.wake.set()
                 return
             fresh = self.team.get()
+            if refresh and fresh["members"].get(c["member"], {}).get("business") != m.get("business"):
+                return
             if not all(self.valid(fresh, b) and b["status"] == "排队"
                        and self.s.get(b["id"]) == b for b in pending):
                 return
@@ -2858,6 +2995,14 @@ class Dispatcher:
                 for other in self.batch(cid,states=self.IN_FLIGHT-{"排队"})
             ):
                 return
+            if refresh:
+                for job in pending:
+                    job.pop("skillSnapshot", None)
+                    job.pop("skillMarker", None)
+                if snapshot is not None:
+                    pending[-1]["skillSnapshot"] = snapshot
+                if notice:
+                    pending[-1]["skillMarker"] = key(payload[-1]["text"])
             for b in pending:
                 if helping:
                     note, included = self.help.updates.bundle(b, payload[0]["text"])
@@ -3225,15 +3370,16 @@ class Dispatcher:
                     and i.get("phase") not in (None, "final_answer")
                 ):
                     continue
-                markers = ()
+                markers = skill_markers = ()
                 if i["type"] == "userMessage":
                     # A lost start receipt can leave the client ID as the only
                     # link until the worker reconciles this turn.
                     client = i.get("clientId") or i.get("id")
                     candidates = set(related).union(by_client.get(client, ()))
                     markers = {jobs[n]["recoveryMarker"] for n in candidates if jobs[n].get("recoveryMarker")}
+                    skill_markers = {jobs[n]["skillMarker"] for n in candidates if jobs[n].get("skillMarker")}
                 v = question_text(i) if is_question(i) else content(
-                    i, hide_group_context=c.get("group"), recovery_markers=markers)
+                    i, hide_group_context=c.get("group"), recovery_markers=markers, skill_markers=skill_markers)
                 if not v:
                     continue
                 mine = i["type"] == "userMessage"

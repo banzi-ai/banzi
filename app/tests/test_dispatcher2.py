@@ -178,6 +178,198 @@ class DispatcherTest(TestCase):
         self.current(c).update(status="failed", completedAt=time.time(),
                                error=dict(message="private error 413", codexErrorInfo=info))
 
+    def skill_fixture(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "sample"
+        root.mkdir()
+        entry = root / "SKILL.md"
+        entry.write_text("---\nname: sample\ndescription: example\n---\nPrivate version A", "utf8")
+        state = self.team.get()
+        state["members"]["deputy"]["business"] = {"sample": str(entry)}
+        self.team.save(state)
+        self.team.sync()
+        return root
+
+    def test_skill_refresh_dm_group_web_and_restart(self):
+        root = self.skill_fixture()
+        owner, dm, room = self.receive(who="owner"), self.receive(2), self.group_message()
+        for c in (owner, dm, room):
+            self.pump(c)
+            self.assertNotIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+            self.finish(c)
+        entry = root / "SKILL.md"
+        stamp = entry.stat()
+        entry.write_bytes(entry.read_bytes().replace(b"version A", b"version B"))
+        os.utime(entry, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.start_dispatcher()
+        self.d.accept(owner, "web-reload", "More")
+        self.receive(3, "More")
+        self.group_message(2, text="More")
+        for c in (dm, room, owner):
+            self.pump(c)
+            text = self.log[-1][1]["input"][0]["text"]
+            self.assertIn("【技能更新】", text)
+            self.assertIn("sample", text)
+            self.assertNotIn(str(root), text)
+            self.assertNotIn("Private version", text)
+            self.finish(c)
+            rows = self.d.history(c, owner_view=c["uid"] != "owner")
+            self.assertFalse(any("【技能更新】" in row["text"] for row in rows))
+            self.assertTrue(any(row["text"].splitlines()[0] in ("【web】More", "【飞书】More")
+                                for row in rows if row["text"]))
+        self.start_dispatcher()
+        self.receive(4, "Unchanged")
+        self.pump(dm)
+        self.assertNotIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+
+    def test_skill_refresh_steer_files_and_batch(self):
+        root = self.skill_fixture()
+        c = self.receive()
+        self.pump(c)
+        (root / "references").mkdir()
+        ref = root / "references" / "guide.md"
+        ref.write_text("Private reference", "utf8")
+        self.receive(2, "Next")
+        self.receive(3, "More")
+        self.pump(c)
+        method, params = self.log[-1]
+        self.assertEqual(method, "turn/steer")
+        self.assertEqual(len(params["input"]), 2)
+        self.assertEqual(sum("【技能更新】" in p["text"] for p in params["input"]), 1)
+        self.receive(4, "Same")
+        self.pump(c)
+        self.assertNotIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+        self.finish(c)
+        (root / "scripts").mkdir()
+        script = root / "scripts" / "task.py"
+        for n, update in enumerate((lambda: ref.write_text("Revised"), ref.unlink,
+                                    lambda: script.write_text("raise AssertionError()"),
+                                    lambda: script.write_text("pass")), 5):
+            update()
+            self.receive(n)
+            self.pump(c)
+            self.assertIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+            self.finish(c)
+        (root / "__pycache__").mkdir()
+        (root / "__pycache__" / "temp.py").write_text("ignore")
+        (root / ".env").write_text("ignore")
+        self.receive(11)
+        self.pump(c)
+        self.assertNotIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+
+    def test_skill_refresh_old_chat_and_rebind(self):
+        from messages import _skill_slot
+
+        root = self.skill_fixture()
+        c = self.receive()
+        self.pump(c)
+        self.finish(c)
+        with self.team.s.db:
+            self.team.s.db.execute("DELETE FROM kv WHERE k=?", (_skill_slot(c, c["thread"]),))
+        self.start_dispatcher()
+        self.receive(2)
+        self.pump(c)
+        self.assertIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+        self.finish(c)
+        other = root.parent / "other"
+        other.mkdir()
+        extra = other / "SKILL.md"
+        extra.write_text("---\nname: other\ndescription: example\n---\nExample", "utf8")
+        for n, bindings in enumerate(({"other": str(extra)}, {}, {"sample": str(root / "SKILL.md")}), 3):
+            state = self.team.get()
+            state["members"]["deputy"]["business"] = bindings
+            self.team.save(state)
+            self.team.sync()
+            self.receive(n)
+            self.pump(c)
+            self.assertIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+            self.finish(c)
+
+    def test_skill_refresh_busy_unknown_failure_and_edit_during_turn(self):
+        root = self.skill_fixture()
+        entry = root / "SKILL.md"
+        c = self.receive()
+        self.pump(c)
+        with entry.open("a") as f:
+            f.write("changed while busy")
+        self.finish(c)
+        self.receive(2)
+        self.writer.error = "busy"
+        self.pump(c)
+        self.assertIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+        self.writer.error = "committed"
+        self.pump(c)
+        self.writer.error = None
+        notice = self.log[-1][1]["input"][0]["text"]
+        self.assertEqual(notice.count("【技能更新】"), 1)
+        self.start_dispatcher()
+        self.finish(c)
+        self.assertEqual(len(self.team.mockapi.threads[c["thread"]]["turns"]), 2)
+        self.receive(3, notice.splitlines()[-1])
+        self.pump(c)
+        self.assertEqual(self.log[-1][1]["input"][0]["text"].count("【技能更新】"), 1)
+        self.finish(c)
+        self.assertIn("【技能更新】", self.d.history(c, owner_view=True)[-2]["text"])
+        with entry.open("a") as f:
+            f.write("changed again")
+        self.receive(4)
+        self.pump(c)
+        self.fail_turn(c, "other")
+        self.pump(c)
+        self.receive(5)
+        self.pump(c)
+        self.assertIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+
+    def test_skill_refresh_read_error_does_not_drop_or_acknowledge_update(self):
+        root = self.skill_fixture()
+        c = self.receive()
+        self.pump(c)
+        self.finish(c)
+        with (root / "SKILL.md").open("a") as f:
+            f.write("change")
+        self.receive(2)
+        with patch("messages._skill_revision", side_effect=PermissionError("secret path")):
+            self.pump(c)
+        text = self.log[-1][1]["input"][0]["text"]
+        self.assertTrue(text.startswith("【飞书】First"))
+        self.assertNotIn("secret path", text)
+        self.finish(c)
+        self.receive(3)
+        self.pump(c)
+        self.assertIn("【技能更新】sample", self.log[-1][1]["input"][0]["text"])
+
+    def test_skill_refresh_isolates_damaged_packages_and_respects_budget(self):
+        import messages
+
+        root = self.skill_fixture()
+        source = root / "SKILL.md"
+        with self.assertRaises(TimeoutError):
+            messages._skill_revision("sample", str(source), 0)
+        neighbor = root.parent / "neighbor"
+        neighbor.mkdir()
+        extra = neighbor / "SKILL.md"
+        extra.write_text("---\nname: neighbor\ndescription: another\n---\nExample", "utf8")
+        state = self.team.get()
+        state["members"]["deputy"]["business"]["neighbor"] = str(extra)
+        self.team.save(state)
+        c = self.receive()
+        self.pump(c)
+        self.finish(c)
+        extra.rename(neighbor / "unavailable")
+        (root / "methods.md").write_text("Revised", "utf8")
+        self.receive(2)
+        self.pump(c)
+        note = self.log[-1][1]["input"][0]["text"]
+        self.assertIn("【技能更新】sample", note)
+        self.assertIn("待核实 neighbor", note)
+        self.finish(c)
+        (neighbor / "unavailable").rename(extra)
+        self.receive(3)
+        self.pump(c)
+        self.assertNotIn("【技能更新】", self.log[-1][1]["input"][0]["text"])
+        os.link(extra, root / "external.md")
+        with self.assertRaises(ValueError):
+            messages._skill_revision("sample", str(source), time.monotonic() + 5)
+
     def test_size_recovery_dm_keeps_only_last_progress_and_restarts_once(self):
         fresh = self.fresh_api()
         c = self.receive()
