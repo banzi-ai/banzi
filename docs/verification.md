@@ -4,6 +4,7 @@
 
 | 对象 | 验证情况 |
 | --- | --- |
+| 班子 Banzi 0.2.0-alpha.107 | 模拟 macOS 的 Codex (Aperitif) 网络进程完成一次桌面连接。检查错误角色、父进程、签名、文件替换及重复连接均被拒绝。实机另核对自动重开、原对话和飞书长连接。 |
 | 班子 Banzi 0.2.0-alpha.106 | 离线模拟跨目录升级，检查 29 个群聊和访客工作区。启动时先核对新版技能路径，再同步本地配置。另测手改保留和撤权。以下实机检查需在目标版本单独完成。 |
 | 班子 Banzi 0.2.0-alpha.62 | 用模拟群消息验证直接引用、重复引用、富文本、跨群拒绝和撤回。核对排队和重启后引用正文仍能送入原会话。 |
 | 班子 Banzi 0.2.0-alpha.61 | 验证群聊里的浏览器工具在没有第二条飞书长连接时也能核实机器人身份。覆盖身份不符、被撤回的消息、应用不可见和私聊。 |
@@ -86,6 +87,8 @@
 ## English
 
 ### What has been verified
+
+**Banzi 0.2.0-alpha.107** simulates a macOS Codex (Aperitif) network process connecting once. It checks that invalid roles, parents and signatures, changed binaries and repeated connections are rejected. On hardware, verify automatic reopening, existing conversations and Feishu connections separately.
 
 **Banzi 0.2.0-alpha.106** uses an offline upgrade fixture with 29 group and guest workspaces. It checks that startup revalidates skill paths before syncing project settings. Other fixtures cover user edits and revocation. Record results for the release ZIP on actual hardware separately from any pilot.
 

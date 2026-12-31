@@ -1,6 +1,7 @@
 """One opaque desktop, one temporary connection per verified owner conversation."""
 
 from contextlib import contextmanager
+import hashlib
 import hmac
 import json
 import logging
@@ -24,6 +25,7 @@ from websockets.protocol import State
 LOCAL = "127.0.0.1"
 DARWIN = sys.platform == "darwin"
 MAC_REQUIREMENT = 'anchor apple generic and certificate leaf[subject.OU] = "2DC432GLL2"'
+NETWORK_REQUIREMENT = MAC_REQUIREMENT + ' and identifier "com.openai.codex.helper"'
 QUIET = logging.Logger("owner-gateway.private", logging.CRITICAL + 1)
 QUIET.addHandler(logging.NullHandler())
 QUIET.propagate = False
@@ -91,6 +93,30 @@ def pid_for_flow(local, remote, *, pid=None, opening=False):
     return rows[0]
 
 
+def _network_helper(main):
+    """Pin only the active framework's network binary inside the verified desktop bundle."""
+    versions = main.parents[1] / "Frameworks/Codex Framework.framework/Versions"
+    try:
+        version = (versions / "Current").readlink()
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", str(version)):
+            return None, None
+        path = versions / version / "Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"
+        if path.resolve(strict=True) != path or not path.is_file():
+            return None, None
+        with path.open("rb") as f:
+            return path, hashlib.file_digest(f, "sha256").digest()
+    except (OSError, RuntimeError):
+        # Other desktop layouts still use the main process or legacy helpers.
+        return None, None
+
+
+def _network_role(proc):
+    args = proc.cmdline()[1:]
+    return ([a for a in args if a.startswith("--type=")] == ["--type=utility"]
+            and [a for a in args if a.startswith("--utility-sub-type=")]
+            == ["--utility-sub-type=network.mojom.NetworkService"])
+
+
 class Identities:
     def __init__(self, desktop, server, worker_argv):
         self.main, self.cli, self.argv = Path(desktop), Path(server), list(map(str, worker_argv))
@@ -119,6 +145,9 @@ class Identities:
                 self.main.parents[1] / "Frameworks" / (name + ".app") / "Contents" / "MacOS" / name
                 for name in ("Codex Helper", "ChatGPT Helper")
             }
+            self.network, self.network_digest = _network_helper(self.main)
+            if self.network:
+                self.helpers.add(self.network)
         else:
             require(
                 Path(self.argv[0]).name.lower() == "python.exe"
@@ -147,8 +176,13 @@ class Identities:
         path = Path(exe)
         if path not in self.helpers or path.resolve(strict=True) != path:
             return False
+        requirement = MAC_REQUIREMENT
+        if path == self.network:
+            if _network_helper(self.main) != (self.network, self.network_digest):
+                return False
+            requirement = NETWORK_REQUIREMENT
         return subprocess.run(
-            ["/usr/bin/codesign", "--verify", "--strict", "-R=" + MAC_REQUIREMENT, str(path)],
+            ["/usr/bin/codesign", "--verify", "--strict", "-R=" + requirement, str(path)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -170,13 +204,16 @@ class Identities:
                 return False
             if p.pid == root.pid:
                 return same_path(p.exe(), self.main) and root.poll() is None
-            if DARWIN:
-                if not self._signed_helper(p.exe()):
-                    return False
-            elif not same_path(p.exe(), self.main):
-                return False
             parent = p.parent()
             if not parent or parent.create_time() > p.create_time():
+                return False
+            if DARWIN:
+                exe = Path(p.exe())
+                if exe == self.network and (p.pid != pid or parent.pid != root.pid or not _network_role(p)):
+                    return False
+                if not self._signed_helper(exe):
+                    return False
+            elif not same_path(p.exe(), self.main):
                 return False
             p = parent
         return False

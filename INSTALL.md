@@ -12,9 +12,9 @@ Install the standalone web app for the current user, start it and open it in the
 
 | 项目 · Item | 值 · Value |
 | --- | --- |
-| 发布版 · Release | [v0.2.0-alpha.106](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.106) |
-| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.106.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.106/Banzi-Community-0.2.0-alpha.106.zip) |
-| SHA-256 | `039f28ad211bccebb73323730b3bc0a534a84d76605f251cd8bb0b797241f379` |
+| 发布版 · Release | [v0.2.0-alpha.107](https://github.com/banzi-ai/banzi/releases/tag/v0.2.0-alpha.107) |
+| 官方下载 · Official archive | [Banzi-Community-0.2.0-alpha.107.zip](https://github.com/banzi-ai/banzi/releases/download/v0.2.0-alpha.107/Banzi-Community-0.2.0-alpha.107.zip) |
+| SHA-256 | `4d1624f22bdff7580d536e4e684713bf36336ced1fd7c27d3e273dab7e691d4f` |
 | 本机网页 · Local app | `http://127.0.0.1:17831/` |
 | Windows 数据 · Data | `%LOCALAPPDATA%\BanziCommunity` |
 | macOS 数据 · Data | `~/Library/Application Support/BanziCommunity` |
@@ -35,7 +35,7 @@ Install the standalone web app for the current user, start it and open it in the
 - **Windows x64** 需要 Python 3.12 或 3.13、完整的商店版 ChatGPT 和运行中的 Codex 沙箱服务。首次使用会从 PyPI 下载经过摘要校验的依赖，安装到当前用户的私有目录 `%LOCALAPPDATA%\BanziCommunityShared`，不改全局 Python。以后可通过桌面的「ChatGPT（班子共享）」进入。任务栏固定由用户自行确认，原商店固定项不会被替换。
 - **等待接入。** 保持班子运行，等用户自然退出桌面应用且班子空闲，班子才会尝试打开一次官方应用。关闭 Mac 窗口可能仍有进程在运行。已连接时沿用原实例。不要强退应用、另起执行服务、改系统设置或复制凭据。Mac 接入后若彻底退出应用，直接从 Dock 启动可能使用普通连接。需要重新接入时，等任务完成后从原入口重启班子。
 - **分开报告网页与共享状态。** 网页正常、入口已就绪或等待退出，都不能证明桌面已连接。看到 Mac「共享服务已连接」或 Windows「共享执行服务已连接」才报告成功。若尚未接入，保留原服务，核对应用版本、签名、Python、依赖下载、启动环境及 Windows 快捷方式冲突。只有用户授权并提供测试消息时才验证双向插话。
-- **旧用户更新。** 核对原安装、版本和更新设置。兼容的官方 ZIP 开启自动更新时，先等更新器切换，再核对版本、共享状态、历史和绑定。不能自动更新时，按下节操作。已是目标版本时无需重装。
+- **旧用户更新。** 核对原安装、版本和更新设置。Mac 共享桌面仍在运行时，107 会等待切换。请保持班子运行，等任务结束后正常退出一次桌面应用，让班子自动重开。兼容的官方 ZIP 开启自动更新时，先等更新器切换，再核对版本、共享状态、历史和绑定。不能自动更新时，按下节操作。已是目标版本时无需重装。
 
 ### 独立版一次性升级
 
@@ -75,7 +75,7 @@ Standalone setup and updates check the local Codex ChatGPT sign-in or compatible
 - **Windows x64** requires Python 3.12 or 3.13, a compatible Store ChatGPT installation and the running Codex sandbox service. Banzi installs hash-checked wheels from PyPI into the private `%LOCALAPPDATA%\BanziCommunityShared` folder. Use **ChatGPT（班子共享）** for later launches. Leave global Python, existing shortcuts and the original Store pin alone. Pinning is optional and up to the user.
 - **Allow an idle switch.** Keep Banzi running. Once the user quits the app normally and Banzi is idle, Banzi tries to open the official app once. Closing a Mac window can leave the app running. Reuse an existing verified connection. Never force-quit work, start a parallel execution service, change system settings or copy credentials. After a full quit, a direct Dock launch may use an independent connection. To reconnect, wait for tasks to finish and restart Banzi with the original launcher.
 - **Report web and desktop status separately.** A healthy web page or a waiting launcher confirms only that part of setup. Look for “Verified shared desktop connected” on macOS or “Shared desktop connected” on Windows before reporting success. If unavailable, preserve running services and check app version, signature, Python, dependency downloads, launch environment and Windows shortcut conflicts. Test two-way follow-ups only with the user's permission and test messages.
-- **Existing installations.** Check the version and update settings. If a compatible official ZIP has updates enabled, wait for its updater to switch and verify the active version, sharing status, history and bindings. Use the steps below if it cannot update automatically. Skip reinstallation when already current.
+- **Existing installations.** Check the version and update settings. On a Mac with an active shared desktop, the switch to 107 waits for the app to quit. Keep Banzi running, finish your tasks, quit the desktop app normally and let Banzi reopen it. If a compatible official ZIP has updates enabled, wait for its updater to switch and verify the active version, sharing status, history and bindings. Use the steps below if it cannot update automatically. Skip reinstallation when already current.
 
 ### One-time upgrade for standalone installations
 
@@ -141,6 +141,6 @@ Content-Length: 2
 {}
 ```
 
-本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.106`，`demo` 和 `desktop` 均为 `false`。`desktop` 表示班子的安装类型，共享连接请另看启动提示。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
+本次新装或一次性升级应返回 HTTP 200，`version` 为 `0.2.0-alpha.107`，`demo` 和 `desktop` 均为 `false`。`desktop` 表示班子的安装类型，共享连接请另看启动提示。随后打开上表的本机网页。以后可用解压目录的 `Start-Windows.cmd` 或 `sh Start-Mac.command` 启动。后续自动更新后，核对当次生效的版本。
 
-For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.106`, and both `demo` and `desktop` set to `false`. The `desktop` field identifies the installation type. Check launcher output separately for shared execution. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.
+For this installation or one-time upgrade, expect HTTP 200, `version` equal to `0.2.0-alpha.107`, and both `demo` and `desktop` set to `false`. The `desktop` field identifies the installation type. Check launcher output separately for shared execution. Then open the local app above. To restart later, use `Start-Windows.cmd` or `sh Start-Mac.command` in the same folder. After an automatic update, check the newly active version.

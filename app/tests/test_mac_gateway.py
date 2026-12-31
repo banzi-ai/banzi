@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -106,6 +107,65 @@ class DarwinChecks(unittest.TestCase):
         self.assertIsNone(gate.check(self.conn, req))
         self.assertEqual(gate.check(self.conn, req), 403)
         self.worker.net_connections.assert_not_called()
+
+    def aperitif(self, version="159.0.8154.113"):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "ChatGPT.app/Contents"
+        versions = base / "Frameworks/Codex Framework.framework/Versions"
+        exe = versions / version / "Helpers/Codex (Aperitif).app/Contents/MacOS/Codex (Aperitif)"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"test network executable")
+        exe.chmod(0o755)
+        current = versions / "Current"
+        if sys.platform == "darwin":
+            current.symlink_to(version, target_is_directory=True)
+        else:
+            # Windows test workers may not be allowed to create symlinks.
+            self.enterContext(patch.object(Path, "readlink", return_value=Path(version)))
+        main = base / "MacOS/ChatGPT"
+        self.root.exe.return_value = str(main)
+        self.root.children.return_value = [self.helper, self.worker]
+        self.helper.exe.return_value = str(exe)
+        self.helper.cmdline.return_value = [
+            str(exe), "--type=utility", "--utility-sub-type=network.mojom.NetworkService", "--lang=en",
+        ]
+        self.helper.net_connections.return_value = [flow()]
+        ids = g.Identities(main, base / "Resources/codex", ARGV)
+        ids.desktop = self.ids.desktop
+        ids.started.set()
+        gate = g.Access(ids.original_desktop, once=True, desktop_peer=ids.desktop_peer)
+        req = SimpleNamespace(path=gate.path, headers=self.headers)
+        check = self.enterContext(patch.object(g.subprocess, "run"))
+        check.return_value.returncode = 0
+        return exe, check, lambda: gate.check(self.conn, req)
+
+    def test_aperitif_network_service_can_connect_once(self):
+        exe, check, connect = self.aperitif()
+        self.assertIsNone(connect())
+        self.assertEqual(check.call_args.args[0][-1], str(exe))
+        self.assertIn(g.MAC_REQUIREMENT, check.call_args.args[0][-2])
+        self.assertIn('identifier "com.openai.codex.helper"', check.call_args.args[0][-2])
+        self.assertEqual(connect(), 403)
+        self.worker.net_connections.assert_not_called()
+
+    def test_aperitif_checks_process_role_parent_signature_and_flow(self):
+        exe, check, connect = self.aperitif("160.0.1.2")
+        for args in ([], ["--type=renderer"], ["--type=utility", "--utility-sub-type=other"],
+                     [*self.helper.cmdline.return_value[1:], "--type=renderer"]):
+            with patch.object(self.helper, "cmdline", return_value=[str(exe), *args]):
+                self.assertEqual(connect(), 403)
+        for attr, value in (("username", "other"), ("parent", None), ("parent", self.worker),
+                            ("exe", str(HERE / exe.name)), ("net_connections", [])):
+            with self.subTest(attr=attr), patch.object(self.helper, attr, return_value=value):
+                self.assertEqual(connect(), 403)
+        check.return_value.returncode = 1
+        self.assertEqual(connect(), 403)
+        check.return_value.returncode = 0
+        self.assertIsNone(connect())
+
+    def test_aperitif_rejects_file_replaced_after_startup(self):
+        exe, _, connect = self.aperitif()
+        exe.write_bytes(b"different network binary")
+        self.assertEqual(connect(), 403)
 
     def test_only_new_outbound_socket_waits_briefly_for_accept(self):
         with patch.object(g.time, "sleep") as pause:
